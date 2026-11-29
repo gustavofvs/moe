@@ -39,6 +39,54 @@ const CTX_KEY: usize = usize::MAX - 1;
 const MCP_KEY: usize = usize::MAX - 2;
 const MCP_MORE_KEY: usize = usize::MAX - 3;
 
+fn solid(v: &serde_json::Value) -> bool {
+    v.as_str().is_none_or(|s| !s.trim().is_empty())
+}
+
+/// A plugin note's shape (see `Moe::ui_note`): whether it is a column, its copy, and its buttons.
+/// None unless it is texts then buttons in a row, or a column ending in a row of buttons.
+fn note_split(node: &serde_json::Value) -> Option<(bool, Vec<&serde_json::Value>, Vec<&serde_json::Value>)> {
+    let is_btn = |v: &serde_json::Value| v["type"] == "Button";
+    let kids: Vec<&serde_json::Value> = node["children"].as_array()?.iter().filter(|v| solid(v)).collect();
+    let column = node["props"]["flexDirection"] == "column";
+    let (copy, btns) = if column {
+        let (last, rest) = kids.split_last()?;
+        let btns = if is_btn(last) {
+            vec![*last]
+        } else if last["type"] == "Box" && last["props"]["flexDirection"] != "column" {
+            last["children"].as_array()?.iter().filter(|v| solid(v)).collect()
+        } else {
+            return None;
+        };
+        (rest.to_vec(), btns)
+    } else {
+        let i = kids.iter().position(|v| is_btn(v))?;
+        (kids[..i].to_vec(), kids[i..].to_vec())
+    };
+    (!copy.is_empty() && !btns.is_empty() && btns.iter().all(|v| is_btn(v))).then_some((column, copy, btns))
+}
+
+/// Desktop's Xg: the note's first Box holds one Text whose first child is the title
+/// ("Heads up ·" → "Heads up"); returns it and that Text without it, set to wrap.
+fn note_title(first: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+    let texts: Vec<&serde_json::Value> = first["children"].as_array()?.iter().filter(|v| solid(v)).collect();
+    let [t] = texts[..] else { return None };
+    let parts = t["children"].as_array().filter(|c| t["type"] == "Text" && c.len() > 1 && !c[0].is_string())?;
+    let title = ui_text(&parts[0]).trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let mut rest = t.clone();
+    rest["children"] = serde_json::Value::Array(parts[1..].to_vec());
+    rest["props"]["wrap"] = serde_json::Value::Null;
+    (!title.is_empty()).then_some((title, rest))
+}
+
+/// The text of a plugin UI node: its label, or its strings in order.
+fn ui_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        _ => v["props"]["label"].as_str().map_or_else(|| v["children"].as_array().into_iter().flatten().map(ui_text).collect(), str::to_string),
+    }
+}
+
 fn eid(name: &'static str, n: u64) -> ElementId {
     ElementId::NamedInteger(name.into(), n)
 }
@@ -2033,8 +2081,58 @@ impl Moe {
             .mx_auto()
             .px(z(GUTTER))
             .pb(z(6.))
-            .child(div().rounded(z(14.)).bg(p.fill).px(z(10.)).py(z(8.)).text_size(z(15.)).child(body))
+            // Desktop: body 0.875rem, at most 11 lines + 40px tall, scrolling past that.
+            .child(div().id("agent-band").rounded(z(14.)).bg(p.fill).px(z(10.)).py(z(10.)).max_h(z(11. * 20. + 40.)).overflow_y_scroll().text_size(z(14.)).text_color(p.text).child(body))
             .into_any_element()
+    }
+
+    /// Claude Desktop's note layout (band-layout.js m_/s_/o_): a row of texts then buttons, or a
+    /// column ending in a row of buttons, becomes copy that wraps plus an actions group (gap-sm,
+    /// wrapping under the copy when narrow). role=dismiss leaves the actions as the × at the
+    /// right; for the you-should-know plugin (Desktop's keepsButtonsInView) dimColor buttons go
+    /// into a ⋯ menu and the first word run becomes the title line above text-secondary copy.
+    fn ui_note(&self, node: &serde_json::Value, n: &mut u64, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use serde_json::Value;
+        let (column, copy, btns) = note_split(node)?;
+        let keeps = btns.iter().any(|b| b["press"]["plugin"].as_str().is_some_and(|s| s.contains("you-should-know")));
+        let dismiss = btns.iter().find(|b| b["props"]["role"] == "dismiss");
+        let (more, acts): (Vec<&Value>, Vec<&Value>) = btns.iter().filter(|b| b["props"]["role"] != "dismiss").partition(|b| keeps && b["props"]["dimColor"] == true);
+
+        let gap = z(8.); // --cds-gap-sm
+        let mut actions = h_flex().flex_none().flex_wrap().items_center().gap(gap).max_w_full().children(acts.iter().filter_map(|b| self.ui_node(b, n, p, cx)));
+        if !more.is_empty() {
+            *n += 1;
+            let entity = cx.entity();
+            let items: Vec<(String, String, u64)> = more.iter().filter_map(|b| Some((ui_text(b), b["press"]["plugin"].as_str()?.to_string(), b["press"]["handle"].as_u64()?))).collect();
+            actions = actions.child(Button::new(eid("agent-more", *n)).ghost().xsmall().icon(Icon::empty().path(bx!("dots-horizontal-rounded"))).tooltip(self.i18n.t("band-more")).dropdown_menu(move |mut menu, _, _| {
+                for (label, plugin, h) in &items {
+                    let (e, plugin, h) = (entity.clone(), plugin.clone(), *h);
+                    menu = menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| e.read(cx).agent_ui_press(&plugin, h)));
+                }
+                menu
+            }));
+        }
+
+        let titled = (keeps && column).then(|| note_title(copy[0])).flatten();
+
+        let inner = if column {
+            let mut body = v_flex().flex_1().min_w_0().items_start().gap(gap);
+            let from = if let Some((title, rest)) = &titled {
+                let line = div().w_full().min_w_0().text_color(p.muted).children(self.ui_node(rest, n, p, cx));
+                body = body.child(div().whitespace_nowrap().text_color(p.text).child(title.clone())).child(line);
+                1
+            } else {
+                0
+            };
+            body.children(copy[from..].iter().filter_map(|c| self.ui_node(c, n, p, cx))).child(actions).into_any_element()
+        } else {
+            let line = div().flex().flex_auto().flex_wrap().items_baseline().min_w_0().max_w_full().children(copy.iter().filter_map(|c| self.ui_node(c, n, p, cx)));
+            h_flex().flex_1().flex_wrap().items_start().gap(gap).min_w_0().child(line).child(actions).into_any_element()
+        };
+        Some(match dismiss {
+            Some(x) => h_flex().w_full().items_start().gap(z(5.)).child(inner).child(div().flex_none().ml(z(5.)).children(self.ui_node(x, n, p, cx))).into_any_element(),
+            None => inner,
+        })
     }
 
     fn ui_node(&self, node: &serde_json::Value, n: &mut u64, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2051,6 +2149,11 @@ impl Moe {
             Some("error") => Some(p.red),
             _ => None,
         };
+        if node["type"] == "Box"
+            && let Some(note) = self.ui_note(node, n, p, cx)
+        {
+            return Some(note);
+        }
         let el = match node["type"].as_str()? {
             "engine" => return None,
             "Box" => {
@@ -2063,12 +2166,28 @@ impl Moe {
                     .into_any_element()
             }
             "Text" => {
-                let color = tone(&props["color"]).unwrap_or(if props["dimColor"] == true { p.subtle } else { p.text });
-                h_flex()
-                    .text_color(color)
-                    .when(props["bold"] == true, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .when(props["wrap"] == "truncate-end", |d| d.min_w_0().truncate())
-                    .children(kids(self, n, cx))
+                // Unset colour inherits, as nested Text does in Ink (the note copy is text-secondary).
+                let color = tone(&props["color"]).or((props["dimColor"] == true).then_some(p.subtle));
+                let all_str = node["children"].as_array().is_some_and(|c| c.iter().all(serde_json::Value::is_string));
+                // Desktop's copyLine: wraps, truncates only when the plugin asks for truncate-end.
+                let d = if props["wrap"] == "truncate-end" {
+                    h_flex().min_w_0().truncate().children(kids(self, n, cx))
+                } else if all_str {
+                    div().child(ui_text(node))
+                } else {
+                    div().flex().flex_wrap().items_baseline().children(kids(self, n, cx))
+                };
+                d.when_some(color, Styled::text_color).when(props["bold"] == true, |d| d.font_weight(FontWeight::SEMIBOLD)).into_any_element()
+            }
+            "Button" if props["role"] == "dismiss" => {
+                *n += 1;
+                let (plugin, handle) = (node["press"]["plugin"].as_str().unwrap_or_default().to_string(), node["press"]["handle"].as_u64());
+                Button::new(eid("agent-x", *n))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::empty().path(bx!("x")))
+                    .tooltip(ui_text(node))
+                    .when_some(handle, |b, h| b.on_click(cx.listener(move |this, _, _, _| this.agent_ui_press(&plugin, h))))
                     .into_any_element()
             }
             "Button" => {
@@ -2084,9 +2203,9 @@ impl Moe {
                 h_flex()
                     .id(eid("agent-btn", *n))
                     .gap(z(4.))
-                    .px(z(12.))
+                    .px(z(10.)) // --cds-pad-md
                     .py(z(4.))
-                    .rounded(z(8.))
+                    .rounded(z(7.)) // --cds-radius
                     .text_color(color)
                     .when(primary, |d| d.bg(p.text))
                     .when(!primary, |d| d.hover(move |st| st.bg(p2.hover).text_color(p2.text)))
@@ -2123,7 +2242,7 @@ impl Moe {
             .px(z(GUTTER))
             .gap(z(6.))
             .children(bands.into_iter().map(|((plugin, id), b)| {
-                let mut top = h_flex().gap(z(10.)).font_family(mono.clone()).text_size(z(12.5));
+                let mut top = h_flex().flex_wrap().gap(z(10.)).font_family(mono.clone()).text_size(z(12.5));
                 for (n, c) in b.chips.iter().enumerate() {
                     let el = click(plugin.clone(), c.action.clone(), format!("{plugin}-{id}-chip-{n}"), cx);
                     top = top.child(el.when(c.on, |d| d.text_color(p.acc).font_weight(FontWeight::BOLD).child(format!("[ {} ]", c.label))).when(!c.on, |d| d.text_color(p.subtle).child(c.label.clone())));
@@ -2735,5 +2854,46 @@ impl Render for Moe {
             )
             .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(&p, cx)))
             .when(booting, |d| d.child(self.splash(&p)))
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::{note_split, note_title, ui_text};
+    use serde_json::json;
+
+    fn btn(label: &str, props: &serde_json::Value) -> serde_json::Value {
+        let mut b = json!({"type": "Button", "props": props.clone(), "press": {"plugin": "cc-plugin-you-should-know@builtin", "handle": 1}});
+        b["props"]["label"] = json!(label);
+        b
+    }
+
+    #[test]
+    fn heads_up_column_splits_into_title_copy_and_buttons() {
+        let text = json!({"type": "Text", "props": {"wrap": "truncate-end"}, "children": [{"type": "Text", "props": {"bold": true}, "children": ["Heads up · "]}, "O restart completo pegou o card #23 no meio."]});
+        let buttons = json!({"type": "Box", "props": {"gap": 1}, "children": [btn("Learn more", &json!({})), " ", btn("Dismiss", &json!({"role": "dismiss"}))]});
+        let note = json!({"type": "Box", "props": {"flexDirection": "column"}, "children": [{"type": "Box", "children": [text]}, buttons]});
+
+        let (column, copy, btns) = note_split(&note).unwrap();
+        assert!(column);
+        assert_eq!(copy.len(), 1);
+        assert_eq!(btns.iter().map(|b| ui_text(b)).collect::<Vec<_>>(), ["Learn more", "Dismiss"]);
+
+        let (title, rest) = note_title(copy[0]).unwrap();
+        assert_eq!(title, "Heads up");
+        assert_eq!(ui_text(&rest), "O restart completo pegou o card #23 no meio.");
+        assert!(rest["props"]["wrap"].is_null(), "the copy wraps instead of truncating");
+    }
+
+    #[test]
+    fn row_of_texts_then_buttons_splits_and_others_do_not() {
+        let row = json!({"type": "Box", "children": [{"type": "Text", "children": ["hi"]}, btn("Go", &json!({}))]});
+        let (column, copy, btns) = note_split(&row).unwrap();
+        assert!(!column && copy.len() == 1 && btns.len() == 1);
+
+        let buttons_first = json!({"type": "Box", "children": [btn("Go", &json!({})), {"type": "Text", "children": ["hi"]}]});
+        assert!(note_split(&buttons_first).is_none());
+        let no_buttons = json!({"type": "Box", "props": {"flexDirection": "column"}, "children": [{"type": "Text", "children": ["a"]}, {"type": "Text", "children": ["b"]}]});
+        assert!(note_split(&no_buttons).is_none());
     }
 }
