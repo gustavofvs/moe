@@ -121,6 +121,17 @@ impl Tool {
     }
 }
 
+/// What a one-line row shows of a title: its first non-empty line, with "…" when more follows
+/// (a heredoc command would otherwise break the row into many lines; `truncate()` keeps newlines).
+pub fn one_line(s: &str) -> String {
+    let mut lines = s.lines().filter(|l| !l.trim().is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(l), Some(_)) => format!("{}…", l.trim_end()),
+        (Some(l), None) => l.to_string(),
+        (None, _) => String::new(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepStatus {
     Pending,
@@ -628,6 +639,15 @@ mod tests {
 
     fn up(u: Value) -> Value {
         json!({"sessionId": "s", "update": u})
+    }
+
+    #[test]
+    fn one_line_keeps_the_first_line_of_a_heredoc() {
+        let cmd = "cd /x; python3 - <<'EOF'\nimport re\np='a'\nEOF";
+        assert_eq!(one_line(cmd), "cd /x; python3 - <<'EOF'…");
+        assert_eq!(one_line("\n  \ncd /x; cargo test\n"), "cd /x; cargo test");
+        assert_eq!(one_line("cd /x; cargo test"), "cd /x; cargo test");
+        assert_eq!(one_line(""), "");
     }
 
     #[test]

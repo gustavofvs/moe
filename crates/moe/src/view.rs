@@ -17,7 +17,7 @@ use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::TextView;
 use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
-use moe_core::{Artifact, ChartKind, ChartSpec, Decision, Diff, Img, Item, Next, Permission, Segment, Step, StepStatus, Tool, ToolStatus};
+use moe_core::{Artifact, ChartKind, ChartSpec, Decision, Diff, Img, Item, Next, Permission, Segment, Step, StepStatus, Tool, ToolStatus, one_line};
 
 use crate::app::*;
 use crate::bx;
@@ -1533,7 +1533,7 @@ impl Moe {
         // Claude: live → the current step, shimmering; settled → a summary of what was done
         // ("Ran 4 commands, read icon.png, Used backboard"). Time only past a minute.
         let label: AnyElement = if live {
-            let current = tools.last().map(|t| t.title.replace(&base, "")).unwrap_or_default();
+            let current = tools.last().map(|t| one_line(&t.title.replace(&base, ""))).unwrap_or_default();
             let secs = s.turn_started.map_or(0, |t| t.elapsed().as_secs());
             h_flex()
                 .gap(z(6.))
@@ -1550,7 +1550,7 @@ impl Moe {
                     let verb = i.t(if t.kind == "read" { "verb-read" } else { "verb-edited" });
                     h_flex().gap(z(5.)).min_w_0().child(div().text_color(p.subtle).child(verb)).child(div().min_w_0().truncate().text_color(p.text).child(file)).into_any_element()
                 }
-                _ => div().min_w_0().truncate().child(t.title.replace(&base, "")).into_any_element(),
+                _ => div().min_w_0().truncate().child(one_line(&t.title.replace(&base, ""))).into_any_element(),
             }
         } else {
             let mut text = steps_summary(i, &tools, &base);
@@ -1616,7 +1616,7 @@ impl Moe {
             .text_color(p.muted)
             .hover(move |st| st.text_color(p.text))
             .child(status)
-            .child(div().min_w_0().truncate().child(format!("{} {suffix}", rel(&t.title))))
+            .child(div().min_w_0().truncate().child(format!("{} {suffix}", one_line(&rel(&t.title)))))
             .when(add + rem > 0, |d| {
                 d.child(h_flex().gap(z(4.)).text_size(z(12.)).font_family(mono.clone()).child(div().text_color(p.green).child(format!("+{add}"))).child(div().text_color(p.red).child(format!("−{rem}"))))
             })
@@ -1721,7 +1721,7 @@ impl Moe {
                 .text_size(z(13.))
                 .text_color(p.subtle)
                 .child(icon(bx!("shield-quarter"), 13., p.subtle))
-                .child(div().min_w_0().truncate().child(format!("{a} · {}", perm.title.replace(&base, ""))))
+                .child(div().min_w_0().truncate().child(format!("{a} · {}", one_line(&perm.title.replace(&base, "")))))
                 .into_any_element();
         }
         let card = v_flex()
@@ -1737,7 +1737,7 @@ impl Moe {
                     .text_size(z(14.))
                     .child(icon(bx!("shield-quarter"), 16., p.amber))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(i.t("permission")))
-                    .child(div().min_w_0().truncate().text_color(p.muted).child(perm.title.replace(&base, ""))),
+                    .child(div().min_w_0().truncate().text_color(p.muted).child(one_line(&perm.title.replace(&base, "")))),
             )
             .when_some(perm.command.clone(), |d, c| d.child(div().px(z(10.)).py(z(7.)).rounded(z(8.)).bg(p.code_bg).font_family(mono).text_size(z(13.)).child(c)))
             .child(match &perm.answer {
