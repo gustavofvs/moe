@@ -550,7 +550,7 @@ impl Moe {
                         }),
                 );
                 if let Some(c) = coord {
-                    for w in self.sessions.iter().filter(|w| w.parent == Some(c.id) && !w.archived) {
+                    for w in self.sessions.iter().filter(|w| w.parent == Some(c.id) && !w.archived && w.role != "side") {
                         list = list.child(self.session_row(w, 26., p, cx));
                     }
                 }
