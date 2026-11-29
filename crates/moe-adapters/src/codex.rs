@@ -96,14 +96,7 @@ impl Codex {
 
         me.call("initialize", json!({"clientInfo": {"name": "moe", "title": "Moe", "version": env!("CARGO_PKG_VERSION")}}))?;
         me.send(&json!({"jsonrpc": "2.0", "method": "initialized"}));
-        let servers: serde_json::Map<String, Value> = mcp
-            .iter()
-            .map(|(name, cmd, args, env)| {
-                let env: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-                (name.clone(), json!({"command": cmd, "args": args, "env": env}))
-            })
-            .collect();
-        let config = json!({"mcp_servers": servers});
+        let config = thread_config(mcp);
         let t = match &choice.resume {
             Some(id) => {
                 tracing::info!(thread = %id, "resuming codex thread");
@@ -199,6 +192,20 @@ struct Translate {
     streamed: HashSet<String>,
 }
 
+/// Per-thread config for thread/start and thread/resume.
+/// User hooks are off: they are written for other hosts (Xirp, Orca, ai-memory...), run synchronously
+/// before the turn and, when one stalls, the turn never starts (only `thread/status/changed` comes back).
+fn thread_config(mcp: &[(String, String, Vec<String>, Vec<(String, String)>)]) -> Value {
+    let servers: serde_json::Map<String, Value> = mcp
+        .iter()
+        .map(|(name, cmd, args, env)| {
+            let env: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            (name.clone(), json!({"command": cmd, "args": args, "env": env}))
+        })
+        .collect();
+    json!({"mcp_servers": servers, "features": {"hooks": false}})
+}
+
 /// model/list → `{currentModelId, availableModels: [{modelId, name, efforts}]}`.
 fn models_from_list(v: &Value) -> Value {
     let list = v["data"].as_array().or(v["models"].as_array()).cloned().unwrap_or_default();
@@ -289,6 +296,7 @@ impl Translate {
     fn notification(&mut self, me: &Arc<Codex>, method: &str, p: &Value) {
         match method {
             "turn/started" => *me.turn.lock().unwrap() = p["turn"]["id"].as_str().map(str::to_string),
+            "hook/started" | "hook/completed" => tracing::debug!(method, id = %p["run"]["id"], status = %p["run"]["status"], "codex hook"),
             "item/agentMessage/delta" => {
                 self.streamed.insert(p["itemId"].as_str().unwrap_or_default().to_string());
                 self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": p["delta"]}}));
@@ -391,6 +399,13 @@ impl Translate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_config_disables_hooks_and_maps_mcp() {
+        let c = thread_config(&[("moe".into(), "/bin/moe".into(), vec!["mcp".into()], vec![("MOE_SESSION".into(), "3".into())])]);
+        assert_eq!(c["features"]["hooks"], false);
+        assert_eq!(c["mcp_servers"]["moe"], json!({"command": "/bin/moe", "args": ["mcp"], "env": {"MOE_SESSION": "3"}}));
+    }
 
     #[test]
     fn shell_wrapper_is_stripped() {
