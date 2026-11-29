@@ -1096,6 +1096,7 @@ impl Moe {
             this.update(cx, |this, cx| this.turn_done(sid, r, cx)).ok();
         })
         .detach();
+        self.worker_resumed(sid, cx);
         self.ensure_ticking(cx);
         cx.notify();
     }

@@ -421,7 +421,7 @@ impl Db {
 
     /// The project's cards that count as WIP ([`Card::in_wip`]).
     pub fn wip(&self, project: &str) -> Result<i64> {
-        Ok(self.cards(Some(project))?.iter().filter(|c| c.in_wip()).count() as i64)
+        Ok(i64::try_from(self.cards(Some(project))?.iter().filter(|c| c.in_wip()).count()).unwrap_or(i64::MAX))
     }
 }
 
