@@ -713,6 +713,7 @@ impl Moe {
                 store::with("heartbeat", |db| db.heartbeat(c.id, c.lease_epoch, LEASE));
             }
         }
+        self.release_orphaned_leases(cx);
         let expired = store::with("expire", |db| db.expire_leases(moe_db::now())).unwrap_or_default();
         for id in expired {
             // Fencing: the old worker is stopped; its epoch can no longer write.
@@ -724,6 +725,14 @@ impl Moe {
             if let Some(c) = store::with("card", |db| db.card(id)) {
                 self.notify_coordinator(&PathBuf::from(&c.project), format!("card #{id} \"{}\": its worker went silent and lost the lease; it is back in the inbox", c.title), c.urgent, cx);
             }
+            self.board_changed(cx);
+        }
+    }
+
+    /// The one rule for a worker that is archived, ended or removed: a card it left in
+    /// `needs_you` stops holding a WIP slot (other lanes expire through their lease).
+    pub fn release_orphaned_leases(&mut self, cx: &mut Context<Self>) {
+        if !store::with("release orphans", |db| db.release_orphaned_leases()).unwrap_or_default().is_empty() {
             self.board_changed(cx);
         }
     }

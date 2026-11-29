@@ -480,6 +480,7 @@ impl Moe {
             }
         }
         self.save(id);
+        self.release_orphaned_leases(cx);
         self.current = None;
         cx.notify();
     }

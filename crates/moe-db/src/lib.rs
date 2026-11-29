@@ -402,6 +402,24 @@ impl Db {
         Ok(ids)
     }
 
+    /// Cards in `needs_you` (which never expire) whose holder session is archived or gone:
+    /// the lease ends so they stop holding a WIP slot; the card keeps its lane. Returns their ids.
+    pub fn release_orphaned_leases(&self) -> Result<Vec<i64>> {
+        let ids: Vec<i64> = {
+            let mut st = self.conn.prepare(
+                "SELECT id FROM cards WHERE lane = 'needs_you' AND session_key IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.key = cards.session_key AND s.archived = 0)",
+            )?;
+            st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            self.release(*id)?;
+            self.log(*id, "lease", "its worker was archived or removed: lease released")?;
+            tracing::info!(id, "orphaned lease released");
+        }
+        Ok(ids)
+    }
+
     pub fn add_spent(&self, id: i64, tokens: i64) -> Result<()> {
         self.conn.execute("UPDATE cards SET spent_tokens = spent_tokens + ?2 WHERE id = ?1", params![id, tokens])?;
         Ok(())
@@ -541,6 +559,32 @@ mod tests {
         assert_eq!(db.wip("p").unwrap(), 1, "needs_you without a lease does not count");
         db.release(blocked).unwrap();
         assert_eq!(db.wip("p").unwrap(), 0);
+    }
+
+    #[test]
+    fn archived_or_removed_workers_free_their_needs_you_cards() {
+        let db = Db::memory().unwrap();
+        let ttl = Duration::from_secs(60);
+        let worker = |k: &str, archived: bool| SessionRow { key: k.into(), agent: "claude".into(), cwd: "/x".into(), perm_mode: "default".into(), role: "worker".into(), transcript: "{}".into(), archived, ..Default::default() };
+        let held = |title: &str, key: &str, lane: &str| {
+            let id = card(&db, title, false);
+            db.lease(id, key, None, None, ttl).unwrap();
+            db.move_card(id, lane, None, None).unwrap();
+            id
+        };
+        db.save_session(&worker("live", false)).unwrap();
+        db.save_session(&worker("arch", false)).unwrap();
+        let waiting = held("waiting", "live", "needs_you");
+        let archived = held("archived", "arch", "needs_you");
+        let removed = held("removed", "gone", "needs_you");
+        let building = held("building", "gone", "building");
+        assert_eq!(db.release_orphaned_leases().unwrap(), vec![removed]);
+        db.save_session(&worker("arch", true)).unwrap();
+        assert_eq!(db.release_orphaned_leases().unwrap(), vec![archived]);
+        assert_eq!(db.card(archived).unwrap().lane, "needs_you", "the card keeps its lane");
+        assert!(db.card(waiting).unwrap().session_key.is_some(), "a live worker keeps its card");
+        assert!(db.card(building).unwrap().session_key.is_some(), "building leases expire on their own");
+        assert_eq!(db.wip("p").unwrap(), 2);
     }
 
     #[test]
