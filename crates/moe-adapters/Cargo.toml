@@ -1,0 +1,15 @@
+[package]
+name = "moe-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+moe-acp.workspace = true
+
+[lints]
+workspace = true

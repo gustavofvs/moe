@@ -1,0 +1,209 @@
+//! Sessions MCP: lets an agent inside Moe see and drive other Moe sessions.
+//!
+//! Tool names and shapes follow Claude Desktop's `ccd_session`, `ccd_session_mgmt` and
+//! `ccd_turn` servers (docs/claude-desktop-sessions-re.md), so prompts written for
+//! Claude Code transfer. Each agent gets `moe mcp` as a stdio MCP server; that process
+//! forwards calls over a Unix socket to the running app, which owns the sessions.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+#[derive(Debug, thiserror::Error)]
+pub enum McpError {
+    #[error("socket {path}: {source}")]
+    Socket { path: PathBuf, source: std::io::Error },
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T, E = McpError> = std::result::Result<T, E>;
+
+/// A tool call forwarded to the app. `from` is the Moe session the agent runs in.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub tool: String,
+    pub args: Value,
+    pub from: Option<u64>,
+}
+
+/// Where the app sends the tool's text result (or error).
+pub type Reply = std::sync::mpsc::Sender<std::result::Result<String, String>>;
+
+pub fn socket_path() -> PathBuf {
+    std::env::var_os("MOE_SOCK").map_or_else(
+        || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support/Moe/moe.sock"),
+        PathBuf::from,
+    )
+}
+
+/// ACP `McpServer` entry that runs this binary as the sessions MCP for session `sid`.
+pub fn server_entry(exe: &Path, sid: u64) -> Value {
+    json!({"name": "moe", "command": exe, "args": ["mcp"], "env": [
+        {"name": "MOE_SESSION", "value": sid.to_string()},
+        {"name": "MOE_SOCK", "value": socket_path()}
+    ]})
+}
+
+/// App side: accepts connections, one JSON request line → one JSON reply line.
+pub fn listen(path: &Path, on: impl Fn(Request, Reply) + Send + Sync + 'static) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A stale socket from a crashed run blocks bind.
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).map_err(|source| McpError::Socket { path: path.into(), source })?;
+    tracing::info!(path = %path.display(), "sessions MCP listening");
+    let on = std::sync::Arc::new(on);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let on = on.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = serve_conn(conn, &*on) {
+                    tracing::warn!(error = %e, "sessions MCP connection failed");
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+fn serve_conn(conn: UnixStream, on: &(dyn Fn(Request, Reply) + Send + Sync)) -> Result<()> {
+    let mut w = conn.try_clone()?;
+    for line in BufReader::new(conn).lines() {
+        let v: Value = serde_json::from_str(&line?)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        on(Request { tool: v["tool"].as_str().unwrap_or_default().into(), args: v["args"].clone(), from: v["from"].as_u64() }, tx);
+        let r = rx.recv().unwrap_or_else(|_| Err("moe dropped the request".into()));
+        let out = match r {
+            Ok(text) => json!({"ok": text}),
+            Err(e) => json!({"err": e}),
+        };
+        writeln!(w, "{out}")?;
+    }
+    Ok(())
+}
+
+/// Tool definitions (MCP `tools/list`).
+pub fn tools() -> Value {
+    let id = json!({"type": "string", "description": "Moe session id (from list_sessions), or \"self\""});
+    json!([
+        {"name": "list_sessions", "description": "List Moe's sessions: id, title, agent, folder, status (running/idle/connecting/closed), parent, plan and last message. Read-only.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "get_session", "description": "One session's state: status, plan with step statuses, last agent message, turns and tokens.",
+         "inputSchema": {"type": "object", "properties": {"session_id": id}, "required": ["session_id"]}},
+        {"name": "start_session", "description": "Start a separate session (a worker) for a task while you stay with the user. Give a complete brief: task, files/area, and what done looks like; the worker sees nothing of this conversation. It runs on its own; check it later with get_session. One writer per set of files: never start two sessions that edit the same files. A worker's report is a claim, not proof: verify its diff before telling the user it is done.",
+         "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "Under 60 chars"},
+            "prompt": {"type": "string", "description": "The brief: task, files/area, what done looks like"},
+            "background": {"type": "string", "description": "Goal, decisions, constraints, how this piece fits"},
+            "agent": {"type": "string", "enum": ["claude", "codex", "agy"], "description": "Defaults to your own agent"},
+            "cwd": {"type": "string", "description": "Absolute folder; defaults to yours"}}, "required": ["title", "prompt"]}},
+        {"name": "send_message", "description": "Send a message to another session as its next user turn. Refused while that session is running.",
+         "inputSchema": {"type": "object", "properties": {"session_id": id, "message": {"type": "string"}}, "required": ["session_id", "message"]}},
+        {"name": "dismiss_task", "description": "Stop and remove a session you started.",
+         "inputSchema": {"type": "object", "properties": {"session_id": id}, "required": ["session_id"]}},
+        {"name": "update_plan", "description": "Keep the task list Moe shows under your latest message: the whole plan (1-12 steps, imperative, at most ~7 words each) with exactly one step in_progress. Send it alongside another tool call, never alone.",
+         "inputSchema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["items"]}},
+        {"name": "mark_chapter", "description": "Mark the start of a new phase of work in the transcript (shown as a chapter divider).",
+         "inputSchema": {"type": "object", "properties": {"title": {"type": "string", "description": "2-5 words"}}, "required": ["title"]}},
+        {"name": "artifact", "description": "Publish a development artifact Moe shows as a card and opens in a side panel: a doc (markdown), a chart (JSON {type: bar|line|area|pie, title, data: [{label, value}]}), an svg diagram, a diff, code, html (opened in the browser) or mermaid source. Use it for things the user will look at again (designs, plans, reports, data), not for chat answers. Updating the same id makes a new version. Small charts can also go inline in a message as a ```chart fence with the same JSON.",
+         "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "Omit to create; the id from a previous call to update it"},
+            "kind": {"type": "string", "enum": ["markdown", "chart", "svg", "diff", "code", "html", "mermaid"]},
+            "title": {"type": "string", "description": "Short title, shown on the card"},
+            "content": {"type": "string", "description": "The artifact itself (Markdown text, chart JSON, SVG source, unified diff, code, HTML, mermaid)"}}, "required": ["content"]}},
+        {"name": "wrap_up", "description": "Close a turn that changed files or ran commands: a 2-3 sentence recap (<=300 chars) of what is now true, including what is NOT done or verified. It becomes the session's status and the report a parent session reads.",
+         "inputSchema": {"type": "object", "properties": {"recap": {"type": "string"}, "ask": {"type": "string", "description": "One decision question for the user, if any"}}, "required": ["recap"]}}
+    ])
+}
+
+/// `moe mcp`: stdio MCP server that forwards tool calls to the app.
+pub fn serve_stdio() -> Result<()> {
+    let from: Option<u64> = std::env::var("MOE_SESSION").ok().and_then(|s| s.parse().ok());
+    let path = socket_path();
+    let mut conn: Option<(UnixStream, BufReader<UnixStream>)> = None;
+    let mut out = std::io::stdout();
+    tracing::info!(?from, sock = %path.display(), "sessions MCP (stdio) started");
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let Some(id) = msg.get("id").cloned() else { continue };
+        let result = match msg["method"].as_str().unwrap_or_default() {
+            "initialize" => json!({
+                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "moe", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Moe sessions: start workers for separable tasks with start_session (complete brief, one writer per set of files), check them with get_session instead of polling in a loop, keep your plan current with update_plan, and close substantial turns with wrap_up (say what is not verified)."
+            }),
+            "ping" => json!({}),
+            "tools/list" => json!({"tools": tools()}),
+            "tools/call" => {
+                let name = msg["params"]["name"].as_str().unwrap_or_default();
+                let mut args = msg["params"]["arguments"].clone();
+                if args["session_id"] == "self"
+                    && let Some(f) = from
+                {
+                    args["session_id"] = json!(f.to_string());
+                }
+                let r = forward(&path, &mut conn, &json!({"tool": name, "args": args, "from": from}));
+                let (text, err) = match r {
+                    Ok(v) if v.get("ok").is_some() => (v["ok"].as_str().unwrap_or_default().to_string(), false),
+                    Ok(v) => (v["err"].as_str().unwrap_or("error").to_string(), true),
+                    Err(e) => {
+                        conn = None;
+                        (format!("Moe is not reachable ({e}). Is the app running?"), true)
+                    }
+                };
+                json!({"content": [{"type": "text", "text": text}], "isError": err})
+            }
+            m => {
+                writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unknown method {m}")}}))?;
+                out.flush()?;
+                continue;
+            }
+        };
+        writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result}))?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn forward(path: &Path, conn: &mut Option<(UnixStream, BufReader<UnixStream>)>, req: &Value) -> Result<Value> {
+    if conn.is_none() {
+        let s = UnixStream::connect(path).map_err(|source| McpError::Socket { path: path.into(), source })?;
+        let r = BufReader::new(s.try_clone()?);
+        *conn = Some((s, r));
+    }
+    let (w, r) = conn.as_mut().expect("connected above");
+    writeln!(w, "{req}")?;
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_round_trip() {
+        let path = std::env::temp_dir().join(format!("moe-test-{}.sock", std::process::id()));
+        listen(&path, |req, reply| {
+            let _ = reply.send(if req.tool == "list_sessions" { Ok(format!("from {:?}", req.from)) } else { Err("nope".into()) });
+        })
+        .unwrap();
+        let mut conn = None;
+        let ok = forward(&path, &mut conn, &json!({"tool": "list_sessions", "args": {}, "from": 3})).unwrap();
+        assert_eq!(ok["ok"], "from Some(3)");
+        let err = forward(&path, &mut conn, &json!({"tool": "x", "args": {}})).unwrap();
+        assert_eq!(err["err"], "nope");
+        assert!(tools().as_array().unwrap().iter().any(|t| t["name"] == "start_session"));
+        let _ = std::fs::remove_file(&path);
+    }
+}

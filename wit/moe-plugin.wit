@@ -1,0 +1,150 @@
+/// Moe plugin API, version 0.1.
+///
+/// A plugin is a WebAssembly component of the `plugin` world. It runs sandboxed by
+/// wasmtime: no files, network, env or processes except through the interfaces below,
+/// and every call that reaches outside the plugin is checked against the permissions
+/// declared in its plugin.json. Write plugins with the TypeScript SDK in
+/// plugins/sdk (`@moe/plugin-sdk`); this file is the contract underneath it.
+package moe:plugin@0.1.0;
+
+/// Data shared by every interface.
+interface types {
+    /// What the orchestrator concluded at the end of a turn.
+    enum decision { done, fix-now, verify, next-step, resume, loop, round-limit, cancelled, refused, off }
+
+    record usage {
+        cost-usd: option<f64>,
+        tokens: u64,
+        turns: u32,
+        agent-secs: u64,
+        /// Context window use, 0.0–1.0.
+        context: f32,
+    }
+
+    record session {
+        id: u64,
+        title: string,
+        /// Project folder name.
+        project: string,
+        cwd: string,
+        /// claude, codex or agy.
+        agent: string,
+        /// "repo:branch" when the folder is a git checkout.
+        branch: option<string>,
+        /// The agent's own session id (ACP).
+        acp-id: option<string>,
+        usage: usage,
+        last-message: option<string>,
+    }
+
+    record turn-end {
+        session: session,
+        decision: decision,
+        /// The failing command for fix-now/loop, the step for next-step.
+        detail: option<string>,
+    }
+
+    record action-event {
+        /// The `action` of the clicked chip, button, panel or item.
+        action: string,
+        /// The session open when it was clicked.
+        session: option<session>,
+    }
+
+    variant event {
+        /// Once, right after the plugin is instantiated.
+        load,
+        /// Every `every` seconds (plugin.json); seconds since start.
+        tick(u64),
+        session-start(session),
+        turn-end(turn-end),
+        /// The user switched to this session.
+        focus(session),
+        action(action-event),
+    }
+}
+
+/// Logging to Moe's log (~/Library/Logs/Moe/moe.log). Always allowed.
+interface log {
+    enum level { debug, info, warn, error }
+    write: func(level: level, message: string);
+}
+
+/// The app around the plugin.
+interface app {
+    /// UI language: "en" or "pt-BR". Always allowed.
+    lang: func() -> string;
+    /// The user's home folder. Always allowed.
+    home: func() -> string;
+    /// Sends a message to a session as its next user turn. Permission: "send".
+    send: func(session: u64, text: string) -> result<_, string>;
+    /// Puts text on the clipboard. Permission: "copy".
+    copy: func(text: string) -> result<_, string>;
+    /// Opens a file or app with macOS. Permission: "open:<path prefix>".
+    open: func(path: string) -> result<_, string>;
+}
+
+/// Drawing inside Moe. Permission: "ui".
+interface ui {
+    enum color { accent, red, amber, green, muted }
+
+    record chip { label: string, on: bool, action: string }
+    record button { label: string, action: string }
+    record metric { label: string, value: string, sub: option<string> }
+    record notice { text: string, buttons: list<button> }
+
+    /// A strip above the composer, like a Claude Code plugin's status band.
+    record band {
+        chips: list<chip>,
+        buttons: list<button>,
+        metrics: list<metric>,
+        notice: option<notice>,
+    }
+
+    record item { text: string, color: color, action: option<string> }
+
+    /// A section in the sidebar.
+    record panel { title: string, items: list<item>, action: option<string> }
+
+    /// Shows, replaces (same id) or, with none, removes a band.
+    set-band: func(id: string, band: option<band>) -> result<_, string>;
+    /// Shows, replaces (same id) or, with none, removes a sidebar panel.
+    set-panel: func(id: string, panel: option<panel>) -> result<_, string>;
+}
+
+/// Read-only file access. Permission: "read:<path prefix>" ("~/" allowed).
+interface fs {
+    /// None when the file does not exist.
+    read-text: func(path: string) -> result<option<string>, string>;
+    exists: func(path: string) -> result<bool, string>;
+}
+
+/// MCP servers. Permission: "mcp:<command prefix>".
+interface mcp {
+    /// A stdio MCP server handed to every new agent session.
+    record server {
+        name: string,
+        command: string,
+        args: list<string>,
+        env: list<tuple<string, string>>,
+    }
+
+    register: func(server: server) -> result<_, string>;
+    /// One tool call on a stdio MCP server: starts it, calls, stops it. Returns the text result.
+    call: func(command: string, args: list<string>, tool: string, arguments-json: string) -> result<string, string>;
+}
+
+/// What a plugin implements.
+interface handler {
+    use types.{event};
+    on-event: func(event: event);
+}
+
+world plugin {
+    import log;
+    import app;
+    import ui;
+    import fs;
+    import mcp;
+    export handler;
+}

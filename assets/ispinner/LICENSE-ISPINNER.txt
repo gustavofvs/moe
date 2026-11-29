@@ -1,0 +1,1 @@
+Blade geometry and timing follow iSpinner (https://github.com/swordray/ispinner), MIT License, Copyright (c) Jianqiu Xiao.

@@ -1,0 +1,15 @@
+[package]
+name = "moe-i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fluent-bundle = "0.16"
+unic-langid = { version = "0.9", features = ["macros"] }
+tracing.workspace = true
+
+
+[lints]
+workspace = true

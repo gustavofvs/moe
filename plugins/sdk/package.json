@@ -1,0 +1,25 @@
+{
+  "name": "@moe/plugin-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript SDK and CLI for Moe plugins (WebAssembly components).",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tsconfig.plugin.json": "./tsconfig.plugin.json"
+  },
+  "types": "./src/index.ts",
+  "bin": {
+    "moe-plugin": "./bin/moe-plugin.mjs"
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "types": "jco guest-types ../../wit --world-name plugin -o src/wit"
+  },
+  "dependencies": {
+    "@bytecodealliance/jco": "^1",
+    "@bytecodealliance/componentize-js": "^0.18",
+    "esbuild": "^0.25",
+    "typescript": "^5"
+  }
+}

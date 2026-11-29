@@ -1,0 +1,181 @@
+//! Moe: a native desktop for producing things with coding agents (Claude Code, Codex,
+//! Antigravity) over ACP, with an orchestrator, Backboard sync and a sessions MCP.
+//!
+//! Subcommands of the same binary:
+//! - `moe mcp`: the sessions MCP server agents get (forwards to the running app).
+//! - `moe acp claude|codex`: Moe's own ACP adapters for those CLIs.
+
+mod app;
+mod assets;
+mod session;
+mod settings;
+mod settings_window;
+mod spinner;
+mod store;
+mod theme;
+mod view;
+
+use std::borrow::Cow;
+
+use color_eyre::eyre::{Result, WrapErr as _, eyre};
+use gpui::{App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, OsAction, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size};
+use gpui_component::{Root, TitleBar, input};
+use moe_i18n::I18n;
+use tracing_subscriber::prelude::*;
+
+use app::*;
+
+fn init_tracing(to_stderr: bool) {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("MOE_LOG").unwrap_or_else(|_| "info,gpui=warn,gpui_component=warn".into());
+    let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Moe");
+    let file = std::fs::create_dir_all(&dir).and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(dir.join("moe.log"))).ok();
+    let reg = tracing_subscriber::registry().with(filter).with(tracing_error::ErrorLayer::default());
+    let file_layer = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f)));
+    // Subcommands own stdout (JSON-RPC), so they log to the file and stderr only.
+    let stderr_layer = to_stderr.then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr));
+    reg.with(file_layer).with(stderr_layer).init();
+}
+
+pub fn menus(i: &I18n) -> Vec<Menu> {
+    let m = |name: String, items: Vec<MenuItem>| Menu { name: name.into(), items, disabled: false };
+    vec![
+        m("Moe".into(), vec![
+            MenuItem::action(i.t("m-settings"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(i.t("m-hide"), Hide),
+            MenuItem::action(i.t("m-hide-others"), HideOthers),
+            MenuItem::action(i.t("m-show-all"), ShowAll),
+            MenuItem::separator(),
+            MenuItem::action(i.t("m-quit"), Quit),
+        ]),
+        m(i.t("m-file"), vec![
+            MenuItem::action(i.t("m-new"), NewSession),
+            MenuItem::action(i.t("m-open-folder"), OpenFolder),
+            MenuItem::action(i.t("m-attach"), AttachImage),
+            MenuItem::separator(),
+            MenuItem::action(i.t("m-stop"), Stop),
+        ]),
+        m(i.t("m-edit"), vec![
+            MenuItem::os_action(i.t("m-undo"), input::Undo, OsAction::Undo),
+            MenuItem::os_action(i.t("m-redo"), input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action(i.t("m-cut"), input::Cut, OsAction::Cut),
+            MenuItem::os_action(i.t("m-copy"), input::Copy, OsAction::Copy),
+            MenuItem::os_action(i.t("m-paste"), input::Paste, OsAction::Paste),
+            MenuItem::os_action(i.t("m-select-all"), input::SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action(i.t("m-copy-last"), CopyLast),
+        ]),
+        m(i.t("m-go"), vec![
+            MenuItem::action(i.t("m-back"), GoBack),
+            MenuItem::action(i.t("m-forward"), GoForward),
+            MenuItem::separator(),
+            MenuItem::action(i.t("m-new"), NewSession),
+        ]),
+        m(i.t("m-view"), vec![
+            MenuItem::action(i.t("sidebar"), ToggleSidebar),
+            MenuItem::action(i.t("overview"), ToggleInspector),
+            MenuItem::action(i.t("m-focus"), FocusComposer),
+            MenuItem::separator(),
+            MenuItem::action(i.t("m-lang"), ToggleLang),
+        ]),
+        m(i.t("m-window"), vec![MenuItem::action(i.t("m-minimize"), Minimize), MenuItem::action(i.t("m-zoom"), Zoom)]),
+        m(i.t("m-help"), vec![MenuItem::action(i.t("m-logs"), OpenLogs), MenuItem::action(i.t("m-plugins-dir"), OpenPluginsDir)]),
+    ]
+}
+
+fn load_fonts(cx: &mut App) {
+    // Atkinson Hyperlegible Next (OFL, assets/fonts/AtkinsonHyperlegibleNext-OFL.txt).
+    let r = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/AtkinsonHyperlegibleNext-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/AtkinsonHyperlegibleNext-Medium.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/AtkinsonHyperlegibleNext-SemiBold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/AtkinsonHyperlegibleNext-Bold.ttf").as_slice()),
+    ]);
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "bundled fonts not loaded; falling back to system font");
+    }
+}
+
+fn main() -> Result<()> {
+    color_eyre::install()?;
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("mcp") => {
+            init_tracing(true);
+            return moe_mcp::serve_stdio().wrap_err("sessions MCP failed");
+        }
+        Some("acp") => {
+            init_tracing(true);
+            let kind = args.get(2).ok_or_else(|| eyre!("usage: moe acp <claude|codex>"))?;
+            return moe_adapters::serve(kind).wrap_err_with(|| format!("{kind} adapter failed"));
+        }
+        Some(other) if !other.starts_with('-') => return Err(eyre!("unknown subcommand {other} (expected mcp or acp)")),
+        _ => {}
+    }
+    init_tracing(true);
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "moe starting");
+
+    gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
+        gpui_component::init(cx);
+        load_fonts(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", NewSession, None),
+            KeyBinding::new("cmd-.", Stop, None),
+            KeyBinding::new("ctrl-cmd-s", ToggleSidebar, None),
+            KeyBinding::new("shift-cmd-l", ToggleLang, None),
+            KeyBinding::new("cmd-o", OpenFolder, None),
+            KeyBinding::new("shift-cmd-a", AttachImage, None),
+            KeyBinding::new("shift-cmd-c", CopyLast, None),
+            KeyBinding::new("cmd-l", FocusComposer, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("alt-cmd-i", ToggleInspector, None),
+            KeyBinding::new("cmd-[", GoBack, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("cmd-]", GoForward, None),
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("alt-cmd-h", HideOthers, None),
+        ]);
+        let lang = settings::Settings::load().lang.as_deref().and_then(moe_i18n::Lang::from_code).unwrap_or_else(moe_i18n::Lang::detect);
+        cx.set_menus(menus(&I18n::new(lang)));
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &OpenLogs, _| {
+            let logs = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Moe/moe.log");
+            let _ = std::process::Command::new("open").arg(logs).spawn();
+        });
+        cx.on_action(|_: &OpenPluginsDir, _| {
+            let dir = moe_plugins::plugins_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("open").arg(dir).spawn();
+        });
+
+        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(860.), px(560.))),
+                window_background: WindowBackgroundAppearance::Blurred,
+                // Claude's 52 px bar: traffic lights centered in it.
+                titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(20.), px(20.))) }),
+                ..TitleBar::window_options()
+            },
+            |window, cx| {
+                theme::apply_theme(Some(window), cx);
+                // gpui-component sizes are in rems: scale them with Claude's zoom.
+                window.set_rem_size(px(16. * theme::ZOOM));
+                let view = cx.new(|cx| Moe::new(window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        );
+        if let Err(e) = opened {
+            tracing::error!(error = %e, "could not open the window");
+            cx.quit();
+        }
+        cx.activate(true);
+    });
+    Ok(())
+}

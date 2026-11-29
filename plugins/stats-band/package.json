@@ -1,0 +1,15 @@
+{
+  "name": "moe-plugin-stats-band",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Example: a status band with the session numbers.",
+  "scripts": {
+    "build": "moe-plugin build",
+    "install-plugin": "moe-plugin install",
+    "check": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@moe/plugin-sdk": "*"
+  }
+}

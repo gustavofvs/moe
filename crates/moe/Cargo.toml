@@ -1,0 +1,30 @@
+[package]
+name = "moe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "moe"
+
+[dependencies]
+anyhow.workspace = true
+color-eyre.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-error.workspace = true
+base64.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+gpui_platform.workspace = true
+gpui-kit-assets.workspace = true
+moe-acp.workspace = true
+moe-core.workspace = true
+moe-i18n.workspace = true
+moe-mcp.workspace = true
+moe-adapters.workspace = true
+moe-plugins.workspace = true
+
+[lints]
+workspace = true

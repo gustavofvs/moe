@@ -1,0 +1,19 @@
+{
+  "name": "backboard",
+  "version": "0.2.0",
+  "description": "Keeps Backboard in step with your sessions: gives agents the board's MCP, opens a task per session, closes it when the orchestrator verifies, and shows what is \"now\".",
+  "every": 5,
+  "permissions": [
+    "ui",
+    "read:/Applications/Backboard.app",
+    "read:~/Applications/Backboard.app",
+    "read:~/git/personal/backboard/dist",
+    "read:~/Library/Application Support/Backboard",
+    "mcp:/Applications/Backboard.app",
+    "mcp:~/Applications/Backboard.app",
+    "mcp:~/git/personal/backboard/dist",
+    "open:/Applications/Backboard.app",
+    "open:~/Applications/Backboard.app",
+    "open:~/git/personal/backboard/dist"
+  ]
+}

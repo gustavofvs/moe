@@ -1,0 +1,15 @@
+{
+  "name": "moe-plugin-backboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Keeps Backboard in step with Moe sessions.",
+  "scripts": {
+    "build": "moe-plugin build",
+    "install-plugin": "moe-plugin install",
+    "check": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@moe/plugin-sdk": "*"
+  }
+}

@@ -1,0 +1,7 @@
+/target
+/dist
+/plugins/node_modules
+/plugins/dist
+# Built by scripts/build-plugins.sh (bundle.sh runs it when they are missing).
+/assets/plugins/*.wasm
+/plugins/*/dist

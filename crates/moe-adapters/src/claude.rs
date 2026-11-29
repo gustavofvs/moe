@@ -1,0 +1,456 @@
+//! Claude Code through its stream-json protocol (what Claude Desktop and the Agent SDK use).
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::{Acp, AdapterError, Backend, Choice, Done, Result, permission_options};
+
+struct Turn {
+    done: Option<Done>,
+    cancelled: bool,
+}
+
+pub struct Claude {
+    model: Mutex<Option<String>>,
+    mode: Mutex<Option<String>>,
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    turn: Arc<Mutex<Turn>>,
+}
+
+/// What Claude Desktop asks the engine for: the plugin band above the prompt.
+fn ui_target() -> Value {
+    json!({"component": "AbovePrompt", "instance_id": "moe-above", "surface": "desktop", "props": {}})
+}
+
+/// Asks Claude Code's plugin engine to draw the band (answered as a control_response).
+fn ask_ui(w: &Mutex<ChildStdin>) {
+    let mut req = ui_target();
+    req["subtype"] = json!("ui_render");
+    write_line(w, &json!({"type": "control_request", "request_id": format!("moe-ui-render-{}", next_id()), "request": req}));
+}
+
+fn next_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn write_line(w: &Mutex<ChildStdin>, v: &Value) {
+    let mut w = w.lock().unwrap();
+    if let Err(e) = writeln!(w, "{v}").and_then(|()| w.flush()) {
+        tracing::warn!(error = %e, "write to claude failed");
+    }
+}
+
+impl Claude {
+    pub fn start(acp: Acp, sid: String, cwd: &Path, mcp: &[(String, String, Vec<String>, Vec<(String, String)>)], choice: &Choice) -> Result<Arc<Self>> {
+        let bin = moe_acp::which("claude").ok_or(AdapterError::NotFound("claude"))?;
+        let servers: serde_json::Map<String, Value> = mcp
+            .iter()
+            .map(|(name, cmd, args, env)| {
+                // env arrives as (name, value) pairs; the CLI wants an object of strings.
+                let env: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                (name.clone(), json!({"command": cmd, "args": args, "env": env}))
+            })
+            .collect();
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+            // Lets a later set_permission_mode bypassPermissions through (Claude Desktop passes it too).
+            "--allow-dangerously-skip-permissions",
+        ]);
+        if !servers.is_empty() {
+            cmd.args(["--mcp-config", &json!({"mcpServers": servers}).to_string()]);
+        }
+        if let Some(m) = &choice.model {
+            cmd.args(["--model", m]);
+        }
+        if let Some(e) = &choice.effort {
+            cmd.args(["--effort", e]);
+        }
+        if let Some(m) = &choice.permission_mode {
+            cmd.args(["--permission-mode", m]);
+        }
+        if let Some(r) = &choice.resume {
+            tracing::info!(session = %r, "resuming claude session");
+            cmd.args(["--resume", r]);
+        }
+        // Without this, -p sends no thinking text at all (Claude Desktop passes it too).
+        let thinking = choice.thinking.as_deref().filter(|t| matches!(*t, "summarized" | "highlights" | "omitted")).unwrap_or("summarized");
+        cmd.args(["--thinking-display", thinking]);
+        let mut child = cmd.current_dir(cwd).env("PATH", moe_acp::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        tracing::info!(bin = %bin.display(), cwd = %cwd.display(), mcp = servers.len(), "claude started");
+        let stdin = child.stdin.take().ok_or(AdapterError::Backend("claude has no stdin".into()))?;
+        let stdout = child.stdout.take().ok_or(AdapterError::Backend("claude has no stdout".into()))?;
+        let me = Arc::new(Claude { mode: Mutex::new(choice.permission_mode.clone()), model: Mutex::new(choice.model.clone()), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false })) });
+
+        let weak = Arc::downgrade(&me);
+        let turn_end = me.turn.clone();
+        let mut st = Translate { acp, sid, always: Arc::new(Mutex::new(HashSet::new())), streamed_text: false };
+        crate::read_lines(
+            stdout,
+            move |v| {
+                let Some(me) = weak.upgrade() else { return };
+                st.on(&me, &v);
+            },
+            move || {
+                tracing::warn!("claude exited");
+                if let Some(done) = turn_end.lock().unwrap().done.take() {
+                    done(Err("claude exited".into()));
+                }
+            },
+        );
+        ask_ui(&me.stdin);
+        Ok(me)
+    }
+}
+
+impl Backend for Claude {
+    fn prompt(&self, blocks: &[Value], choice: &Choice, done: Done) {
+        // Switching model mid-session goes through the SDK control protocol.
+        if let Some(m) = &choice.model
+            && self.model.lock().unwrap().as_ref() != Some(m)
+        {
+            tracing::info!(model = %m, "claude set_model");
+            write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-model-{m}"), "request": {"subtype": "set_model", "model": m}}));
+            *self.model.lock().unwrap() = Some(m.clone());
+        }
+        if let Some(m) = &choice.permission_mode
+            && self.mode.lock().unwrap().as_ref() != Some(m)
+        {
+            tracing::info!(mode = %m, "claude set_permission_mode");
+            write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-mode-{m}"), "request": {"subtype": "set_permission_mode", "mode": m}}));
+            *self.mode.lock().unwrap() = Some(m.clone());
+        }
+        if choice.effort.is_some() {
+            tracing::debug!(effort = ?choice.effort, "claude effort applies from session start only");
+        }
+        {
+            let mut t = self.turn.lock().unwrap();
+            t.done = Some(done);
+            t.cancelled = false;
+        }
+        let content: Vec<Value> = blocks
+            .iter()
+            .filter_map(|b| match b["type"].as_str() {
+                Some("image") => Some(json!({"type": "image", "source": {"type": "base64", "media_type": b["mimeType"], "data": b["data"]}})),
+                _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t})),
+            })
+            .collect();
+        write_line(&self.stdin, &json!({"type": "user", "message": {"role": "user", "content": content}}));
+    }
+
+    fn models(&self) -> Value {
+        let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
+        // The default is whatever Claude Code is configured to use; name it like Claude does.
+        let configured = configured_model();
+        let current = self.model.lock().unwrap().clone().or_else(|| configured.clone()).unwrap_or_else(|| "opus".into());
+        let mut list = vec![
+            json!({"modelId": "opus", "name": pretty_model("opus"), "efforts": efforts}),
+            json!({"modelId": "sonnet", "name": pretty_model("sonnet"), "efforts": efforts}),
+            json!({"modelId": "haiku", "name": pretty_model("haiku"), "efforts": []}),
+        ];
+        if !list.iter().any(|m| m["modelId"] == current.as_str()) {
+            list.insert(0, json!({"modelId": current, "name": pretty_model(&current), "efforts": efforts}));
+        }
+        json!({"currentModelId": current, "availableModels": list})
+    }
+
+    fn ui_press(&self, plugin: &str, handle: u64) {
+        tracing::info!(plugin, handle, "claude ui_press");
+        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-ui-press-{}", next_id()), "request": {"subtype": "ui_press", "plugin": plugin, "handle": handle, "render": ui_target()}}));
+    }
+
+    fn cancel(&self) {
+        self.turn.lock().unwrap().cancelled = true;
+        tracing::info!("interrupting claude");
+        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", std::process::id()), "request": {"subtype": "interrupt"}}));
+    }
+}
+
+impl Drop for Claude {
+    fn drop(&mut self) {
+        let _ = self.child.lock().unwrap().kill();
+    }
+}
+
+struct Translate {
+    acp: Acp,
+    sid: String,
+    /// Tools the user allowed for the whole session.
+    always: Arc<Mutex<HashSet<String>>>,
+    /// Text came as stream deltas this message, so the final assistant message must not repeat it.
+    streamed_text: bool,
+}
+
+/// `model` from ~/.claude/settings.json, if set.
+fn configured_model() -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    let text = std::fs::read_to_string(std::path::Path::new(&home).join(".claude/settings.json")).ok()?;
+    serde_json::from_str::<Value>(&text).ok()?["model"].as_str().map(str::to_string)
+}
+
+/// "claude-opus-5-5" → "Opus 5.5", "sonnet[1m]" → "Sonnet (1M)", "opus" → "Opus".
+pub(crate) fn pretty_model(id: &str) -> String {
+    let (base, ctx) = id.split_once('[').map_or((id, None), |(b, r)| (b, Some(r.trim_end_matches(']').to_uppercase())));
+    let base = base.trim_start_matches("claude-");
+    let mut parts = base.split('-');
+    let family = parts.next().unwrap_or(base);
+    let version: Vec<&str> = parts.take_while(|p| p.chars().all(|c| c.is_ascii_digit()) && p.len() <= 2).collect();
+    let mut name = family.chars().next().map(|c| c.to_uppercase().collect::<String>() + &family[c.len_utf8()..]).unwrap_or_default();
+    if !version.is_empty() {
+        name = format!("{name} {}", version.join("."));
+    }
+    match ctx {
+        Some(c) => format!("{name} ({c})"),
+        None => name,
+    }
+}
+
+pub(crate) fn tool_kind(name: &str) -> &'static str {
+    match name {
+        "Bash" | "BashOutput" | "KillShell" | "REPL" => "execute",
+        "Read" | "NotebookRead" => "read",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "edit",
+        "Grep" | "Glob" | "LS" => "search",
+        "WebFetch" | "WebSearch" => "fetch",
+        _ => "other",
+    }
+}
+
+pub(crate) fn tool_title(name: &str, input: &Value) -> String {
+    let s = |k: &str| input[k].as_str().unwrap_or_default();
+    match name {
+        "Bash" => input["description"].as_str().map_or_else(|| s("command").to_string(), str::to_string),
+        "Read" | "Edit" | "MultiEdit" | "Write" => format!("{name} {}", s("file_path")),
+        "Grep" | "Glob" => format!("{name} {}", s("pattern")),
+        "WebFetch" => format!("Fetch {}", s("url")),
+        "WebSearch" => format!("Search {}", s("query")),
+        "Task" | "Agent" => format!("Agent: {}", s("description")),
+        // Code Mode: one JavaScript script per call; its description says what it does.
+        "REPL" => input["description"].as_str().map_or_else(|| "Script".to_string(), str::to_string),
+        n if n.starts_with("mcp__") => n.trim_start_matches("mcp__").replace("__", " · "),
+        n => n.to_string(),
+    }
+}
+
+/// ACP tool-call content for edits: diffs from the tool input.
+pub(crate) fn edit_content(name: &str, input: &Value) -> Vec<Value> {
+    let path = input["file_path"].as_str().unwrap_or_default();
+    match name {
+        "Edit" => vec![json!({"type": "diff", "path": path, "oldText": input["old_string"], "newText": input["new_string"]})],
+        "Write" => vec![json!({"type": "diff", "path": path, "oldText": null, "newText": input["content"]})],
+        "MultiEdit" => input["edits"].as_array().map(|a| a.iter().map(|e| json!({"type": "diff", "path": path, "oldText": e["old_string"], "newText": e["new_string"]})).collect()).unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
+/// Tool result content (string or blocks) → ACP tool content.
+pub(crate) fn result_content(c: &Value) -> Vec<Value> {
+    match c {
+        Value::String(s) => vec![json!({"type": "content", "content": {"type": "text", "text": s}})],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|b| match b["type"].as_str() {
+                Some("text") => Some(json!({"type": "content", "content": {"type": "text", "text": b["text"]}})),
+                Some("image") => Some(json!({"type": "content", "content": {"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}})),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
+impl Translate {
+    fn up(&self, u: Value) {
+        self.acp.update(&self.sid, u);
+    }
+
+    fn on(&mut self, me: &Arc<Claude>, v: &Value) {
+        match v["type"].as_str().unwrap_or_default() {
+            "system" if v["subtype"] == "init" => {
+                let cmds: Vec<Value> = v["slash_commands"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(|c| json!({"name": c, "description": ""})).collect()).unwrap_or_default();
+                tracing::info!(model = %v["model"], commands = cmds.len(), "claude session init");
+                self.up(json!({"sessionUpdate": "available_commands_update", "availableCommands": cmds}));
+                if let Some(id) = v["session_id"].as_str() {
+                    self.acp.resume_token(&self.sid, id);
+                }
+            }
+            "system" if v["subtype"] == "status" && v["status"] == "compacting" => {
+                tracing::info!("claude compacting the conversation");
+                self.up(json!({"sessionUpdate": "compaction", "status": "in_progress"}));
+            }
+            "system" if v["subtype"] == "compact_boundary" => {
+                let m = &v["compact_metadata"];
+                tracing::info!(trigger = %m["trigger"], pre = %m["pre_tokens"], "claude compacted the conversation");
+                self.up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": m["pre_tokens"]}));
+            }
+            "stream_event" => {
+                let e = &v["event"];
+                match (e["type"].as_str(), e["delta"]["type"].as_str()) {
+                    (Some("message_start"), _) => self.streamed_text = false,
+                    (Some("content_block_delta"), Some("text_delta")) => {
+                        self.streamed_text = true;
+                        self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": e["delta"]["text"]}}));
+                    }
+                    (Some("content_block_delta"), Some("thinking_delta")) => {
+                        self.up(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": e["delta"]["thinking"]}}));
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                for b in v["message"]["content"].as_array().into_iter().flatten() {
+                    match b["type"].as_str() {
+                        Some("text") if !self.streamed_text => self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": b["text"]}})),
+                        Some("tool_use") => {
+                            let name = b["name"].as_str().unwrap_or_default();
+                            let input = &b["input"];
+                            if name == "TodoWrite" {
+                                let entries: Vec<Value> = input["todos"].as_array().into_iter().flatten().map(|t| json!({"content": t["content"], "priority": "medium", "status": t["status"]})).collect();
+                                self.up(json!({"sessionUpdate": "plan", "entries": entries}));
+                                continue;
+                            }
+                            // A Code Mode script shows as its code, like a command.
+                            let raw = if name == "REPL" { json!({"command": input["code"], "description": input["description"]}) } else { input.clone() };
+                            self.up(json!({
+                                "sessionUpdate": "tool_call", "toolCallId": b["id"], "title": tool_title(name, input), "kind": tool_kind(name),
+                                "status": "in_progress", "rawInput": raw, "content": edit_content(name, input),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "user" => {
+                for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+                    let failed = b["is_error"].as_bool().unwrap_or(false);
+                    let mut u = json!({"sessionUpdate": "tool_call_update", "toolCallId": b["tool_use_id"], "status": if failed { "failed" } else { "completed" }});
+                    let content = result_content(&b["content"]);
+                    // Keep the diff the call showed; only add output for non-edits.
+                    if !content.is_empty() {
+                        u["rawOutput"] = json!({"output": content.iter().filter_map(|c| c["content"]["text"].as_str()).collect::<Vec<_>>().join("\n")});
+                        if content.iter().any(|c| c["content"]["type"] == "image") || failed {
+                            u["content"] = json!(content);
+                        }
+                    }
+                    self.up(u);
+                }
+            }
+            "result" => {
+                let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| v["usage"][k].as_u64()).sum::<u64>();
+                let size = v["modelUsage"].as_object().and_then(|m| m.values().find_map(|x| x["contextWindow"].as_u64())).unwrap_or(200_000);
+                let mut u = json!({"sessionUpdate": "usage_update", "used": used, "size": size});
+                if let Some(c) = v["total_cost_usd"].as_f64() {
+                    u["cost"] = json!({"amount": c, "currency": "USD"});
+                }
+                self.up(u);
+                let (input, output) = (v["usage"]["input_tokens"].as_u64().unwrap_or(0), v["usage"]["output_tokens"].as_u64().unwrap_or(0));
+                let mut t = me.turn.lock().unwrap();
+                let stop = if t.cancelled {
+                    "cancelled"
+                } else {
+                    match v["subtype"].as_str() {
+                        Some("error_max_turns") => "max_turn_requests",
+                        _ => "end_turn",
+                    }
+                };
+                tracing::info!(subtype = %v["subtype"], stop, cost = %v["total_cost_usd"], "claude turn ended");
+                if v["is_error"] == true && stop == "end_turn" && let Some(msg) = v["result"].as_str() {
+                    self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n**Error:** {msg}")}}));
+                }
+                if let Some(done) = t.done.take() {
+                    done(Ok(json!({"stopReason": stop, "usage": {"inputTokens": input, "outputTokens": output, "totalTokens": input + output}})));
+                }
+                ask_ui(&me.stdin);
+            }
+            "control_request" => self.control(me, v),
+            "system" if v["subtype"] == "ui_invalidate" => ask_ui(&me.stdin),
+            "control_response" => {
+                let r = &v["response"];
+                let rid = r["request_id"].as_str().unwrap_or_default();
+                if !rid.starts_with("moe-ui-") {
+                    return;
+                }
+                let press = rid.starts_with("moe-ui-press");
+                let body = if press { &r["response"]["drawn"] } else { &r["response"] };
+                if r["subtype"] != "success" {
+                    tracing::debug!(rid, error = %r["error"], "claude ui request refused");
+                } else if body["tree"].is_object() {
+                    self.up(json!({"sessionUpdate": "plugin_ui", "component": "AbovePrompt", "tree": body["tree"]}));
+                } else if press {
+                    // A press that drew nothing (stale handle): ask for a fresh band.
+                    ask_ui(&me.stdin);
+                } else {
+                    self.up(json!({"sessionUpdate": "plugin_ui", "component": "AbovePrompt", "tree": null}));
+                }
+            }
+            other => tracing::debug!(kind = other, "claude message ignored"),
+        }
+    }
+
+    fn control(&mut self, me: &Arc<Claude>, v: &Value) {
+        let rid = v["request_id"].clone();
+        let req = &v["request"];
+        if req["subtype"] != "can_use_tool" {
+            tracing::debug!(subtype = %req["subtype"], "claude control request ignored");
+            write_line(&me.stdin, &json!({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": "not supported by moe"}}));
+            return;
+        }
+        let name = req["tool_name"].as_str().unwrap_or_default().to_string();
+        let input = req["input"].clone();
+        let allow = json!({"behavior": "allow", "updatedInput": input});
+        if self.always.lock().unwrap().contains(&name) {
+            tracing::debug!(tool = %name, "allowed for the session");
+            write_line(&me.stdin, &json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": allow}}));
+            return;
+        }
+        let tool_call = json!({"toolCallId": req["tool_use_id"].as_str().unwrap_or(&name), "title": tool_title(&name, &input), "kind": tool_kind(&name), "rawInput": input});
+        let weak = Arc::downgrade(me);
+        let always = self.always.clone();
+        self.acp.ask_permission(&self.sid, tool_call, permission_options(), move |choice| {
+            let Some(me) = weak.upgrade() else { return };
+            let response = match choice.as_deref() {
+                Some("allow") => allow,
+                Some("always") => {
+                    always.lock().unwrap().insert(name.clone());
+                    allow
+                }
+                _ => json!({"behavior": "deny", "message": "The user rejected this action in Moe."}),
+            };
+            tracing::info!(tool = %name, ?choice, "permission decided");
+            write_line(&me.stdin, &json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": response}}));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_tools() {
+        assert_eq!(tool_kind("Bash"), "execute");
+        assert_eq!(pretty_model("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(pretty_model("sonnet[1m]"), "Sonnet (1M)");
+        assert_eq!(pretty_model("opus"), "Opus");
+        assert_eq!(tool_title("Bash", &json!({"command": "ls", "description": "List"})), "List");
+        assert_eq!(tool_title("mcp__backboard__add_task", &json!({})), "backboard · add_task");
+        assert_eq!(edit_content("Edit", &json!({"file_path": "a", "old_string": "x", "new_string": "y"}))[0]["newText"], "y");
+        let c = result_content(&json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]));
+        assert_eq!(c[0]["content"]["mimeType"], "image/png");
+    }
+}

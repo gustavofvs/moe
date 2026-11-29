@@ -1,0 +1,400 @@
+//! Codex through `codex app-server` (JSON-RPC: initialize → thread/start → turn/start,
+//! streamed `item/*` notifications, approval requests from the server).
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::{Acp, AdapterError, Backend, Choice, Done, Result, permission_options};
+
+type Reply = Box<dyn FnOnce(std::result::Result<Value, String>) + Send>;
+
+pub struct Codex {
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, Reply>>,
+    thread: Mutex<String>,
+    turn: Mutex<Option<String>>,
+    done: Mutex<Option<Done>>,
+    cancelled: Mutex<bool>,
+    last_usage: Mutex<(u64, u64)>,
+    choice: Mutex<Choice>,
+    /// From model/list, in ACP-like shape.
+    models: Mutex<Value>,
+}
+
+impl Codex {
+    fn send(&self, v: &Value) {
+        let mut w = self.stdin.lock().unwrap();
+        if let Err(e) = writeln!(w, "{v}").and_then(|()| w.flush()) {
+            tracing::warn!(error = %e, "write to codex failed");
+        }
+    }
+
+    fn request(&self, method: &str, params: Value, reply: Reply) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.waiting.lock().unwrap().insert(id, reply);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+    }
+
+    /// Blocking request, for setup on the adapter's main thread.
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let (tx, rx) = mpsc::channel();
+        self.request(method, params, Box::new(move |r| drop(tx.send(r))));
+        rx.recv_timeout(Duration::from_secs(60)).map_err(|_| AdapterError::Backend(format!("codex did not answer {method}")))?.map_err(AdapterError::Backend)
+    }
+
+    pub fn start(acp: Acp, sid: String, cwd: &Path, mcp: &[(String, String, Vec<String>, Vec<(String, String)>)], choice: &Choice) -> Result<Arc<Self>> {
+        let bin = moe_acp::which("codex").ok_or(AdapterError::NotFound("codex"))?;
+        let mut child = Command::new(&bin).arg("app-server").current_dir(cwd).env("PATH", moe_acp::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        tracing::info!(bin = %bin.display(), cwd = %cwd.display(), "codex app-server started");
+        let stdin = child.stdin.take().ok_or(AdapterError::Backend("codex has no stdin".into()))?;
+        let stdout = child.stdout.take().ok_or(AdapterError::Backend("codex has no stdout".into()))?;
+        let me = Arc::new(Codex {
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            next: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+            thread: Mutex::new(String::new()),
+            turn: Mutex::new(None),
+            done: Mutex::new(None),
+            cancelled: Mutex::new(false),
+            last_usage: Mutex::new((0, 0)),
+            choice: Mutex::new(choice.clone()),
+            models: Mutex::new(Value::Null),
+        });
+        let weak = Arc::downgrade(&me);
+        let weak_end = Arc::downgrade(&me);
+        let (acp_for_resume, sid_for_resume) = (acp.clone(), sid.clone());
+        let mut tr = Translate { acp, sid, outputs: HashMap::new(), streamed: HashSet::new() };
+        crate::read_lines(
+            stdout,
+            move |v| {
+                if let Some(me) = weak.upgrade() {
+                    tr.on(&me, &v);
+                }
+            },
+            move || {
+                tracing::warn!("codex exited");
+                if let Some(me) = weak_end.upgrade() {
+                    for (_, r) in me.waiting.lock().unwrap().drain() {
+                        r(Err("codex exited".into()));
+                    }
+                    if let Some(d) = me.done.lock().unwrap().take() {
+                        d(Err("codex exited".into()));
+                    }
+                }
+            },
+        );
+
+        me.call("initialize", json!({"clientInfo": {"name": "moe", "title": "Moe", "version": env!("CARGO_PKG_VERSION")}}))?;
+        me.send(&json!({"jsonrpc": "2.0", "method": "initialized"}));
+        let servers: serde_json::Map<String, Value> = mcp
+            .iter()
+            .map(|(name, cmd, args, env)| {
+                let env: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                (name.clone(), json!({"command": cmd, "args": args, "env": env}))
+            })
+            .collect();
+        let config = json!({"mcp_servers": servers});
+        let t = match &choice.resume {
+            Some(id) => {
+                tracing::info!(thread = %id, "resuming codex thread");
+                me.call("thread/resume", json!({"threadId": id, "cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write", "config": config}))?
+            }
+            None => me.call("thread/start", json!({"cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write", "config": config}))?,
+        };
+        let thread = t["thread"]["id"].as_str().ok_or(AdapterError::Backend("thread/start returned no thread id".into()))?.to_string();
+        tracing::info!(%thread, "codex thread ready");
+        acp_for_resume.resume_token(&sid_for_resume, &thread);
+        *me.thread.lock().unwrap() = thread;
+        match me.call("model/list", json!({})) {
+            Ok(v) => *me.models.lock().unwrap() = models_from_list(&v),
+            Err(e) => tracing::warn!(error = %e, "codex model/list failed; model picker shows Default only"),
+        }
+        Ok(me)
+    }
+
+    fn finish(&self, r: std::result::Result<Value, String>) {
+        *self.turn.lock().unwrap() = None;
+        if let Some(d) = self.done.lock().unwrap().take() {
+            d(r);
+        }
+    }
+}
+
+impl Backend for Codex {
+    fn models(&self) -> Value {
+        let m = self.models.lock().unwrap().clone();
+        if m.is_null() { json!({"currentModelId": "default", "availableModels": [{"modelId": "default", "name": "Default", "efforts": []}]}) } else { m }
+    }
+
+    fn prompt(&self, blocks: &[Value], choice: &Choice, done: Done) {
+        if choice.model.is_some() || choice.effort.is_some() {
+            *self.choice.lock().unwrap() = choice.clone();
+        }
+        *self.done.lock().unwrap() = Some(done);
+        *self.cancelled.lock().unwrap() = false;
+        let input: Vec<Value> = blocks
+            .iter()
+            .filter_map(|b| match b["type"].as_str() {
+                Some("image") => Some(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})),
+                _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t, "text_elements": []})),
+            })
+            .collect();
+        let thread = self.thread.lock().unwrap().clone();
+        // The reply only carries the new turn id (turn/started sets it too); completion comes as turn/completed.
+        let c = self.choice.lock().unwrap().clone();
+        let mut params = json!({"threadId": thread, "input": input});
+        if let Some(m) = c.model {
+            params["model"] = json!(m);
+        }
+        if let Some(e) = c.effort {
+            params["effort"] = json!(e);
+        }
+        // Moe's "bypass" mode: no approval prompts at all.
+        if let Some(m) = c.permission_mode {
+            params["approvalPolicy"] = json!(if m == "bypassPermissions" { "never" } else { "on-request" });
+        }
+        self.request(
+            "turn/start",
+            params,
+            Box::new(|r| {
+                if let Err(e) = r {
+                    tracing::error!(error = %e, "turn/start failed");
+                }
+            }),
+        );
+    }
+
+    fn cancel(&self) {
+        *self.cancelled.lock().unwrap() = true;
+        let (thread, turn) = (self.thread.lock().unwrap().clone(), self.turn.lock().unwrap().clone());
+        tracing::info!(?turn, "interrupting codex");
+        if let Some(turn) = turn {
+            self.request("turn/interrupt", json!({"threadId": thread, "turnId": turn}), Box::new(|_| {}));
+        }
+    }
+}
+
+impl Drop for Codex {
+    fn drop(&mut self) {
+        let _ = self.child.lock().unwrap().kill();
+    }
+}
+
+struct Translate {
+    acp: Acp,
+    sid: String,
+    /// Streamed command output by item id.
+    outputs: HashMap<String, String>,
+    /// Agent messages that arrived as deltas (their completed item must not repeat the text).
+    streamed: HashSet<String>,
+}
+
+/// model/list → `{currentModelId, availableModels: [{modelId, name, efforts}]}`.
+fn models_from_list(v: &Value) -> Value {
+    let list = v["data"].as_array().or(v["models"].as_array()).cloned().unwrap_or_default();
+    let mut current = "default".to_string();
+    let models: Vec<Value> = list
+        .iter()
+        .filter(|m| m["hidden"] != true)
+        .map(|m| {
+            let id = m["model"].as_str().or(m["id"].as_str()).unwrap_or_default().to_string();
+            if m["isDefault"] == true {
+                current.clone_from(&id);
+            }
+            let efforts: Vec<Value> = m["supportedReasoningEfforts"].as_array().map(|a| a.iter().filter_map(|e| e["reasoningEffort"].as_str().or(e.as_str())).map(|s| json!(s)).collect()).unwrap_or_default();
+            json!({"modelId": id, "name": m["displayName"].as_str().unwrap_or(&id), "efforts": efforts})
+        })
+        .collect();
+    json!({"currentModelId": current, "availableModels": models})
+}
+
+/// `/bin/zsh -lc 'cargo test'` → `cargo test`: the shell wrapper is noise in the UI.
+fn display_cmd(c: &str) -> String {
+    for pre in ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "] {
+        if let Some(rest) = c.strip_prefix(pre) {
+            let r = rest.trim();
+            let unq = r.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).or_else(|| r.strip_prefix('"').and_then(|x| x.strip_suffix('"')));
+            return unq.unwrap_or(r).to_string();
+        }
+    }
+    c.to_string()
+}
+
+fn step_status(s: &str) -> &'static str {
+    match s {
+        "completed" => "completed",
+        "inProgress" | "in_progress" => "in_progress",
+        _ => "pending",
+    }
+}
+
+impl Translate {
+    fn up(&self, u: Value) {
+        self.acp.update(&self.sid, u);
+    }
+
+    fn on(&mut self, me: &Arc<Codex>, v: &Value) {
+        let method = v["method"].as_str();
+        match (method, v.get("id")) {
+            (None, Some(id)) => {
+                if let Some(r) = id.as_u64().and_then(|i| me.waiting.lock().unwrap().remove(&i)) {
+                    r(match v.get("error") {
+                        Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
+                        None => Ok(v["result"].clone()),
+                    });
+                }
+            }
+            (Some(m), Some(id)) => self.server_request(me, m, id.clone(), &v["params"]),
+            (Some(m), None) => self.notification(me, m, &v["params"]),
+            (None, None) => {}
+        }
+    }
+
+    fn server_request(&mut self, me: &Arc<Codex>, method: &str, id: Value, p: &Value) {
+        match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                let is_cmd = method.contains("command");
+                let title = if is_cmd { display_cmd(p["command"].as_str().unwrap_or("command")) } else { p["reason"].as_str().unwrap_or("Apply file changes").to_string() };
+                let tool_call = json!({"toolCallId": p["itemId"], "title": title, "kind": if is_cmd { "execute" } else { "edit" }, "rawInput": {"command": p["command"]}});
+                let weak = Arc::downgrade(me);
+                self.acp.ask_permission(&self.sid, tool_call, permission_options(), move |choice| {
+                    let decision = match choice.as_deref() {
+                        Some("allow") => "accept",
+                        Some("always") => "acceptForSession",
+                        _ => "decline",
+                    };
+                    tracing::info!(decision, "codex approval answered");
+                    if let Some(me) = weak.upgrade() {
+                        me.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"decision": decision}}));
+                    }
+                });
+            }
+            other => {
+                tracing::warn!(method = other, "codex request not supported");
+                me.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("moe does not handle {other}")}}));
+            }
+        }
+    }
+
+    fn notification(&mut self, me: &Arc<Codex>, method: &str, p: &Value) {
+        match method {
+            "turn/started" => *me.turn.lock().unwrap() = p["turn"]["id"].as_str().map(str::to_string),
+            "item/agentMessage/delta" => {
+                self.streamed.insert(p["itemId"].as_str().unwrap_or_default().to_string());
+                self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": p["delta"]}}));
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                self.up(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": p["delta"]}}));
+            }
+            "item/commandExecution/outputDelta" => {
+                let id = p["itemId"].as_str().unwrap_or_default().to_string();
+                let out = self.outputs.entry(id.clone()).or_default();
+                out.push_str(p["delta"].as_str().unwrap_or_default());
+                let text = out.clone();
+                self.up(json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "content": [{"type": "content", "content": {"type": "text", "text": text}}]}));
+            }
+            "item/started" | "item/completed" => self.item(&p["item"], method == "item/completed"),
+            "turn/plan/updated" => {
+                let entries: Vec<Value> = p["plan"].as_array().into_iter().flatten().map(|s| json!({"content": s["step"], "priority": "medium", "status": step_status(s["status"].as_str().unwrap_or(""))})).collect();
+                self.up(json!({"sessionUpdate": "plan", "entries": entries}));
+            }
+            "thread/tokenUsage/updated" => {
+                let u = &p["tokenUsage"];
+                let (i, o) = (u["last"]["inputTokens"].as_u64().unwrap_or(0), u["last"]["outputTokens"].as_u64().unwrap_or(0));
+                *me.last_usage.lock().unwrap() = (i, o);
+                self.up(json!({"sessionUpdate": "usage_update", "used": i + o, "size": u["modelContextWindow"].as_u64().unwrap_or(0)}));
+            }
+            "thread/name/updated" => {
+                if let Some(n) = p["name"].as_str().or(p["threadName"].as_str()) {
+                    self.up(json!({"sessionUpdate": "session_info_update", "title": n}));
+                }
+            }
+            "turn/completed" => {
+                let t = &p["turn"];
+                let status = t["status"].as_str().unwrap_or("completed");
+                let cancelled = *me.cancelled.lock().unwrap();
+                let stop = if cancelled || status == "interrupted" { "cancelled" } else { "end_turn" };
+                if status == "failed" {
+                    let msg = t["error"]["message"].as_str().unwrap_or("turn failed");
+                    self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n**Error:** {msg}")}}));
+                }
+                let (i, o) = *me.last_usage.lock().unwrap();
+                tracing::info!(status, stop, "codex turn completed");
+                me.finish(Ok(json!({"stopReason": stop, "usage": {"inputTokens": i, "outputTokens": o, "totalTokens": i + o}})));
+            }
+            "error" => {
+                let msg = p["error"]["message"].as_str().or(p["message"].as_str()).unwrap_or("error");
+                tracing::warn!(%msg, "codex error notification");
+                self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n**Codex:** {msg}\n")}}));
+            }
+            other => tracing::trace!(method = other, "codex notification ignored"),
+        }
+    }
+
+    fn item(&mut self, it: &Value, completed: bool) {
+        let id = it["id"].as_str().unwrap_or_default().to_string();
+        let kind = if completed { "tool_call_update" } else { "tool_call" };
+        match it["type"].as_str().unwrap_or_default() {
+            "agentMessage" if completed && !self.streamed.contains(&id) => {
+                self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": it["text"]}}));
+            }
+            "commandExecution" => {
+                let cmd = display_cmd(it["command"].as_str().unwrap_or_default());
+                let status = match it["status"].as_str() {
+                    Some("completed") if it["exitCode"].as_i64().unwrap_or(0) != 0 => "failed",
+                    Some("completed") => "completed",
+                    Some("failed" | "declined") => "failed",
+                    _ => "in_progress",
+                };
+                let mut u = json!({"sessionUpdate": kind, "toolCallId": id, "title": cmd, "kind": "execute", "status": status, "rawInput": {"command": cmd}});
+                if completed {
+                    let out = it["aggregatedOutput"].as_str().map(str::to_string).or_else(|| self.outputs.remove(&id)).unwrap_or_default();
+                    u["content"] = json!([{"type": "content", "content": {"type": "text", "text": out}}]);
+                }
+                self.up(u);
+            }
+            "fileChange" => {
+                let changes = it["changes"].as_array().cloned().unwrap_or_default();
+                let title = changes.iter().filter_map(|c| c["path"].as_str()).collect::<Vec<_>>().join(", ");
+                let text = changes.iter().map(|c| format!("```diff\n{}\n```", c["diff"].as_str().unwrap_or_default())).collect::<Vec<_>>().join("\n");
+                let status = match it["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("failed" | "declined") => "failed",
+                    _ => "in_progress",
+                };
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": format!("Edit {title}"), "kind": "edit", "status": status, "content": [{"type": "content", "content": {"type": "text", "text": text}}]}));
+            }
+            "mcpToolCall" | "dynamicToolCall" => {
+                let title = format!("{} · {}", it["server"].as_str().or(it["namespace"].as_str()).unwrap_or("tool"), it["tool"].as_str().unwrap_or_default());
+                let failed = it["error"].is_object() || it["success"] == false;
+                let status = if !completed { "in_progress" } else if failed { "failed" } else { "completed" };
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"]}));
+            }
+            "webSearch" => {
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": format!("Search {}", it["query"].as_str().unwrap_or_default()), "kind": "fetch", "status": if completed { "completed" } else { "in_progress" }}));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_wrapper_is_stripped() {
+        assert_eq!(display_cmd("/bin/zsh -lc 'echo moe-ok .'"), "echo moe-ok .");
+        assert_eq!(display_cmd("ls -la"), "ls -la");
+    }
+}
