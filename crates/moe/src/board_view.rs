@@ -43,7 +43,8 @@ impl Moe {
         let i = &self.i18n;
         let cards = Self::board_cards(project);
         let name = self.project_name(project);
-        let wip = cards.iter().filter(|c| c.session_key.is_some() && matches!(c.lane.as_str(), "building" | "validating")).count();
+        let wip = cards.iter().filter(|c| c.in_wip()).count();
+        let waiting = cards.iter().filter(|c| c.in_wip() && c.lane == "needs_you").count();
         let coord = self.coordinator(project).and_then(|c| self.sessions.iter().find(|s| s.id == c));
         let (coord_id, coord_busy) = (coord.map(|c| c.id), coord.is_some_and(|c| c.running || c.connecting));
         // The orchestrator's state in one line, like Orchestrator.inc's main agent.
@@ -59,7 +60,7 @@ impl Moe {
         let header = h_flex()
             .gap(z(12.))
             .child(div().text_size(z(22.)).font_weight(FontWeight::SEMIBOLD).child(name))
-            .child(div().text_size(z(13.)).text_color(p.subtle).child(i.ta("board-wip", &[("n", wip.into()), ("max", crate::orchestra::wip_limit(project).into())])))
+            .child(div().text_size(z(13.)).text_color(p.subtle).child(i.ta("board-wip", &[("n", wip.into()), ("max", crate::orchestra::wip_limit(project).into()), ("waiting", waiting.into())])))
             .child(div().flex_1());
         let status = h_flex()
             .id("orch-status")

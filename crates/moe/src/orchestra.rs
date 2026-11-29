@@ -727,6 +727,17 @@ impl Moe {
         }
     }
 
+    /// A worker whose card waits in `needs_you` starts a new turn: the card goes back to
+    /// `building` (and the coordinator hears it through `move_card`).
+    pub fn worker_resumed(&mut self, sid: u64, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == sid && s.role == "worker") else { return };
+        let Some(c) = s.card_id.and_then(|c| store::with("card", |db| db.card(c))) else { return };
+        if c.lane == "needs_you" && c.session_key.as_deref() == Some(s.key.as_str()) {
+            tracing::info!(sid, card = c.id, "worker resumed; card back to building");
+            let _ = self.move_card(c.id, "building", None, Some("o worker retomou"), cx);
+        }
+    }
+
     /// Turn-end bookkeeping for workers and coordinators.
     pub fn orchestra_turn_end(&mut self, sid: u64, cx: &mut Context<Self>) {
         let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return };
