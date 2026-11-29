@@ -1699,11 +1699,13 @@ impl Moe {
         .detach();
     }
 
-    fn session_json(s: &Session) -> Value {
+    /// A session for the sessions MCP. `session_id` is its key: numeric ids are renumbered on
+    /// every Moe launch, so an id held across a restart would name another session.
+    fn session_json(&self, s: &Session) -> Value {
         let plan: Vec<Value> = s.t.plan().unwrap_or_default().iter().map(|p| json!({"content": p.content, "status": format!("{:?}", p.status).to_lowercase()})).collect();
         json!({
-            "session_id": s.id.to_string(), "title": s.display_title(), "agent": s.agent.code(), "cwd": s.cwd, "status": s.status(),
-            "parent": s.parent.map(|p| p.to_string()), "plan": plan, "last_message": s.t.last_agent_text(),
+            "session_id": s.key, "title": s.display_title(), "agent": s.agent.code(), "cwd": s.cwd, "status": s.status(),
+            "parent": s.parent.and_then(|p| self.sessions.iter().find(|x| x.id == p)).map(|p| p.key.clone()), "plan": plan, "last_message": s.t.last_agent_text(),
             "turns": s.t.usage.turns, "tokens": s.t.usage.tokens,
         })
     }
@@ -1719,14 +1721,18 @@ impl Moe {
         let a = &req.args;
         // A session is named by its key (stable) or, from older agents, its numeric id.
         let resolve = |v: &str| self.sessions.iter().find(|s| s.key == v).map(|s| s.id).or_else(|| v.parse().ok());
-        let target = |key: &str| -> Result<u64, String> { a[key].as_str().and_then(resolve).or_else(|| a[key].as_u64()).ok_or_else(|| format!("{key} is required")) };
+        // Targets by key only: a numeric id from before a restart would silently name another session.
+        let target = |key: &str| -> Result<u64, String> {
+            let v = a[key].as_str().ok_or_else(|| format!("{key} is required"))?;
+            self.sessions.iter().find(|s| s.key == v).map(|s| s.id).ok_or_else(|| format!("no session {v}: use a session_id from list_sessions (numeric ids change when Moe restarts)"))
+        };
         let from = req.from.as_deref().and_then(resolve);
         match req.tool.as_str() {
-            "list_sessions" => Ok(serde_json::to_string_pretty(&self.sessions.iter().map(Self::session_json).collect::<Vec<_>>()).unwrap_or_default()),
+            "list_sessions" => Ok(serde_json::to_string_pretty(&self.sessions.iter().map(|s| self.session_json(s)).collect::<Vec<_>>()).unwrap_or_default()),
             "get_session" => {
                 let id = target("session_id")?;
                 let s = self.sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
-                Ok(serde_json::to_string_pretty(&Self::session_json(s)).unwrap_or_default())
+                Ok(serde_json::to_string_pretty(&self.session_json(s)).unwrap_or_default())
             }
             "send_message" => {
                 let id = target("session_id")?;
@@ -1772,7 +1778,8 @@ impl Moe {
                     s.title = a["title"].as_str().map_or_else(|| prompt.chars().take(70).collect(), str::to_string);
                 }
                 self.send_user(id, prompt, vec![], cx);
-                Ok(json!({"session_id": id.to_string(), "status": "started"}).to_string())
+                let key = self.sessions.iter().find(|s| s.id == id).map(|s| s.key.clone()).unwrap_or_default();
+                Ok(json!({"session_id": key, "status": "started"}).to_string())
             }
             "stop_session" => {
                 let id = target("session_id")?;

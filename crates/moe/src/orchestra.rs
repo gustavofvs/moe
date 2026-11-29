@@ -249,7 +249,7 @@ pub fn cards_json(cards: &[Card], sessions: &[crate::session::Session]) -> Value
             let worker = c.session_key.as_ref().and_then(|k| sessions.iter().find(|s| &s.key == k));
             json!({
                 "card": c.id, "title": c.title, "lane": c.lane, "urgent": c.urgent, "spec": short(&c.spec, 400),
-                "worker": worker.map(|w| json!({"session_id": w.id.to_string(), "status": w.status(), "agent": w.agent.code()})),
+                "worker": worker.map(|w| json!({"session_id": w.key, "status": w.status(), "agent": w.agent.code()})),
                 "branch": c.branch, "attempts": c.attempts, "spent_tokens": c.spent_tokens, "budget_tokens": c.budget_tokens,
                 "note": c.note, "external_id": c.external_id,
             })
@@ -646,7 +646,8 @@ impl Moe {
                 .detach();
                 self.board_changed(cx);
                 tracing::info!(card = id, sid, %branch, epoch, "worker spawned");
-                Ok(json!({"session_id": sid.to_string(), "card": id, "branch": branch, "worktree": dir, "epoch": epoch}).to_string())
+                let key = self.sessions.iter().find(|s| s.id == sid).map(|s| s.key.clone()).unwrap_or_default();
+                Ok(json!({"session_id": key, "card": id, "branch": branch, "worktree": dir, "epoch": epoch}).to_string())
             }
             "integrate" => {
                 let id = card_arg()?;
