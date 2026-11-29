@@ -227,9 +227,11 @@ impl Moe {
         };
         let (back, fwd) = (self.can_go(true), self.can_go(false));
         let side_on = self.current.is_some_and(|s| self.layout_of(s).side_open());
-        // Clear all the way across: the window's blur shows through it, as through the sidebar.
-        // Nothing scrolls under it (GPUI has no backdrop blur, so the content starts below).
-        TitleBar::new().h(z(BAR_H)).pl(z(74.)).when(!open, |d| d.border_b_1().border_color(p.line)).child(
+        // Over the chat the bar is the content colour, a little translucent so the window's blur
+        // tints it without turning it into a light band; nothing scrolls under it (GPUI has no
+        // backdrop blur, so the content starts below).
+        let veil = p.content.opacity(0.86);
+        TitleBar::new().h(z(BAR_H)).pl(z(74.)).when(!open, |d| d.bg(veil).border_b_1().border_color(p.line)).child(
             h_flex()
                 .w_full()
                 .h_full()
@@ -247,7 +249,7 @@ impl Moe {
                         .min_w_0()
                         .h_full()
                         .pr(z(8.))
-                        .when(open, |d| d.border_b_1().border_color(p.line))
+                        .when(open, |d| d.bg(veil).border_b_1().border_color(p.line))
                         .child(div().flex_1().min_w_0().pl(z(14.)).child(title_el))
                         .when(self.current.is_some(), |d| {
                     d.child(
