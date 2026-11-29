@@ -28,7 +28,8 @@ pub type Result<T, E = McpError> = std::result::Result<T, E>;
 pub struct Request {
     pub tool: String,
     pub args: Value,
-    pub from: Option<u64>,
+    /// The calling session's key (stable across Moe restarts); older agents send its numeric id.
+    pub from: Option<String>,
 }
 
 /// Where the app sends the tool's text result (or error).
@@ -41,10 +42,11 @@ pub fn socket_path() -> PathBuf {
     )
 }
 
-/// ACP `McpServer` entry that runs this binary as the sessions MCP for session `sid`.
-pub fn server_entry(exe: &Path, sid: u64) -> Value {
+/// ACP `McpServer` entry that runs this binary as the sessions MCP for the session with
+/// `key` (its database key: ids change when Moe restarts, keys do not).
+pub fn server_entry(exe: &Path, key: &str) -> Value {
     json!({"name": "moe", "command": exe, "args": ["mcp"], "env": [
-        {"name": "MOE_SESSION", "value": sid.to_string()},
+        {"name": "MOE_SESSION", "value": key},
         {"name": "MOE_SOCK", "value": socket_path()}
     ]})
 }
@@ -78,7 +80,7 @@ fn serve_conn(conn: UnixStream, on: &(dyn Fn(Request, Reply) + Send + Sync)) -> 
     for line in BufReader::new(conn).lines() {
         let v: Value = serde_json::from_str(&line?)?;
         let (tx, rx) = std::sync::mpsc::channel();
-        on(Request { tool: v["tool"].as_str().unwrap_or_default().into(), args: v["args"].clone(), from: v["from"].as_u64() }, tx);
+        on(Request { tool: v["tool"].as_str().unwrap_or_default().into(), args: v["args"].clone(), from: v["from"].as_str().map(str::to_string).or_else(|| v["from"].as_u64().map(|n| n.to_string())) }, tx);
         let r = rx.recv().unwrap_or_else(|_| Err("moe dropped the request".into()));
         let out = match r {
             Ok(text) => json!({"ok": text}),
@@ -139,7 +141,7 @@ pub fn tools() -> Value {
 
 /// `moe mcp`: stdio MCP server that forwards tool calls to the app.
 pub fn serve_stdio() -> Result<()> {
-    let from: Option<u64> = std::env::var("MOE_SESSION").ok().and_then(|s| s.parse().ok());
+    let from: Option<String> = std::env::var("MOE_SESSION").ok().filter(|s| !s.is_empty());
     let path = socket_path();
     let mut conn: Option<(UnixStream, BufReader<UnixStream>)> = None;
     let mut out = std::io::stdout();
@@ -161,9 +163,9 @@ pub fn serve_stdio() -> Result<()> {
                 let name = msg["params"]["name"].as_str().unwrap_or_default();
                 let mut args = msg["params"]["arguments"].clone();
                 if args["session_id"] == "self"
-                    && let Some(f) = from
+                    && let Some(f) = &from
                 {
-                    args["session_id"] = json!(f.to_string());
+                    args["session_id"] = json!(f);
                 }
                 let r = forward(&path, &mut conn, &json!({"tool": name, "args": args, "from": from}));
                 let (text, err) = match r {

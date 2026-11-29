@@ -862,7 +862,7 @@ impl Moe {
     fn mcp_servers(&self, sid: u64) -> Vec<Value> {
         let mut v = self.plugins.mcp_servers();
         match std::env::current_exe() {
-            Ok(exe) => v.push(moe_mcp::server_entry(&exe, sid)),
+            Ok(exe) => v.push(moe_mcp::server_entry(&exe, &self.sessions.iter().find(|s| s.id == sid).map(|s| s.key.clone()).unwrap_or_default())),
             Err(e) => tracing::warn!(error = %e, "no current exe; sessions MCP not offered"),
         }
         v
@@ -1104,10 +1104,10 @@ impl Moe {
     fn handle_mcp(&mut self, req: &moe_mcp::Request, cx: &mut Context<Self>) -> Result<String, String> {
         tracing::info!(tool = %req.tool, from = ?req.from, "sessions MCP call");
         let a = &req.args;
-        let target = |key: &str| -> Result<u64, String> {
-            a[key].as_str().and_then(|s| s.parse().ok()).or_else(|| a[key].as_u64()).ok_or_else(|| format!("{key} is required"))
-        };
-        let from = req.from;
+        // A session is named by its key (stable) or, from older agents, its numeric id.
+        let resolve = |v: &str| self.sessions.iter().find(|s| s.key == v).map(|s| s.id).or_else(|| v.parse().ok());
+        let target = |key: &str| -> Result<u64, String> { a[key].as_str().and_then(resolve).or_else(|| a[key].as_u64()).ok_or_else(|| format!("{key} is required")) };
+        let from = req.from.as_deref().and_then(resolve);
         match req.tool.as_str() {
             "list_sessions" => Ok(serde_json::to_string_pretty(&self.sessions.iter().map(Self::session_json).collect::<Vec<_>>()).unwrap_or_default()),
             "get_session" => {
