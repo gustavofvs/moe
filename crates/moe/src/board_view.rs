@@ -90,7 +90,8 @@ impl Moe {
             .child(div().flex_1().min_w_0().truncate().text_size(z(14.)).text_color(p.subtle).child(line))
             .when(coord.is_some(), |d| d.child(div().flex_none().text_size(z(13.)).text_color(p.acc).child(i.t("orch-open"))));
         let ask = div().w_full().child(Input::new(&self.board_input));
-        let mut lanes = h_flex().items_start().gap(z(10.)).w_full().flex_1().min_h_0();
+        // Six lanes share the width; a narrow window scrolls them sideways.
+        let mut lanes = h_flex().id("lanes").items_start().gap(z(8.)).w_full().flex_1().min_h_0().overflow_x_scroll();
         for lane in LANES {
             let in_lane: Vec<&Card> = cards.iter().filter(|c| c.lane == lane).collect();
             let mut list = v_flex().id(SharedString::from(format!("lane-list-{lane}"))).gap(z(8.)).overflow_y_scroll();
@@ -110,7 +111,7 @@ impl Moe {
                 v_flex()
                     .id(SharedString::from(format!("lane-{lane}")))
                     .flex_1()
-                    .min_w(z(150.))
+                    .min_w(z(118.))
                     .max_h_full()
                     .rounded(z(12.))
                     .bg(p.fill.opacity(0.6))
