@@ -256,3 +256,4 @@ orch-sug-fix = Is something broken? Check and fix it
 orch-sug-plan = Let's plan the next feature
 orch-sug-review = Review what is pending on the board
 orch-base = Base branch
+tip-detail = Detailed view (shows every step)

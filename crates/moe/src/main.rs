@@ -134,6 +134,11 @@ fn main() -> Result<()> {
             init_tracing(true);
             return moe_mcp::serve_stdio().wrap_err("sessions MCP failed");
         }
+        // Benchmark of agent setups on real tasks (bench/tasks); see crates/moe-bench.
+        Some("bench") => {
+            init_tracing(false);
+            return moe_bench::run(&args[2..]).wrap_err("benchmark failed");
+        }
         Some("acp") => {
             init_tracing(true);
             let kind = args.get(2).ok_or_else(|| eyre!("usage: moe acp <claude|codex>"))?;

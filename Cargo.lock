@@ -3973,6 +3973,7 @@ dependencies = [
  "gpui-pre-platform",
  "moe-acp",
  "moe-adapters",
+ "moe-bench",
  "moe-core",
  "moe-db",
  "moe-i18n",
@@ -3999,6 +4000,20 @@ name = "moe-adapters"
 version = "0.1.0"
 dependencies = [
  "moe-acp",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "moe-bench"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "moe-acp",
+ "moe-core",
+ "moe-db",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

@@ -1,0 +1,20 @@
+[package]
+name = "moe-bench"
+description = "moe bench: runs coding tasks against agent setups and compares with earlier runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+moe-acp.workspace = true
+moe-core.workspace = true
+moe-db.workspace = true
+
+[lints]
+workspace = true

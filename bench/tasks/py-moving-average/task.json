@@ -1,0 +1,5 @@
+{
+  "prompt": "The test suite fails (`python3 -m unittest`). Find and fix the bug in stats.py so all tests pass. Do not change the tests.",
+  "check": "python3 -m unittest -q",
+  "timeout_secs": 600
+}

@@ -256,3 +256,4 @@ orch-sug-fix = Tem algo quebrado? Verifica e conserta
 orch-sug-plan = Vamos planejar a próxima feature
 orch-sug-review = Revise o que está pendente no quadro
 orch-base = Branch base
+tip-detail = Visualização detalhada (mostra todas as etapas)

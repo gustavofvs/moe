@@ -129,9 +129,10 @@ impl Moe {
         .collect();
         let has_session = self.current.is_some();
         // A 28px ghost square like Claude's toolbar buttons; "on" uses the selected fill.
-        let tool = move |id: &'static str, ic: &'static str, on: bool, enabled: bool| {
+        let tool = move |id: &'static str, ic: &'static str, on: bool, enabled: bool, tip: String| {
             div()
                 .id(id)
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .size(z(28.))
                 .flex_none()
                 .rounded(z(6.))
@@ -218,9 +219,9 @@ impl Moe {
                     h_flex()
                         .when(open, |d| d.w(z(SIDEBAR_W - 74.)))
                         .gap(z(2.))
-                        .child(tool("toggle-sidebar", bx!("sidebar"), open, true).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
-                        .child(tool("tb-back", bx!("chevron-left"), false, back).when(back, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(true, cx)))))
-                        .child(tool("tb-fwd", bx!("chevron-right"), false, fwd).when(fwd, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(false, cx))))),
+                        .child(tool("toggle-sidebar", bx!("sidebar"), open, true, format!("{} (⌃⌘S)", i.t("sidebar"))).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
+                        .child(tool("tb-back", bx!("chevron-left"), false, back, format!("{} (⌘[)", i.t("m-back"))).when(back, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(true, cx)))))
+                        .child(tool("tb-fwd", bx!("chevron-right"), false, fwd, format!("{} (⌘])", i.t("m-forward"))).when(fwd, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(false, cx))))),
                 )
                 .child(
                     h_flex()
@@ -234,11 +235,11 @@ impl Moe {
                     d.child(
                         h_flex()
                             .gap(z(4.))
-                            .child(tool("tb-outline", bx!("list-check"), outline_on, true).on_click(cx.listener(|this, _, _, cx| {
+                            .child(tool("tb-outline", bx!("list-check"), outline_on, true, i.t("tip-detail")).on_click(cx.listener(|this, _, _, cx| {
                                 this.view_mode = if this.view_mode == TranscriptView::Normal { TranscriptView::Verbose } else { TranscriptView::Normal };
                                 cx.notify();
                             })))
-                            .child(tool("tb-inspector", bx!("columns"), iopen, true).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx)))),
+                            .child(tool("tb-inspector", bx!("columns"), iopen, true, format!("{} (⌥⌘I)", i.t("overview"))).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx)))),
                     )
                         }),
                 ),
@@ -393,6 +394,10 @@ impl Moe {
                         let pc = proj.clone();
                         div()
                             .id(eid("proj-board", n as u64))
+                            .tooltip({
+                                let t = format!("{} (⌘B)", i.t("m-board"));
+                                move |window, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(window, cx)
+                            })
                             .invisible()
                             .group_hover("proj", |st| st.visible())
                             .child(icon(bx!("columns"), 15., p.muted))
@@ -404,6 +409,10 @@ impl Moe {
                     .child(
                         div()
                             .id(eid("proj-new", n as u64))
+                            .tooltip({
+                                let t = i.t("new-session");
+                                move |window, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(window, cx)
+                            })
                             .invisible()
                             .group_hover("proj", |st| st.visible())
                             .child(icon(bx!("plus"), 15., p.muted))
@@ -915,14 +924,17 @@ impl Moe {
             .justify_center()
             .gap(z(16.))
             .px(z(GUTTER))
+            // enter() spans the width: each piece centers itself inside it.
             .child(enter(
-                div().size(z(64.)).rounded(z(18.)).bg(p.acc.opacity(0.14)).flex().items_center().justify_center().child(icon(bx!("sitemap"), 30., p.acc)),
+                div().flex().justify_center().child(div().size(z(64.)).rounded(z(18.)).bg(p.acc.opacity(0.14)).flex().items_center().justify_center().child(icon(bx!("sitemap"), 30., p.acc))),
                 eid("orch-e-i", 0),
             ))
             .child(enter(div().text_center().text_size(z(26.)).font_weight(FontWeight::SEMIBOLD).child(i.ta("orch-session", &[("name", self.project_name(&project).into())])), eid("orch-e-t", 0)))
-            .child(enter(div().max_w(z(560.)).text_center().text_color(p.muted).child(i.t("orch-empty-sub")), eid("orch-e-s", 0)))
+            .child(enter(div().flex().justify_center().child(div().max_w(z(560.)).text_center().text_color(p.muted).child(i.t("orch-empty-sub"))), eid("orch-e-s", 0)))
             .child(enter(
                 h_flex()
+                    .w_full()
+                    .justify_center()
                     .id("orch-e-board")
                     .gap(z(8.))
                     .cursor_pointer()

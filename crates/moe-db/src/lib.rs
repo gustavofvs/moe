@@ -143,6 +143,11 @@ CREATE TABLE IF NOT EXISTS card_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER NOT NULL, at INTEGER NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS card_events_card ON card_events(card_id);
+CREATE TABLE IF NOT EXISTS bench_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, suite_run TEXT NOT NULL, at INTEGER NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL,
+  passed INTEGER NOT NULL, secs REAL NOT NULL, tokens INTEGER NOT NULL, cost REAL, turns INTEGER NOT NULL,
+  moe_commit TEXT, note TEXT);
+CREATE INDEX IF NOT EXISTS bench_task ON bench_runs(task, agent, at);
 ";
 
 const CARD_COLS: &str = "id, project, title, spec, lane, urgent, session_key, branch, worktree, lease_epoch, lease_until, heartbeat_at, attempts, budget_tokens, spent_tokens, external_id, note, created_at, updated_at";
@@ -416,6 +421,56 @@ impl Db {
     }
 }
 
+/// One benchmark run of one task by one agent setup.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BenchRun {
+    pub suite_run: String,
+    pub at: i64,
+    pub task: String,
+    pub agent: String,
+    pub passed: bool,
+    pub secs: f64,
+    pub tokens: i64,
+    pub cost: Option<f64>,
+    pub turns: i64,
+    pub moe_commit: Option<String>,
+    pub note: Option<String>,
+}
+
+impl Db {
+    pub fn add_bench_run(&self, r: &BenchRun) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bench_runs(suite_run, at, task, agent, passed, secs, tokens, cost, turns, moe_commit, note) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![r.suite_run, r.at, r.task, r.agent, r.passed, r.secs, r.tokens, r.cost, r.turns, r.moe_commit, r.note],
+        )?;
+        Ok(())
+    }
+
+    /// Runs of `task` by `agent` from earlier suite runs, newest first.
+    pub fn previous_bench(&self, task: &str, agent: &str, not_suite: &str, limit: usize) -> Result<Vec<BenchRun>> {
+        let mut st = self.conn.prepare(
+            "SELECT suite_run, at, task, agent, passed, secs, tokens, cost, turns, moe_commit, note FROM bench_runs
+             WHERE task = ?1 AND agent = ?2 AND suite_run != ?3 ORDER BY at DESC, id DESC LIMIT ?4",
+        )?;
+        let rows = st.query_map(params![task, agent, not_suite, limit as i64], |r| {
+            Ok(BenchRun {
+                suite_run: r.get(0)?,
+                at: r.get(1)?,
+                task: r.get(2)?,
+                agent: r.get(3)?,
+                passed: r.get(4)?,
+                secs: r.get(5)?,
+                tokens: r.get(6)?,
+                cost: r.get(7)?,
+                turns: r.get(8)?,
+                moe_commit: r.get(9)?,
+                note: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +518,17 @@ mod tests {
         assert!(e2 > e1);
         assert_eq!(db.move_card(id, "validating", Some(e2), Some("tests pass")).unwrap().lane, "validating");
         assert!(db.events(id).unwrap().iter().any(|e| e.kind == "lease"));
+    }
+
+    #[test]
+    fn bench_runs_compare_with_earlier_suites_only() {
+        let db = Db::memory().unwrap();
+        let run = |suite: &str, at: i64, passed: bool| BenchRun { suite_run: suite.into(), at, task: "t".into(), agent: "claude".into(), passed, secs: 1.0, ..Default::default() };
+        db.add_bench_run(&run("a", 1, false)).unwrap();
+        db.add_bench_run(&run("b", 2, true)).unwrap();
+        let prev = db.previous_bench("t", "claude", "b", 5).unwrap();
+        assert_eq!(prev.len(), 1);
+        assert!(!prev[0].passed);
     }
 
     #[test]

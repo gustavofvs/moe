@@ -1,0 +1,5 @@
+{
+  "prompt": "Implement slugify in slug.js so `node --test` passes. Rules: lowercase; strip accents (é → e); every run of characters that are not a-z or 0-9 becomes one dash; no leading or trailing dashes. Keep it dependency-free.",
+  "check": "node --test",
+  "timeout_secs": 600
+}

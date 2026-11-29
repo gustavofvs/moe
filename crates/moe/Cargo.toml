@@ -26,6 +26,7 @@ moe-mcp.workspace = true
 moe-adapters.workspace = true
 moe-plugins.workspace = true
 moe-db.workspace = true
+moe-bench.workspace = true
 
 [lints]
 workspace = true

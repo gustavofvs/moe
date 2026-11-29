@@ -1,0 +1,5 @@
+{
+  "prompt": "Order totals overflow: `calc_total` in src/money.rs returns u32 and real orders exceed it. Rename it to `total_cents`, make it return u64 (sum in u64, never overflow), and update every caller in the crate. Keep `cargo test` passing and add a test with a total above u32::MAX.",
+  "check": "! grep -rn calc_total src && cargo test --quiet --offline",
+  "timeout_secs": 900
+}
