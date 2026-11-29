@@ -18,6 +18,17 @@ struct Turn {
     steers: HashSet<String>,
 }
 
+impl Turn {
+    /// At `result`: whether the prompt waits for a late steer's own turn. A cancelled one
+    /// never does: Stop drops the CLI's queued steers (`cancel_queued`), so no turn would come.
+    fn waits_for_steer(&mut self) -> bool {
+        if self.cancelled {
+            self.steers.clear();
+        }
+        !self.steers.is_empty()
+    }
+}
+
 pub struct Claude {
     model: Mutex<Option<String>>,
     mode: Mutex<Option<String>>,
@@ -226,9 +237,14 @@ impl Backend for Claude {
     }
 
     fn cancel(&self) {
-        self.turn.lock().unwrap().cancelled = true;
+        {
+            let mut t = self.turn.lock().unwrap();
+            t.cancelled = true;
+            t.steers.clear();
+        }
         tracing::info!("interrupting claude");
-        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", std::process::id()), "request": {"subtype": "interrupt"}}));
+        // cancel_queued: unread steers go too, so no turn starts after the Stop (older CLIs ignore it).
+        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", std::process::id()), "request": {"subtype": "interrupt", "cancel_queued": true}}));
     }
 }
 
@@ -438,7 +454,7 @@ impl Translate {
                 if v["is_error"] == true && stop == "end_turn" && let Some(msg) = v["result"].as_str() {
                     self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n**Error:** {msg}")}}));
                 }
-                if !t.steers.is_empty() {
+                if t.waits_for_steer() {
                     // The CLI runs the late steer next; the prompt ends with that turn.
                     tracing::info!(pending = t.steers.len(), "turn ended before a steer was read; waiting for its turn");
                 } else if let Some(done) = t.done.take() {
@@ -569,6 +585,15 @@ mod tests {
         let u = uuid4();
         assert_eq!((u.len(), u.as_bytes()[14], u.split('-').count()), (36, b'4', 5));
         assert_ne!(u, uuid4());
+    }
+
+    #[test]
+    fn a_cancelled_turn_does_not_wait_for_steers() {
+        let mut t = Turn { done: None, cancelled: false, steers: HashSet::from(["u-1".to_string()]) };
+        assert!(t.waits_for_steer(), "a late steer runs as the next turn");
+        t.cancelled = true;
+        assert!(!t.waits_for_steer());
+        assert!(t.steers.is_empty());
     }
 
     #[test]
