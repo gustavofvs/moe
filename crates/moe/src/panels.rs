@@ -203,9 +203,10 @@ impl Moe {
                         let handle = div()
                             .id(SharedString::from(format!("split-{stack}-{i}")))
                             .flex_none()
-                            .when(row, |d| d.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight).child(div().mx(px(2.)).w(px(1.)).h_full().bg(p.line)))
-                            .when(!row, |d| d.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown).child(div().my(px(2.)).h(px(1.)).w_full().bg(p.line)))
-                            .hover(move |st| st.bg(p.acc.opacity(0.25)))
+                            .flex()
+                            .justify_center()
+                            .when(row, |d| d.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight).child(div().w(px(1.)).h_full().bg(p.line)))
+                            .when(!row, |d| d.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown).child(div().h(px(1.)).w_full().bg(p.line)))
                             .on_drag(SplitDrag { stack, index: i - 1 }, |d, _, _, cx| cx.new(|_| d.clone()));
                         el = el.child(handle);
                     }
@@ -250,6 +251,8 @@ impl Moe {
             .size_full()
             .min_w_0()
             .bg(p.content)
+            // Below the window's title bar (it floats over the chat, not over panes).
+            .pt(z(44.))
             .child(
                 h_flex()
                     .h(z(36.))
@@ -298,7 +301,7 @@ impl Moe {
     /// No pane chosen: the list, centered, with shortcuts (Claude's empty side pane).
     fn picker(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
-        let mut list = v_flex().gap(z(4.)).w(z(300.));
+        let mut list = v_flex().gap(z(4.)).w_full().max_w(z(340.)).px(z(12.));
         for q in Pane::MENU {
             let label = self.i18n.t(pane_key(q));
             list = list.child(
@@ -348,6 +351,7 @@ impl Moe {
             self.panels.term_size = (rows, cols);
         }
         let grid = term.snapshot();
+        let exited = term.exited();
         self.ensure_term_ticking(cx);
         let mut lines = v_flex().font_family(mono).text_size(font).line_height(px(lh));
         for (r, row) in grid.rows.iter().enumerate() {
@@ -385,6 +389,9 @@ impl Moe {
             line = flush(line, &mut run, &style);
             lines = lines.child(line);
         }
+        if exited {
+            lines = lines.child(div().pt(z(8.)).text_color(p.subtle).child(self.i18n.t("term-exited")));
+        }
         let cell = self.panels.term_bounds.clone();
         div()
             .id("terminal")
@@ -402,6 +409,15 @@ impl Moe {
     }
 
     fn term_key(&mut self, sid: u64, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        // The shell ended (exit, ^D): any key opens a new one.
+        if self.panels.terms.get(&sid).is_some_and(moe_term::Term::exited) {
+            self.panels.terms.remove(&sid);
+            self.panels.term_size = (0, 0);
+            tracing::info!(sid, "terminal reopened");
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(term) = self.panels.terms.get(&sid) else { return };
         let m = &ev.keystroke.modifiers;
         if m.platform {

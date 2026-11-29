@@ -289,3 +289,4 @@ panes = Panes
 activity-panel = Activity panel
 changes-none = No changes since the last commit.
 tasks-none = No background tasks in this session.
+term-exited = [the shell ended: press any key for a new one]
