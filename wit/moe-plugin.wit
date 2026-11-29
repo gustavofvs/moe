@@ -51,6 +51,18 @@ interface types {
         session: option<session>,
     }
 
+    /// A kanban card changed lane (Moe's board, crates/moe-db). Needs "board".
+    record card-moved {
+        id: s64,
+        project: string,
+        title: string,
+        /// Lane it left and lane it is in now: inbox, building, validating, needs_you, ready, done.
+        from-lane: string,
+        to-lane: string,
+        /// Id in an outside tracker, e.g. "backboard:42".
+        external-id: option<string>,
+    }
+
     variant event {
         /// Once, right after the plugin is instantiated.
         load,
@@ -61,6 +73,8 @@ interface types {
         /// The user switched to this session.
         focus(session),
         action(action-event),
+        /// Only sent to plugins with the "board" permission.
+        card-moved(card-moved),
     }
 }
 
@@ -134,6 +148,45 @@ interface mcp {
     call: func(command: string, args: list<string>, tool: string, arguments-json: string) -> result<string, string>;
 }
 
+/// Moe's kanban (the cards of crates/moe-db). Permission: "board".
+interface board {
+    record card {
+        id: s64,
+        project: string,
+        title: string,
+        spec: string,
+        /// inbox, building, validating, needs_you, ready or done.
+        lane: string,
+        urgent: bool,
+        /// The worker's git branch, once one holds the card.
+        branch: option<string>,
+        /// Id in an outside tracker, e.g. "backboard:42"; unique.
+        external-id: option<string>,
+        note: option<string>,
+    }
+
+    record new-card {
+        project: string,
+        title: string,
+        spec: string,
+        /// Lane of a card created now; default inbox.
+        lane: option<string>,
+        urgent: bool,
+        external-id: option<string>,
+        note: option<string>,
+    }
+
+    /// Cards of a project, or of every project with none; urgent first, then oldest.
+    list-cards: func(project: option<string>) -> result<list<card>, string>;
+    /// Creates the card, or, when a card with this external-id exists, updates its
+    /// title, spec, urgent and note (not its lane). Returns the card id.
+    upsert: func(card: new-card) -> result<s64, string>;
+    /// Gives an existing card without an external id one (fails if taken).
+    link: func(id: s64, external-id: string) -> result<_, string>;
+    /// Moves a card to a lane, optionally setting its note. Returns the card.
+    move-to: func(id: s64, lane: string, note: option<string>) -> result<card, string>;
+}
+
 /// What a plugin implements.
 interface handler {
     use types.{event};
@@ -146,5 +199,6 @@ world plugin {
     import ui;
     import fs;
     import mcp;
+    import board;
     export handler;
 }

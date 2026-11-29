@@ -5,7 +5,7 @@ Plugins are sandboxed WebAssembly components written in TypeScript.
 ```
 plugins/
 ├── sdk/            @moe/plugin-sdk: typed API, `moe-plugin` CLI, project template
-├── backboard/      built-in: Backboard sync (MCP, tasks per session, "now" panel)
+├── backboard/      built-in: Backboard sync (MCP, kanban cards <-> tasks, "now" panel)
 └── stats-band/     example: a status band with the session's numbers
 ```
 
@@ -38,6 +38,7 @@ Every call that leaves the sandbox needs a permission in `plugin.json`:
 | `app.open` | `open:<path prefix>` |
 | `fs.readText`, `fs.readJson`, `fs.exists` | `read:<path prefix>` |
 | `mcp.register`, `mcp.call` | `mcp:<command prefix>` |
+| `board.list`, `board.upsert`, `board.link`, `board.move`, `cardMoved` event | `board` |
 
 A denied call throws `MoeError` with the permission it needs. The contract underneath is
 `wit/moe-plugin.wit`.

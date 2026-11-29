@@ -75,7 +75,24 @@ declare module 'moe:plugin/types@0.1.0' {
      */
     session?: Session,
   }
-  export type Event = EventLoad | EventTick | EventSessionStart | EventTurnEnd | EventFocus | EventAction;
+  /**
+   * A kanban card changed lane (Moe's board, crates/moe-db). Needs "board".
+   */
+  export interface CardMoved {
+    id: bigint,
+    project: string,
+    title: string,
+    /**
+     * Lane it left and lane it is in now: inbox, building, validating, needs_you, ready, done.
+     */
+    fromLane: string,
+    toLane: string,
+    /**
+     * Id in an outside tracker, e.g. "backboard:42".
+     */
+    externalId?: string,
+  }
+  export type Event = EventLoad | EventTick | EventSessionStart | EventTurnEnd | EventFocus | EventAction | EventCardMoved;
   /**
    * Once, right after the plugin is instantiated.
    */
@@ -107,5 +124,12 @@ declare module 'moe:plugin/types@0.1.0' {
   export interface EventAction {
     tag: 'action',
     val: ActionEvent,
+  }
+  /**
+   * Only sent to plugins with the "board" permission.
+   */
+  export interface EventCardMoved {
+    tag: 'card-moved',
+    val: CardMoved,
   }
 }
