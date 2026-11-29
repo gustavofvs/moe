@@ -322,10 +322,9 @@ impl Moe {
         };
         let (back, fwd) = (self.can_go(true), self.can_go(false));
         let side_on = self.current.is_some_and(|s| self.layout_of(s).side_open());
-        // Over the chat the bar is the content colour, a little translucent so the window's blur
-        // tints it without turning it into a light band; nothing scrolls under it (GPUI has no
-        // backdrop blur, so the content starts below).
-        let veil = p.content.opacity(0.86);
+        // Over the chat the bar is the content colour, opaque (the user's call): the window's
+        // blur no longer tints it. Nothing scrolls under it; the content starts below.
+        let veil = p.content;
         TitleBar::new().h(z(BAR_H)).pl(z(74.)).when(!open, |d| d.bg(veil).border_b_1().border_color(p.line)).child(
             h_flex()
                 .w_full()
@@ -2199,6 +2198,12 @@ impl Moe {
             "engine" => return None,
             "Box" => {
                 let row = props["flexDirection"] != "column";
+                // A row of only texts is one line of copy: one paragraph that wraps (GPUI never
+                // shrinks a text item below its one-line width, so separate items overflowed).
+                let texts: Vec<&serde_json::Value> = node["children"].as_array().into_iter().flatten().filter(|v| solid(v)).collect();
+                if row && !texts.is_empty() && texts.iter().all(|v| v.is_string() || (v["type"] == "Text" && v["props"]["wrap"] != "truncate-end")) {
+                    return Some(ui_paragraph(&texts, p));
+                }
                 let gap = z(props["gap"].as_f64().unwrap_or(0.) as f32 * 6.);
                 let d = if row { h_flex().gap(gap) } else { v_flex().gap(gap) };
                 d.when(props["flexGrow"].as_f64().unwrap_or(0.) > 0., |d| d.flex_1())
@@ -2209,14 +2214,12 @@ impl Moe {
             "Text" => {
                 // Unset colour inherits, as nested Text does in Ink (the note copy is text-secondary).
                 let color = tone(&props["color"]).or((props["dimColor"] == true).then_some(p.subtle));
-                let all_str = node["children"].as_array().is_some_and(|c| c.iter().all(serde_json::Value::is_string));
                 // Desktop's copyLine: wraps, truncates only when the plugin asks for truncate-end.
                 let d = if props["wrap"] == "truncate-end" {
                     h_flex().min_w_0().truncate().children(kids(self, n, cx))
-                } else if all_str {
-                    div().child(ui_text(node))
                 } else {
-                    div().flex().flex_wrap().items_baseline().children(kids(self, n, cx))
+                    // Desktop's copyLine wraps; one paragraph so nested runs flow inline too.
+                    return Some(div().w_full().min_w_0().when_some(color, Styled::text_color).child(ui_paragraph(&[node], p)).into_any_element());
                 };
                 d.when_some(color, Styled::text_color).when(props["bold"] == true, |d| d.font_weight(FontWeight::SEMIBOLD)).into_any_element()
             }
@@ -2662,7 +2665,7 @@ fn tool_text(i: &moe_i18n::I18n, t: &Tool, base: &str) -> String {
     }
     let key = match t.status {
         ToolStatus::Done => "mcp-used",
-        ToolStatus::Failed => "mcp-failed",
+        ToolStatus::Failed => "mcp-use-failed",
         ToolStatus::Pending | ToolStatus::Running => "mcp-using",
     };
     i.ta(key, &[("label", title.into())])
