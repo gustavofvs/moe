@@ -146,5 +146,8 @@ mod tests {
             }
         }
         assert_eq!(I18n::new(Lang::PtBr).ta("worked-for", &[("secs", "12s".into())]), "Trabalhou por 12s");
+        let wip = |w: usize| I18n::new(Lang::PtBr).ta("board-wip", &[("n", 3.into()), ("max", 3.into()), ("waiting", w.into())]);
+        assert_eq!(wip(0), "3/3 trabalhando");
+        assert_eq!(wip(1), "3/3 trabalhando · 1 esperando você");
     }
 }

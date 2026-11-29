@@ -100,6 +100,14 @@ pub struct Card {
     pub updated_at: i64,
 }
 
+impl Card {
+    /// Held by a worker (active lease) in `building`, `validating` or `needs_you`: the WIP
+    /// the limit and the board count. A worker blocked on the user keeps its session.
+    pub fn in_wip(&self) -> bool {
+        self.session_key.is_some() && matches!(self.lane.as_str(), "building" | "validating" | "needs_you")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewCard {
     pub project: String,
@@ -411,13 +419,9 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Cards in `building` or `validating` held by a worker: the WIP the limit counts.
+    /// The project's cards that count as WIP ([`Card::in_wip`]).
     pub fn wip(&self, project: &str) -> Result<i64> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM cards WHERE project = ?1 AND session_key IS NOT NULL AND lane IN ('building', 'validating')",
-            [project],
-            |r| r.get(0),
-        )?)
+        Ok(self.cards(Some(project))?.iter().filter(|c| c.in_wip()).count() as i64)
     }
 }
 
@@ -518,6 +522,25 @@ mod tests {
         assert!(e2 > e1);
         assert_eq!(db.move_card(id, "validating", Some(e2), Some("tests pass")).unwrap().lane, "validating");
         assert!(db.events(id).unwrap().iter().any(|e| e.kind == "lease"));
+    }
+
+    #[test]
+    fn wip_counts_leased_cards_waiting_on_the_user() {
+        let db = Db::memory().unwrap();
+        let ttl = Duration::from_secs(60);
+        let blocked = card(&db, "blocked", false);
+        db.lease(blocked, "w1", None, None, ttl).unwrap();
+        db.move_card(blocked, "needs_you", None, Some("disk full")).unwrap();
+        assert_eq!(db.wip("p").unwrap(), 1, "needs_you with a lease counts");
+        let shipped = card(&db, "shipped", false);
+        db.lease(shipped, "w2", None, None, ttl).unwrap();
+        db.move_card(shipped, "done", None, None).unwrap();
+        assert_eq!(db.wip("p").unwrap(), 1, "done does not count");
+        let asked = card(&db, "asked", false);
+        db.move_card(asked, "needs_you", None, None).unwrap();
+        assert_eq!(db.wip("p").unwrap(), 1, "needs_you without a lease does not count");
+        db.release(blocked).unwrap();
+        assert_eq!(db.wip("p").unwrap(), 0);
     }
 
     #[test]

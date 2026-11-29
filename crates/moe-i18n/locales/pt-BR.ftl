@@ -204,7 +204,10 @@ thinking-verbs = Pensando|Matutando|Cogitando|Ponderando|Contemplando|Refletindo
 m-unarchive = Desarquivar
 board = Quadro
 board-title = Quadro · { $name }
-board-wip = { $n }/{ $max } trabalhando
+board-wip = { $n }/{ $max } trabalhando{ $waiting ->
+        [0] {""}
+       *[other] {" · "}{ $waiting } esperando você
+    }
 board-add = Nova demanda (comece com ! se for urgente)
 orch-start = Ligar orquestrador
 orch-open = Abrir orquestrador

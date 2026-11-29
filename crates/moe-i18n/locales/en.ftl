@@ -204,7 +204,10 @@ thinking-verbs = Thinking|Noodling|Cogitating|Pondering|Contemplating|Brewing|Co
 m-unarchive = Unarchive
 board = Board
 board-title = Board · { $name }
-board-wip = { $n }/{ $max } working
+board-wip = { $n }/{ $max } working{ $waiting ->
+        [0] {""}
+       *[other] {" · "}{ $waiting } waiting on you
+    }
 board-add = New demand (start with ! if urgent)
 orch-start = Start orchestrator
 orch-open = Open orchestrator
