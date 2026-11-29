@@ -1817,7 +1817,7 @@ impl Moe {
                 .child(row)
                 .when(o == n && on, |d| d.child(div().pl(z(40.)).pr(z(14.)).pb(z(12.)).child(input::Input::new(&self.ask_other).small())))
                 .when_some(preview.clone().filter(|_| on && o < n), |d, md| {
-                    d.child(div().id(eid("askprev", k)).px(z(14.)).pb(z(12.)).max_h(z(240.)).overflow_y_scroll().text_size(z(14.)).text_color(p.muted).child(TextView::markdown(eid("askprevmd", k), md).selectable(true)))
+                    d.child(div().id(eid("askpv", k)).px(z(14.)).pb(z(12.)).max_h(z(240.)).overflow_y_scroll().text_size(z(14.)).text_color(p.muted).child(TextView::markdown(eid("askprevmd", k), md).selectable(true)))
                 })
         });
         let pager = (total > 1).then(|| {
