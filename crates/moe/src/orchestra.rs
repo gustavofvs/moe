@@ -699,7 +699,8 @@ impl Moe {
     /// agents idle past `AGENT_TTL` (the next message reconnects and resumes them).
     pub fn leases_tick(&mut self, cx: &mut Context<Self>) {
         let now = std::time::SystemTime::now();
-        for s in self.sessions.iter_mut().filter(|s| s.client.is_some() && !s.running && !s.connecting) {
+        // Not while background tasks run: their results come back to this agent.
+        for s in self.sessions.iter_mut().filter(|s| s.client.is_some() && !s.running && !s.connecting && s.t.awake.is_none() && !s.t.tasks_running()) {
             if now.duration_since(s.last_activity).is_ok_and(|d| d > AGENT_TTL) {
                 tracing::info!(sid = s.id, key = %s.key, "agent idle past its TTL; stopping it (resumes on the next message)");
                 crate::app::stop_agent(s);

@@ -159,7 +159,7 @@ impl TaskStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BgTask {
     pub id: String,
-    /// The CLI's task_type: local_bash, local_agent, local_workflow, remote_agent, monitor_mcp…
+    /// The CLI's `task_type`: `local_bash`, `local_agent`, `local_workflow`, `remote_agent`, `monitor_mcp`…
     pub kind: String,
     pub title: String,
     pub status: TaskStatus,
@@ -557,7 +557,7 @@ impl Transcript {
     }
 
     /// Folds one task event from Moe's Claude adapter: `event` is started, progress, done
-    /// (task_notification) or updated (task_updated's patch status). A task first seen by a
+    /// (`task_notification`) or updated (`task_updated`'s patch status). A task first seen by a
     /// later event (Moe attached mid-way) is added with what that event knows.
     fn task_event(&mut self, e: &Value, at: u64) {
         let Some(id) = e["id"].as_str() else { return };
@@ -597,7 +597,7 @@ impl Transcript {
         }
     }
 
-    /// background_tasks_changed: the full list of tasks alive now. Unknown ones are added as
+    /// `background_tasks_changed`: the full list of tasks alive now. Unknown ones are added as
     /// running; running ones missing from it ended without a notification Moe saw.
     fn live_tasks(&mut self, live: &[Value], at: u64) {
         for l in live {
@@ -936,32 +936,32 @@ mod tests {
         assert_eq!(one_line(""), "");
     }
 
-    fn task(m: Value) -> Value {
+    fn task(m: &Value) -> Value {
         up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": m}}))
     }
 
     #[test]
     fn a_background_task_runs_then_finishes_with_its_elapsed_time() {
         let mut t = Transcript::default();
-        t.apply(&task(json!({"at": 1_000, "task": {"event": "started", "id": "b1", "kind": "local_bash", "title": "npm test"}})));
+        t.apply(&task(&json!({"at": 1_000, "task": {"event": "started", "id": "b1", "kind": "local_bash", "title": "npm test"}})));
         let b = &t.tasks[0];
         assert_eq!((b.status, b.title.as_str(), b.kind.as_str(), b.started_at), (TaskStatus::Running, "npm test", "local_bash", 1_000));
         assert_eq!(b.elapsed_ms(4_500), 3_500, "live while running");
         assert!(t.tasks_running());
-        t.apply(&task(json!({"at": 2_000, "task": {"event": "progress", "id": "b1", "summary": "ran 3 of 9"}})));
+        t.apply(&task(&json!({"at": 2_000, "task": {"event": "progress", "id": "b1", "summary": "ran 3 of 9"}})));
         assert_eq!((t.tasks[0].status, t.tasks[0].summary.as_str(), t.tasks[0].title.as_str()), (TaskStatus::Running, "ran 3 of 9", "npm test"));
-        t.apply(&task(json!({"at": 6_000, "task": {"event": "done", "id": "b1", "status": "failed", "summary": "exit 1", "outputFile": "/tmp/b1.out"}})));
+        t.apply(&task(&json!({"at": 6_000, "task": {"event": "done", "id": "b1", "status": "failed", "summary": "exit 1", "outputFile": "/tmp/b1.out"}})));
         let b = &t.tasks[0];
         assert_eq!((b.status, b.ended_at, b.output_file.as_deref(), b.summary.as_str()), (TaskStatus::Failed, Some(6_000), Some("/tmp/b1.out"), "exit 1"));
         assert_eq!(b.elapsed_ms(99_000), 5_000, "frozen at the end");
         assert!(!t.tasks_running());
         // The CLI's own duration wins over Moe's clock.
-        t.apply(&task(json!({"at": 7_000, "task": {"event": "started", "id": "a1", "kind": "local_agent", "title": "Explore"}})));
-        t.apply(&task(json!({"at": 9_000, "task": {"event": "done", "id": "a1", "status": "completed", "durationMs": 1_234}})));
+        t.apply(&task(&json!({"at": 7_000, "task": {"event": "started", "id": "a1", "kind": "local_agent", "title": "Explore"}})));
+        t.apply(&task(&json!({"at": 9_000, "task": {"event": "done", "id": "a1", "status": "completed", "durationMs": 1_234}})));
         assert_eq!(t.tasks[1].elapsed_ms(99_000), 1_234);
         // Claude Desktop: killed after it completed reads as stopped; a kill of a failed one changes nothing.
-        t.apply(&task(json!({"task": {"event": "updated", "id": "a1", "status": "stopped"}})));
-        t.apply(&task(json!({"task": {"event": "updated", "id": "b1", "status": "stopped"}})));
+        t.apply(&task(&json!({"task": {"event": "updated", "id": "a1", "status": "stopped"}})));
+        t.apply(&task(&json!({"task": {"event": "updated", "id": "b1", "status": "stopped"}})));
         assert_eq!((t.tasks[1].status, t.tasks[0].status), (TaskStatus::Stopped, TaskStatus::Failed));
     }
 
@@ -969,10 +969,10 @@ mod tests {
     fn tasks_seen_late_and_the_live_list() {
         let mut t = Transcript::default();
         // A notification for a task Moe never saw start (attached mid-way) still lists it, named by its summary.
-        t.apply(&task(json!({"at": 5, "task": {"event": "done", "id": "x", "status": "completed", "summary": "Background command \"ls\" completed\nmore"}})));
+        t.apply(&task(&json!({"at": 5, "task": {"event": "done", "id": "x", "status": "completed", "summary": "Background command \"ls\" completed\nmore"}})));
         assert_eq!((t.tasks[0].title.as_str(), t.tasks[0].status), ("Background command \"ls\" completed…", TaskStatus::Completed));
-        t.apply(&task(json!({"at": 10, "task": {"event": "started", "id": "gone", "title": "old"}})));
-        t.apply(&task(json!({"at": 20, "tasks": [{"id": "w1", "kind": "local_workflow", "title": "Review"}, {"id": "s1", "kind": "local_agent", "title": "step", "parent": "w1"}]})));
+        t.apply(&task(&json!({"at": 10, "task": {"event": "started", "id": "gone", "title": "old"}})));
+        t.apply(&task(&json!({"at": 20, "tasks": [{"id": "w1", "kind": "local_workflow", "title": "Review"}, {"id": "s1", "kind": "local_agent", "title": "step", "parent": "w1"}]})));
         let ids: Vec<(&str, TaskStatus)> = t.tasks.iter().map(|b| (b.id.as_str(), b.status)).collect();
         assert_eq!(ids, [("x", TaskStatus::Completed), ("gone", TaskStatus::Completed), ("w1", TaskStatus::Running), ("s1", TaskStatus::Running)]);
         assert_eq!((t.tasks[1].ended_at, t.tasks[3].parent.as_deref()), (Some(20), Some("w1")));
@@ -986,12 +986,12 @@ mod tests {
         let mut t = Transcript::default();
         t.push_user("oi".into(), vec![]);
         t.end_turn(&json!({"stopReason": "end_turn"}), 1);
-        t.apply(&task(json!({"at": 50, "task": {"event": "done", "id": "b1", "status": "completed"}, "awake": true})));
+        t.apply(&task(&json!({"at": 50, "task": {"event": "done", "id": "b1", "status": "completed"}, "awake": true})));
         assert_eq!(t.awake, Some(50));
         assert!(!t.awaiting_turn_end(), "still not a turn of Moe's (card #28)");
-        t.apply(&task(json!({"at": 90, "awake": false})));
+        t.apply(&task(&json!({"at": 90, "awake": false})));
         assert_eq!(t.awake, None);
-        t.apply(&task(json!({"awake": true})));
+        t.apply(&task(&json!({"awake": true})));
         t.push_user("again".into(), vec![]);
         assert_eq!(t.awake, None, "a new prompt's own turn takes over");
     }

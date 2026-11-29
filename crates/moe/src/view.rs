@@ -109,7 +109,7 @@ fn enter(el: impl IntoElement, id: ElementId) -> impl IntoElement {
     div().relative().w_full().child(el).with_animation(id, Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, v| el.opacity(v).top(z(4. * (1. - v))))
 }
 
-fn secs_text(s: u64) -> String {
+pub(crate) fn secs_text(s: u64) -> String {
     if s >= 3600 { format!("{}h{:02}m", s / 3600, s / 60 % 60) } else if s >= 60 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{s}s") }
 }
 
@@ -315,7 +315,7 @@ impl Moe {
     // ---- sidebar: projects → branches → sessions --------------------------
 
     fn status_icon(&self, s: &Session, p: Pal) -> AnyElement {
-        if s.running || s.connecting {
+        if s.running || s.connecting || s.t.awake.is_some() {
             return icon(bx!("pulse"), 14., p.amber)
                 .with_animation(eid("pulse", s.id), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.35, 1.)), |el, v| el.opacity(v))
                 .into_any_element();
@@ -1293,14 +1293,15 @@ impl Moe {
         // not while a tool runs, thinking streams or the answer is being written.
         let busy_elsewhere = match s.t.items.last() {
             Some(Item::Tool(t)) => matches!(t.status, ToolStatus::Running | ToolStatus::Pending),
-            Some(Item::Thought { .. } | Item::Agent { .. }) => s.running,
+            Some(Item::Thought { .. } | Item::Agent { .. }) => s.running || s.t.awake.is_some(),
             Some(Item::Permission(p)) => p.answer.is_none(),
             Some(Item::Compact { done, .. }) => !done,
             _ => false,
         };
-        if (s.running || s.connecting) && !busy_elsewhere {
+        // Also while a background task woke the agent after its turn (no prompt of Moe's).
+        if (s.running || s.connecting || s.t.awake.is_some()) && !busy_elsewhere {
             let label = if s.connecting { self.i18n.ta("connecting", &[("name", s.agent.name().into())]) } else { String::new() };
-            let secs = s.turn_started.map_or(0, |t| t.elapsed().as_secs());
+            let secs = s.turn_started.map_or_else(|| s.t.awake.map_or(0, |a| moe_core::now_ms().saturating_sub(a) / 1000), |t| t.elapsed().as_secs());
             col = col.child(enter(
                 h_flex()
                     .gap(z(8.))

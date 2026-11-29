@@ -364,7 +364,7 @@ fn task_status(s: &str) -> &'static str {
 
 /// A background-task `system` message → Moe's `_meta.moe` (`task`, or `tasks` for the live
 /// list). None for anything else and for what Claude Desktop hides: spawned sessions,
-/// ambient and skip_transcript tasks.
+/// ambient and `skip_transcript` tasks.
 fn task_meta(v: &Value, at: u64) -> Option<Value> {
     let sub = v["subtype"].as_str()?;
     if sub == "background_tasks_changed" {
