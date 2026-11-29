@@ -199,6 +199,10 @@ impl Moe {
         me.next_id = n;
         // Already in the user's drag order, newest first among the rest.
         me.sessions = saved;
+        // Agents that kept running under their holders while Moe was closed.
+        for id in me.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
+            me.reattach(id, cx);
+        }
         let subs2 = cx.subscribe_in(&me.rename_input, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.finish_rename(cx),
             InputEvent::Blur => this.finish_rename(cx),
@@ -420,6 +424,7 @@ impl Moe {
             if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
                 c.cancel(a);
             }
+            stop_agent(s);
             crate::store::delete(&s.key);
         }
         tracing::info!(id, "session deleted");
@@ -901,13 +906,38 @@ impl Moe {
         let meta = json!({"model": s.model, "effort": s.effort, "thinking": thinking, "resume": s.t.resume, "permission_mode": s.perm_mode});
         // Antigravity resumes with session/load and replays its history: drop the replay.
         s.replaying = s.agent == AgentKind::Agy && s.t.resume.is_some();
+        let key = s.key.clone();
         let (tx, mut rx) = mpsc::unbounded::<Event>();
         let loaded = tx.clone();
         cx.spawn(async move |this, cx| {
+            // The agent runs under its own detached `moe hold`, so it outlives this app
+            // (restart, update, crash); events reach us through the holder's socket.
+            let k = key.clone();
+            let c2 = cwd.clone();
+            let held = cx.background_executor().spawn(async move { moe_acp::hold::spawn(&k, agent, &c2).and_then(|sock| Client::attach(&sock, 0)) }).await;
+            let client = match held {
+                Ok((c, mut events)) => {
+                    let fwd = tx.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            while let Some(e) = events.next().await {
+                                if fwd.unbounded_send(e).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    Ok(c)
+                }
+                Err(e) => {
+                    tracing::warn!(sid, error = %e, "agent holder unavailable; running the agent inside Moe (it stops when Moe quits)");
+                    Client::spawn(agent, &cwd, tx)
+                }
+            };
             let opened = cx
                 .background_executor()
                 .spawn(async move {
-                    let c = Client::spawn(agent, &cwd, tx)?;
+                    let c = client?;
                     let (id, result) = c.open_session(&cwd, mcp, meta).await?;
                     let _ = loaded.unbounded_send(Event::Loaded);
                     Ok::<_, moe_acp::AcpError>((c, id, result))
@@ -924,6 +954,57 @@ impl Moe {
         })
         .detach();
         cx.notify();
+    }
+
+    /// After a restart: picks up an agent still running under its holder, replaying what
+    /// it said since the transcript was last saved. No new ACP session is opened.
+    pub fn reattach(&mut self, sid: u64, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        if s.client.is_some() || s.acp_id.is_none() || !moe_acp::hold::alive(&s.key) {
+            return;
+        }
+        let (sock, from) = (moe_acp::hold::sock_path(&s.key), s.last_seq);
+        tracing::info!(sid, key = %s.key, from, "reattaching to held agent");
+        // Unfinished when saved (no turn end yet): the agent may still be working.
+        s.running = !matches!(s.t.items.last(), None | Some(Item::TurnEnd { .. } | Item::Error { .. } | Item::Orchestrator { .. }));
+        if s.running {
+            s.turn_started = Some(Instant::now());
+        }
+        cx.spawn(async move |this, cx| {
+            let attached = cx.background_executor().spawn(async move { Client::attach(&sock, from) }).await;
+            let mut rx = match attached {
+                Ok((c, rx)) => {
+                    let ok = this.update(cx, |this, cx| {
+                        if let Some(s) = this.session_mut(sid) {
+                            s.client = Some(c);
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                    rx
+                }
+                Err(e) => {
+                    tracing::warn!(sid, error = %e, "reattach failed");
+                    this.update(cx, |this, cx| {
+                        if let Some(s) = this.session_mut(sid) {
+                            s.running = false;
+                            s.acp_id = None;
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            while let Some(ev) = rx.next().await {
+                if this.update(cx, |this, cx| this.on_event(sid, ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn connected(&mut self, sid: u64, opened: Result<(Arc<Client>, String, Value), moe_acp::AcpError>, cx: &mut Context<Self>) {
@@ -973,7 +1054,17 @@ impl Moe {
         match ev {
             Event::Loaded => s.replaying = false,
             Event::Update(params) => s.t.apply(&params),
-            Event::Orphan(_) => {} // integrator: handle the result of a turn that ended while Moe was away
+            // A prompt sent before a restart finished while Moe was away.
+            Event::Orphan(v) => {
+                if s.running
+                    && let Some(r) = v.get("result").filter(|r| r.get("stopReason").is_some()).cloned()
+                {
+                    tracing::info!(sid, "turn that ended while Moe was away");
+                    self.turn_done(sid, Ok(r), cx);
+                    return;
+                }
+                tracing::debug!(sid, ?v, "orphan response ignored");
+            }
             Event::Permission { id, params } => {
                 s.t.push_permission(id.clone(), &params);
                 let last = s.t.items.len() - 1;
@@ -989,6 +1080,11 @@ impl Moe {
                     }
                     p.answer = Some(o.name.clone());
                 }
+            }
+            // Only the connection ended (a newer attach, or Moe is going away): the agent lives on.
+            Event::Exited(_) if s.client.as_ref().is_some_and(|_| moe_acp::hold::alive(&s.key)) && !s.connecting => {
+                tracing::info!(sid, "detached from held agent; it keeps running");
+                s.client = None;
             }
             Event::Exited(tail) => {
                 tracing::warn!(sid, "agent process exited");
@@ -1168,6 +1264,7 @@ impl Moe {
                 if let (Some(c), Some(acp)) = (&s.client, &s.acp_id) {
                     c.cancel(acp);
                 }
+                stop_agent(s);
                 self.sessions.retain(|s| s.id != id);
                 if self.current == Some(id) {
                     self.current = None;
@@ -1330,6 +1427,20 @@ pub fn transcript_markdown(s: &Session) -> String {
 }
 
 /// (added, removed, files) of uncommitted work, untracked files counted as added lines.
+/// Ends a session's agent for good (it would otherwise outlive Moe under its holder).
+fn stop_agent(s: &Session) {
+    match &s.client {
+        Some(c) => c.terminate(),
+        None if moe_acp::hold::alive(&s.key) => {
+            if let Ok((c, _)) = Client::attach(&moe_acp::hold::sock_path(&s.key), u64::MAX) {
+                c.terminate();
+            }
+        }
+        None => {}
+    }
+    tracing::info!(key = %s.key, "agent stopped");
+}
+
 /// A project's icon as a local file (blocking).
 fn resolve_icon(project: &std::path::Path) -> Option<PathBuf> {
     match moe_core::discover_icon(project)? {

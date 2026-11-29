@@ -310,9 +310,9 @@ impl Moe {
         Ok(card)
     }
 
-    /// Hook for plugins (Backboard) when a card moves; filled in by the plugin host.
+    /// Plugins with the "board" permission (Backboard) hear every move made in Moe.
     fn plugins_card_moved(&self, card: &Card, from: &str) {
-        tracing::debug!(card = card.id, from, to = %card.lane, "card moved (plugins)");
+        self.plugins.card_moved(card, from);
     }
 
     fn run_card_gates(&mut self, card: Card, cx: &mut Context<Self>) {

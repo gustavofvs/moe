@@ -65,7 +65,8 @@ pub fn save(s: &Session, parent_key: Option<&str>) {
         card_id: s.card_id,
         worktree: s.worktree.as_ref().map(|w| w.display().to_string()),
         acp_id: s.acp_id.clone(),
-        last_seq: s.last_seq as i64,
+        // Saved together with the transcript: a reattach replays exactly what came after.
+        last_seq: s.client.as_ref().map_or(s.last_seq, |c| c.seq()) as i64,
         transcript: serde_json::to_string(&s.t).unwrap_or_else(|_| "{}".into()),
     };
     if with("save session", |db| db.save_session(&row)).is_some() {
