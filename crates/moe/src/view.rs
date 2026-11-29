@@ -79,6 +79,53 @@ fn note_title(first: &serde_json::Value) -> Option<(String, serde_json::Value)> 
     (!title.is_empty()).then_some((title, rest))
 }
 
+/// Ink's named colours on Moe's palette.
+fn ui_tone(c: &serde_json::Value, p: &Pal) -> Option<gpui::Hsla> {
+    match c.as_str() {
+        Some("suggestion") => Some(p.acc),
+        Some("inactive") => Some(p.subtle),
+        Some("warning") => Some(p.amber),
+        Some("success") => Some(p.green),
+        Some("error") => Some(p.red),
+        _ => None,
+    }
+}
+
+/// Note copy as one paragraph that wraps at the band's width, like Desktop's inline copyLine:
+/// GPUI flex items don't shrink below their text, so one div per Text overflowed the band.
+fn ui_paragraph(nodes: &[&serde_json::Value], p: &Pal) -> AnyElement {
+    fn walk(v: &serde_json::Value, style: gpui::HighlightStyle, p: &Pal, s: &mut String, runs: &mut Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>) {
+        if let Some(t) = v.as_str() {
+            let start = s.len();
+            s.push_str(t);
+            if style != gpui::HighlightStyle::default() {
+                runs.push((start..s.len(), style));
+            }
+            return;
+        }
+        let props = &v["props"];
+        let mut style = style;
+        if let Some(c) = ui_tone(&props["color"], p).or((props["dimColor"] == true).then_some(p.subtle)) {
+            style.color = Some(c);
+        }
+        if props["bold"] == true {
+            style.font_weight = Some(FontWeight::SEMIBOLD);
+        }
+        for c in v["children"].as_array().into_iter().flatten() {
+            walk(c, style, p, s, runs);
+        }
+    }
+    let (mut s, mut runs) = (String::new(), vec![]);
+    for v in nodes {
+        // Siblings of a row Box sit apart, as Ink's gap does.
+        if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+            s.push(' ');
+        }
+        walk(v, gpui::HighlightStyle::default(), p, &mut s, &mut runs);
+    }
+    div().w_full().min_w_0().child(gpui::StyledText::new(s).with_highlights(runs)).into_any_element()
+}
+
 /// The text of a plugin UI node: its label, or its strings in order.
 fn ui_text(v: &serde_json::Value) -> String {
     match v {
@@ -2116,18 +2163,18 @@ impl Moe {
         let titled = (keeps && column).then(|| note_title(copy[0])).flatten();
 
         let inner = if column {
-            let mut body = v_flex().flex_1().min_w_0().items_start().gap(gap);
+            let mut body = v_flex().flex_1().min_w_0().gap(gap);
             let from = if let Some((title, rest)) = &titled {
-                let line = div().w_full().min_w_0().text_color(p.muted).children(self.ui_node(rest, n, p, cx));
+                let line = div().w_full().min_w_0().text_color(p.muted).child(ui_paragraph(&[rest], p));
                 body = body.child(div().whitespace_nowrap().text_color(p.text).child(title.clone())).child(line);
                 1
             } else {
                 0
             };
-            body.children(copy[from..].iter().filter_map(|c| self.ui_node(c, n, p, cx))).child(actions).into_any_element()
+            body.children(copy[from..].iter().map(|c| ui_paragraph(&[c], p))).child(actions).into_any_element()
         } else {
-            let line = div().flex().flex_auto().flex_wrap().items_baseline().min_w_0().max_w_full().children(copy.iter().filter_map(|c| self.ui_node(c, n, p, cx)));
-            h_flex().flex_1().flex_wrap().items_start().gap(gap).min_w_0().child(line).child(actions).into_any_element()
+            // shortcut: the actions always sit under the copy; Desktop keeps them beside a short one.
+            v_flex().flex_1().min_w_0().gap(gap).child(ui_paragraph(&copy, p)).child(actions).into_any_element()
         };
         Some(match dismiss {
             Some(x) => h_flex().w_full().items_start().gap(z(5.)).child(inner).child(div().flex_none().ml(z(5.)).children(self.ui_node(x, n, p, cx))).into_any_element(),
@@ -2141,14 +2188,7 @@ impl Moe {
         }
         let props = &node["props"];
         let kids = |me: &Self, n: &mut u64, cx: &mut Context<Self>| -> Vec<AnyElement> { node["children"].as_array().into_iter().flatten().filter_map(|c| me.ui_node(c, n, p, cx)).collect() };
-        let tone = |c: &serde_json::Value| match c.as_str() {
-            Some("suggestion") => Some(p.acc),
-            Some("inactive") => Some(p.subtle),
-            Some("warning") => Some(p.amber),
-            Some("success") => Some(p.green),
-            Some("error") => Some(p.red),
-            _ => None,
-        };
+        let tone = |c: &serde_json::Value| ui_tone(c, p);
         if node["type"] == "Box"
             && let Some(note) = self.ui_note(node, n, p, cx)
         {
