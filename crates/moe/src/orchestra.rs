@@ -148,7 +148,7 @@ fn path_packages(dir: &Path) -> Option<Vec<String>> {
         if roots.iter().any(|r| d.starts_with(r)) {
             continue;
         }
-        let out = std::process::Command::new("/bin/zsh").arg("-lc").arg("cargo metadata --format-version 1 --no-deps --offline").current_dir(&d).output().ok().filter(|o| o.status.success())?;
+        let out = std::process::Command::new("/bin/zsh").arg("-lc").arg("cargo metadata --format-version 1 --no-deps --offline").current_dir(&d).env("PATH", moe_acp::search_path()).output().ok().filter(|o| o.status.success())?;
         let v: Value = serde_json::from_slice(&out.stdout).ok()?;
         roots.push(PathBuf::from(v["workspace_root"].as_str()?));
         for p in v["packages"].as_array()? {
@@ -199,7 +199,7 @@ pub fn run_gates(dir: &Path) -> (bool, String) {
     tracing::info!(dir = %dir.display(), %cmd, "gates running");
     let started = std::time::Instant::now();
     let mut command = std::process::Command::new("/bin/zsh");
-    command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).stdout(std::process::Stdio::piped());
+    command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", moe_acp::search_path()).stdout(std::process::Stdio::piped());
     if dir.join("Cargo.toml").exists()
         && let Some(s) = sccache()
     {

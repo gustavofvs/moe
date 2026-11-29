@@ -163,11 +163,41 @@ pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path) -> Result<Chil
     Ok(child)
 }
 
-/// Apps opened from Finder get a minimal PATH; add the usual install places so
-/// `npx`, `node`, `agy` and `claude` resolve.
+/// The user's login-shell PATH (fish, zsh, bash…), read once. Apps opened from Finder or the
+/// Dock get a minimal PATH, and tools set up only in the user's shell (e.g. fish_user_paths with
+/// Homebrew's rustup) would be missing for agents and gates.
+fn login_path() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        // fish, zsh and bash all print a quoted "$PATH" joined by ':'.
+        let child = std::process::Command::new(&shell).args(["-l", "-c", "printf %s \"$PATH\""]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
+        let Ok(mut child) = child else { return String::new() };
+        let started = std::time::Instant::now();
+        // A login shell that hangs (a prompt in its rc) must not hang Moe.
+        while child.try_wait().ok().flatten().is_none() {
+            if started.elapsed() > std::time::Duration::from_secs(3) {
+                let _ = child.kill();
+                tracing::warn!(%shell, "login shell PATH timed out; using the built-in list");
+                return String::new();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut out = String::new();
+        if let Some(mut o) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut o, &mut out);
+        }
+        tracing::info!(%shell, entries = out.split(':').count(), "login shell PATH read");
+        out.trim().to_string()
+    })
+}
+
+/// Apps opened from Finder get a minimal PATH: add the user's login-shell PATH and the usual
+/// install places so `cargo`, `npx`, `node`, `agy` and `claude` resolve.
 pub fn search_path() -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    dirs.extend(std::env::split_paths(login_path()).filter(|d| d.is_absolute()));
     dirs.extend([
         home.join(".local/bin"),
         home.join(".local/share/mise/shims"),
@@ -425,6 +455,12 @@ pub fn permission_cancelled() -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn search_path_includes_the_login_shell_path() {
+        let all: Vec<PathBuf> = std::env::split_paths(&search_path()).collect();
+        assert!(std::env::split_paths(login_path()).filter(|d| d.is_absolute()).all(|d| all.contains(&d)));
+    }
     use super::*;
 
     #[test]

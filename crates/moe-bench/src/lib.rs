@@ -116,7 +116,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn sh(dir: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
-    let child = std::process::Command::new("/bin/zsh").arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).stdout(std::process::Stdio::piped()).spawn();
+    let child = std::process::Command::new("/bin/zsh").arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", moe_acp::search_path()).stdout(std::process::Stdio::piped()).spawn();
     let Ok(mut child) = child else { return (false, "could not run the check".into()) };
     let out = child.stdout.take();
     let reader = std::thread::spawn(move || {
