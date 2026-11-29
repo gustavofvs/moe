@@ -4581,6 +4581,7 @@ dependencies = [
  "moe-plugins",
  "moe-term",
  "moe-web",
+ "serde",
  "serde_json",
  "tracing",
  "tracing-error",

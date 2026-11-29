@@ -105,8 +105,13 @@ impl Web {
 pub fn normalize_url(input: &str) -> String {
     let s = input.trim();
     let lower = s.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    // Non-network schemes stay as they are ("https://about:blank" is not a URL and makes
+    // WKWebView's loader panic).
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("about:") || lower.starts_with("file:") || lower.starts_with("data:") {
         return s.to_string();
+    }
+    if s.is_empty() {
+        return "about:blank".into();
     }
     let host = s.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
@@ -138,5 +143,8 @@ mod tests {
         assert_eq!(n("example.com:8443/x"), "https://example.com:8443/x");
         assert_eq!(n("http://example.com"), "http://example.com");
         assert_eq!(n("HTTPS://Example.com"), "HTTPS://Example.com");
+        assert_eq!(n("about:blank"), "about:blank");
+        assert_eq!(n(""), "about:blank");
+        assert_eq!(n("file:///tmp/a.html"), "file:///tmp/a.html");
     }
 }

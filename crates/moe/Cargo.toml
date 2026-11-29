@@ -15,6 +15,7 @@ tracing-error.workspace = true
 base64.workspace = true
 futures.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true

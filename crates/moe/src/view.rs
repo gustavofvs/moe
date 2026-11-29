@@ -225,7 +225,7 @@ impl Moe {
                 .into_any_element()
         };
         let (back, fwd) = (self.can_go(true), self.can_go(false));
-        let outline_on = self.view_mode != TranscriptView::Normal;
+        let side_on = self.current.is_some_and(|s| self.layout_of(s).side_open());
         // Over the sidebar the bar is clear (the sidebar's blur shows); over the chat it is a
         // near-opaque veil the transcript scrolls under (GPUI has no backdrop blur).
         let veil = p.content.opacity(0.92);
@@ -253,11 +253,9 @@ impl Moe {
                     d.child(
                         h_flex()
                             .gap(z(4.))
-                            .child(tool("tb-outline", bx!("list-check"), outline_on, true, i.t("tip-detail")).on_click(cx.listener(|this, _, _, cx| {
-                                this.view_mode = if this.view_mode == TranscriptView::Normal { TranscriptView::Verbose } else { TranscriptView::Normal };
-                                cx.notify();
-                            })))
-                            .child(tool("tb-inspector", bx!("columns"), iopen, true, format!("{} (⌥⌘I)", i.t("overview"))).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx)))),
+                            // Claude's two: the activity panel and the side panes.
+                            .child(tool("tb-activity", bx!("list-check"), iopen, true, format!("{} (⌥⌘I)", i.t("activity-panel"))).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))))
+                            .child(tool("tb-panes", bx!("columns"), side_on, true, i.t("panes")).on_click(cx.listener(|this, _, _, cx| this.toggle_side_area(cx)))),
                     )
                         }),
                 ),
@@ -737,7 +735,6 @@ impl Moe {
             .bg(p.content)
             .border_l_1()
             .border_color(p.line)
-            .child(div().mx(z(-16.)).child(self.panel_header(&p, cx)))
             .child(label_row(i.t("env")))
             .child(row(bx!("laptop"), i.t("this-computer")))
             .child(row(bx!("folder"), format!("{} · {parent}", s.folder())))
@@ -2435,11 +2432,16 @@ impl Render for Moe {
         for im in self.attachments.clone() {
             self.texture(&im);
         }
-        let work = if self.current.is_some() && self.board.is_none() && self.artifact_open.is_none() { self.work_panel(&p, window, cx) } else { self.work_panel(&p, window, cx).and(None) };
         let board = self.board.clone();
         let chat = match &board {
             Some(project) => self.board_view(project, &p, cx),
             None => self.chat(&p, cx),
+        };
+        // The chat column is the session's main tile; panes open beside it (crate::tiles).
+        let chat_col = v_flex().size_full().min_w_0().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))).into_any_element();
+        let main_area = match (self.current, &board) {
+            (Some(sid), None) => div().flex_1().min_w_0().h_full().child(self.tiles_view(sid, chat_col, &p, window, cx)).into_any_element(),
+            _ => div().flex_1().min_w_0().h_full().child(chat_col).into_any_element(),
         };
         let booting = self.booting;
         v_flex()
@@ -2458,9 +2460,11 @@ impl Render for Moe {
             .on_action(cx.listener(|this, _: &CopyLast, _, cx| this.copy_last(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go(true, cx)))
-            .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| this.show_panel(crate::panels::RightPanel::Terminal, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowBrowser, window, cx| this.show_panel(crate::panels::RightPanel::Browser, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowSide, window, cx| this.show_panel(crate::panels::RightPanel::Side, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| this.toggle_pane(crate::tiles::Pane::Terminal, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowBrowser, window, cx| this.toggle_pane(crate::tiles::Pane::Browser, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowSide, window, cx| this.toggle_pane(crate::tiles::Pane::Side, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowChanges, window, cx| this.toggle_pane(crate::tiles::Pane::Changes, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSideArea, _, cx| this.toggle_side_area(cx)))
             .on_action(cx.listener(|this, _: &OpenBoard, _, cx| {
                 let project = this.cur().map_or_else(|| this.cwd.clone(), |s| s.card_id.and_then(|c| crate::store::with("card", |db| db.card(c))).map_or_else(|| s.cwd.clone(), |c| PathBuf::from(c.project)));
                 this.open_board(project, cx);
@@ -2476,13 +2480,10 @@ impl Render for Moe {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(&p, cx))
-                    .child(v_flex().flex_1().min_w_0().h_full().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))))
+                    .child(main_area)
                     .when(self.current.is_some(), |d| match self.artifact_panel(&p, cx) {
                         Some(panel) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(panel)),
-                        None => match work {
-                            Some(w) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(w)),
-                            None => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(self.inspector(&p, cx))),
-                        },
+                        None => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(self.inspector(&p, cx))),
                     }),
             )
             .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(&p, cx)))

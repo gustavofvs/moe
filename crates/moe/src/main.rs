@@ -10,6 +10,7 @@ mod assets;
 mod board_view;
 mod orchestra;
 mod panels;
+mod tiles;
 mod session;
 mod settings;
 mod settings_window;
@@ -80,6 +81,7 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
         m(i.t("m-view"), vec![
             MenuItem::action(i.t("sidebar"), ToggleSidebar),
             MenuItem::action(i.t("overview"), ToggleInspector),
+            MenuItem::action(i.t("changes"), ShowChanges),
             MenuItem::action(i.t("panel-terminal"), ShowTerminal),
             MenuItem::action(i.t("panel-browser"), ShowBrowser),
             MenuItem::action(i.t("panel-side"), ShowSide),
@@ -156,6 +158,12 @@ fn main() -> Result<()> {
         _ => {}
     }
     init_tracing(true);
+    // A panic in the UI (or across a native callback) must leave a trace in moe.log.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(panic = %info, backtrace = %std::backtrace::Backtrace::force_capture(), "panic");
+        previous(info);
+    }));
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "moe starting");
 
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
@@ -177,6 +185,7 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-j", ShowTerminal, None),
             KeyBinding::new("shift-cmd-b", ShowBrowser, None),
             KeyBinding::new("cmd-;", ShowSide, None),
+            KeyBinding::new("shift-cmd-d", ShowChanges, None),
             KeyBinding::new("cmd-m", Minimize, None),
             KeyBinding::new("cmd-]", GoForward, None),
             KeyBinding::new("cmd-q", Quit, None),
