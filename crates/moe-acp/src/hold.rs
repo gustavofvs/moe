@@ -381,4 +381,57 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Moe restarts in the middle of a turn and the turn ends while no client is attached:
+    /// the next attach, from the seq Moe saved, still gets the turn's end.
+    #[test]
+    fn turn_end_while_no_client_reaches_the_next_attach() {
+        let dir = std::env::temp_dir().join(format!("moe-hold-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, away, ended) = (dir.join("agent.sh"), dir.join("away"), dir.join("ended"));
+        // The prompt comes in, the agent works, Moe goes away, then the turn ends.
+        std::fs::write(
+            &script,
+            format!(
+                r#"read l
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'
+while [ ! -e '{away}' ]; do sleep 0.02; done
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":2}}}}'
+echo '{{"jsonrpc":"2.0","id":99,"result":{{"stopReason":"end_turn"}}}}'
+touch '{ended}'
+read l"#,
+                away = away.display(),
+                ended = ended.display()
+            ),
+        )
+        .unwrap();
+        let sock = dir.join("h.sock");
+        let server = {
+            let (sock, dir, script) = (sock.clone(), dir.clone(), script.display().to_string());
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &[script], Duration::from_secs(5)).unwrap())
+        };
+        while !alive_at(&sock) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (c1, mut rx1) = Client::attach(&sock, 0).unwrap();
+        let _turn = c1.request("session/prompt", json!({}));
+        assert!(matches!(next(&mut rx1), Event::Update(v) if v["n"] == 1));
+        let saved = c1.seq();
+        assert_eq!(saved, 1);
+        drop(c1); // restart: Moe is gone mid-turn
+        std::fs::write(&away, "").unwrap();
+        while !ended.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (c2, mut rx2) = Client::attach(&sock, saved).unwrap();
+        assert!(matches!(next(&mut rx2), Event::Update(v) if v["n"] == 2), "the rest of the turn is replayed");
+        assert!(matches!(next(&mut rx2), Event::Orphan(v) if v["id"] == 99 && v["result"]["stopReason"] == "end_turn"), "and its end");
+        c2.terminate();
+        assert!(matches!(next(&mut rx2), Event::Exited(_)));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
