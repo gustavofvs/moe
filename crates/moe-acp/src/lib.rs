@@ -334,6 +334,12 @@ impl Client {
         self.request("session/prompt", json!({"sessionId": session_id, "prompt": blocks, "_meta": {"moe": meta}}))
     }
 
+    /// Moe's `_moe/steer` (ADR 0012): `blocks` join the running turn. Errors when there is
+    /// no turn to join or the agent can't steer (agy, which speaks plain ACP).
+    pub fn steer(&self, session_id: &str, blocks: &[Value]) -> Reply {
+        self.request("_moe/steer", json!({"sessionId": session_id, "prompt": blocks}))
+    }
+
     pub fn cancel(&self, session_id: &str) {
         self.notify("session/cancel", json!({"sessionId": session_id}));
     }

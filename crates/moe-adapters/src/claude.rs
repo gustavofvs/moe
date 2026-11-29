@@ -69,8 +69,8 @@ fn content(blocks: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// A user message that joins the running turn: Claude Desktop's steer, a plain stream-json
-/// user message with `priority: "next"` (no control_request exists for it).
+/// A user message that joins the running turn: Claude Desktop's steer, a plain `stream-json`
+/// user message with `priority: "next"` (no `control_request` exists for it).
 fn steer_line(uuid: &str, blocks: &[Value]) -> Value {
     json!({"type": "user", "uuid": uuid, "priority": "next", "parent_tool_use_id": null, "message": {"role": "user", "content": content(blocks)}})
 }
