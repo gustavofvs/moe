@@ -122,7 +122,7 @@ impl Tool {
 }
 
 /// What a one-line row shows of a title: its first non-empty line, with "…" when more follows
-/// (a heredoc command would otherwise break the row into many lines; truncate() keeps newlines).
+/// (a heredoc command would otherwise break the row into many lines; `truncate()` keeps newlines).
 pub fn one_line(s: &str) -> String {
     let mut lines = s.lines().filter(|l| !l.trim().is_empty());
     match (lines.next(), lines.next()) {
