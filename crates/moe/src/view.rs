@@ -1826,7 +1826,7 @@ impl Moe {
                     this.ask_focused(sid, idx, window, cx, |p| {
                         p.go(to);
                         false
-                    })
+                    });
                 }))
             };
             h_flex()
@@ -1854,13 +1854,13 @@ impl Moe {
                 this.ask(sid, idx, window, cx, |p| {
                     p.move_cursor(false);
                     false
-                })
+                });
             }))
             .on_action(cx.listener(move |this, _: &AskDown, window, cx| {
                 this.ask(sid, idx, window, cx, |p| {
                     p.move_cursor(true);
                     false
-                })
+                });
             }))
             // Enter: a multi-select toggles the highlighted option; a single-select goes on (⌘Enter always does).
             .on_action(cx.listener(move |this, _: &AskEnter, window, cx| {

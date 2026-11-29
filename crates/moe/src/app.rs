@@ -23,7 +23,7 @@ use crate::settings::Settings;
 actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit]);
 
 /// Picks option N (0-based) of the question card on screen; N = option count is "Other".
-#[derive(Clone, gpui::Action, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, gpui::Action, PartialEq, Eq)]
 #[action(namespace = moe, no_json)]
 pub struct AskPick(pub usize);
 
