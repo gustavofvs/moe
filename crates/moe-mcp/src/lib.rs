@@ -110,6 +110,8 @@ pub fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"session_id": id, "message": {"type": "string"},
             "priority": {"type": "string", "enum": ["now", "next", "later"], "description": "While the session is running: 'now' interrupts its current turn and the message runs next, 'next' (default) joins the turn without stopping it, 'later' waits for its end. Agents that can't join a turn (agy) queue 'next'."}},
             "required": ["session_id", "message"]}},
+        {"name": "stop_session", "description": "Stop a session you started (or yourself; a worker only itself). Without end: cancels its current turn, like the user's stop button, and closes it locally if the agent doesn't answer. With end: also stops its agent and archives it; a worker's card goes back to the inbox with the reason.",
+         "inputSchema": {"type": "object", "properties": {"session_id": id, "end": {"type": "boolean", "description": "Also stop the agent and archive the session"}, "reason": {"type": "string", "description": "Why; logged and noted on a worker's card"}}, "required": ["session_id"]}},
         {"name": "dismiss_task", "description": "Stop and remove a session you started.",
          "inputSchema": {"type": "object", "properties": {"session_id": id}, "required": ["session_id"]}},
         {"name": "update_plan", "description": "Keep the task list Moe shows under your latest message: the whole plan (1-12 steps, imperative, at most ~7 words each) with exactly one step in_progress. Send it alongside another tool call, never alone.",

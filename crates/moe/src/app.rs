@@ -1123,12 +1123,32 @@ impl Moe {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = self.current.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id))
-            && let (Some(c), Some(a)) = (&s.client, &s.acp_id)
-        {
-            tracing::info!(sid = s.id, "cancel requested");
+        if let Some(id) = self.current {
+            self.cancel_turn(id, cx);
+        }
+    }
+
+    /// Cancels session `sid`'s turn (■ and `stop_session`). If the agent hasn't ended it within
+    /// 5 s (dead or idle holder, a reply lost across a restart), the turn is closed locally so
+    /// the session never stays "running" for good.
+    pub fn cancel_turn(&mut self, sid: u64, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        tracing::info!(sid, "cancel requested");
+        if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
             c.cancel(a);
         }
+        let started = s.turn_started;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            this.update(cx, |this, cx| {
+                if this.sessions.iter().any(|s| s.id == sid && s.running && s.turn_started == started) {
+                    tracing::warn!(sid, "agent did not end the cancelled turn; closing it locally");
+                    this.turn_done(sid, Ok(json!({"stopReason": "cancelled"})), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1452,6 +1472,11 @@ impl Moe {
     }
 
     fn turn_done(&mut self, sid: u64, r: Result<Value, moe_acp::AcpError>, cx: &mut Context<Self>) {
+        // The agent's late reply to a turn cancel_turn already closed locally.
+        if self.sessions.iter().any(|s| s.id == sid && !s.running && s.turn_started.is_none()) {
+            tracing::debug!(sid, "late end of a turn already closed");
+            return;
+        }
         // Coordinator/worker bookkeeping once this turn is fully recorded.
         let me = cx.entity();
         // The user's queued message first, then coordinator notes (they wait for an idle session).
@@ -1736,6 +1761,38 @@ impl Moe {
                 self.send_user(id, prompt, vec![], cx);
                 Ok(json!({"session_id": id.to_string(), "status": "started"}).to_string())
             }
+            "stop_session" => {
+                let id = target("session_id")?;
+                let end = a["end"].as_bool().unwrap_or(false);
+                let reason = a["reason"].as_str().unwrap_or("stopped by its orchestrator");
+                let s = self.sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
+                if let Some(f) = from.and_then(|f| self.sessions.iter().find(|s| s.id == f)) {
+                    may_stop(f.id, &f.role, id, s.parent)?;
+                }
+                let (running, card) = (s.running, s.card_id.filter(|_| s.role == "worker"));
+                tracing::info!(sid = id, end, reason, from = ?from, "stop_session");
+                if running {
+                    self.cancel_turn(id, cx);
+                }
+                if !end {
+                    return Ok(if running { format!("cancelled: session {id}'s turn stops (closed locally in 5 s if the agent doesn't answer)") } else { format!("session {id} was not running") });
+                }
+                if let Some(s) = self.session_mut(id) {
+                    stop_agent(s);
+                    s.client = None;
+                    s.acp_id = None;
+                    s.running = false;
+                    s.turn_started = None;
+                    s.archived = true;
+                }
+                self.save(id);
+                if let Some(c) = card.and_then(|c| crate::store::with("card", |db| db.card(c))).filter(|c| !matches!(c.lane.as_str(), "ready" | "done")) {
+                    crate::store::with("release", |db| db.release(c.id));
+                    let _ = self.move_card(c.id, "inbox", None, Some(&format!("worker ended: {reason}")), cx);
+                }
+                cx.notify();
+                Ok(format!("ended: session {id} stopped and archived{}", card.map_or(String::new(), |c| format!("; card #{c} back to the inbox"))))
+            }
             "dismiss_task" => {
                 let id = target("session_id")?;
                 let s = self.sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
@@ -1909,6 +1966,15 @@ pub fn transcript_markdown(s: &Session) -> String {
 
 /// (added, removed, files) of uncommitted work, untracked files counted as added lines.
 /// Ends a session's agent for good (it would otherwise outlive Moe under its holder).
+/// `stop_session`'s rule: a session may stop itself or one it started; a worker only itself.
+fn may_stop(caller: u64, role: &str, target: u64, target_parent: Option<u64>) -> Result<(), String> {
+    if caller == target || (role != "worker" && target_parent == Some(caller)) {
+        Ok(())
+    } else {
+        Err(format!("session {caller} may only stop itself{}", if role == "worker" { "" } else { " or sessions it started" }))
+    }
+}
+
 pub fn stop_agent(s: &Session) {
     match &s.client {
         Some(c) => c.terminate(),
@@ -2029,6 +2095,15 @@ fn delivery(running: bool, priority: &str, steers: bool) -> Result<Delivery, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_session_only_reaches_yourself_or_sessions_you_started() {
+        assert!(may_stop(1, "coordinator", 1, None).is_ok(), "itself");
+        assert!(may_stop(1, "coordinator", 5, Some(1)).is_ok(), "its worker");
+        assert!(may_stop(1, "coordinator", 5, Some(2)).is_err(), "another project's worker");
+        assert!(may_stop(5, "worker", 5, Some(1)).is_ok(), "a worker itself");
+        assert!(may_stop(5, "worker", 6, Some(5)).is_err(), "a worker never stops others");
+    }
 
     #[test]
     fn send_message_steers_queues_or_starts_a_turn() {
