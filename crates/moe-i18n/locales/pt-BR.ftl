@@ -34,6 +34,7 @@ ask-prev-q = Mostrar pergunta anterior
 ask-next-q = Mostrar próxima pergunta
 ask-skipped = Ignorado
 ask-dismiss = Dispensar pergunta
+band-more = Mais opções
 ask-unanswered = A pergunta { $n } não foi respondida
 ask-choose = Escolha uma opção ou pule esta pergunta
 permission = Permissão
