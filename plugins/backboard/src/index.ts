@@ -1,7 +1,7 @@
 // Backboard as a Moe plugin: Moe's kanban cards <-> Backboard tasks. Plain chats never
 // create tasks. plugin.json grants the board, Backboard's app and its data file, and the UI.
 import { app, board, definePlugin, fs, log, mcp, ui, type Card, type CardMoved, type Session, type TurnEnd } from "@moe/plugin-sdk";
-import { STATUS, addedId, fitTitle, projectLabel, sameProject, taskId } from "./logic.ts";
+import { STATUS, addedId, fitTitle, importable, isWorkerBranch, projectLabel, taskId, type BackboardTask } from "./logic.ts";
 
 const BINS = [
   "/Applications/Backboard.app/Contents/MacOS/Backboard",
@@ -21,6 +21,11 @@ const lastPull = new Map<string, number>();
 /** Cards a task was already tried for: a failed link must not add a task on every sync. */
 const attempted = new Set<bigint>();
 let focused: Session | undefined;
+/** Agent session ids of Moe workers seen: a task they made for their own card is not new work. */
+const workerSessions = new Set<string>();
+const seen = (s: Session) => {
+  if (s.acpId && isWorkerBranch(s.branch)) workerSessions.add(s.acpId);
+};
 
 const call = (tool: string, input: Record<string, unknown>) => mcp.call(bin!, ["mcp"], tool, input);
 const isAcme = (project: string) => fs.exists(`${ACME_DIR}/${project}`);
@@ -59,11 +64,10 @@ function pull(project: string, cards: Card[]) {
   const now = Math.floor(Date.now() / 1000);
   if (now - (lastPull.get(project) ?? 0) < PULL_EVERY) return;
   lastPull.set(project, now);
-  const known = new Set(cards.map((c) => c.externalId));
   const b = boardOf(project);
   for (const status of ["inbox", "now"]) {
-    const tasks = JSON.parse(call("list_tasks", { board: b, status }) || "[]") as { id: number; title: string; project?: string; urgent?: boolean; note?: string; source?: string }[];
-    for (const t of tasks.filter((t) => sameProject(t.project, project) && !known.has(`backboard:${t.id}`))) {
+    const tasks = JSON.parse(call("list_tasks", { board: b, status }) || "[]") as BackboardTask[];
+    for (const t of tasks.filter((t) => importable(t, project, cards, workerSessions))) {
       board.upsert({ project, title: t.title, spec: [t.note, t.source].filter(Boolean).join("\n\n"), urgent: !!t.urgent, externalId: `backboard:${t.id}` });
       log.info(`task ${t.id} → card in ${project}`);
     }
@@ -105,17 +109,20 @@ export default definePlugin({
   },
 
   sessionStart(s: Session) {
+    seen(s);
     focused = s;
     sync(s.project);
   },
 
   focus(s: Session) {
+    seen(s);
     focused = s;
     projects.add(s.project);
     if (bin) showLinked();
   },
 
   turnEnd({ session }: TurnEnd) {
+    seen(session);
     focused ??= session;
     sync(session.project);
   },
