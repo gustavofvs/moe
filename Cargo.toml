@@ -35,6 +35,9 @@ moe-i18n = { path = "crates/moe-i18n" }
 moe-mcp = { path = "crates/moe-mcp" }
 moe-adapters = { path = "crates/moe-adapters" }
 moe-plugins = { path = "crates/moe-plugins" }
+moe-db = { path = "crates/moe-db" }
+# bundled: no system SQLite needed; the same file is shared by the app, plugin host and MCP.
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
