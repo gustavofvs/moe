@@ -135,6 +135,60 @@ pub fn one_line(s: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl TaskStatus {
+    /// The adapter's normalized status (Claude Desktop's `F`); anything else counts as completed.
+    fn parse(s: &str) -> Self {
+        match s {
+            "running" => TaskStatus::Running,
+            "failed" => TaskStatus::Failed,
+            "stopped" => TaskStatus::Stopped,
+            _ => TaskStatus::Completed,
+        }
+    }
+}
+
+/// One of Claude Code's background tasks: a shell, subagent, workflow, remote task or monitor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgTask {
+    pub id: String,
+    /// The CLI's task_type: local_bash, local_agent, local_workflow, remote_agent, monitor_mcp…
+    pub kind: String,
+    pub title: String,
+    pub status: TaskStatus,
+    /// Unix ms, as the adapter read the events.
+    pub started_at: u64,
+    pub ended_at: Option<u64>,
+    /// The CLI's own `usage.duration_ms`, when it reported one.
+    pub duration_ms: Option<u64>,
+    pub summary: String,
+    pub output_file: Option<String>,
+    /// The task that spawned this one (a workflow's steps).
+    pub parent: Option<String>,
+}
+
+impl BgTask {
+    /// What the row shows: time so far while running, else how long it took.
+    pub fn elapsed_ms(&self, now: u64) -> u64 {
+        match (self.status, self.duration_ms, self.ended_at) {
+            (TaskStatus::Running, ..) => now.saturating_sub(self.started_at),
+            (_, Some(d), _) => d,
+            (_, None, end) => end.unwrap_or(now).saturating_sub(self.started_at),
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepStatus {
     Pending,
@@ -409,6 +463,13 @@ pub struct Transcript {
     /// What fills the context window, by category (Claude's get_context_usage).
     #[serde(default)]
     pub context: Option<ContextUsage>,
+    /// Claude Code's background tasks, oldest first (Moe's `_meta.moe.task`); live, not saved.
+    #[serde(skip)]
+    pub tasks: Vec<BgTask>,
+    /// Since when (unix ms) the agent works with no prompt of Moe's: a background task woke it
+    /// after its turn ended. Its `result` (`awake: false`) closes it; live, not saved.
+    #[serde(skip)]
+    pub awake: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -491,6 +552,75 @@ impl Transcript {
     pub fn push_user(&mut self, text: String, images: Vec<Img>) {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.items.push(Item::User { text, images, at, system: None });
+        // From here the prompt's own turn shows the work.
+        self.awake = None;
+    }
+
+    /// Folds one task event from Moe's Claude adapter: `event` is started, progress, done
+    /// (task_notification) or updated (task_updated's patch status). A task first seen by a
+    /// later event (Moe attached mid-way) is added with what that event knows.
+    fn task_event(&mut self, e: &Value, at: u64) {
+        let Some(id) = e["id"].as_str() else { return };
+        let i = self.tasks.iter().position(|t| t.id == id).unwrap_or_else(|| {
+            self.tasks.push(BgTask { id: id.into(), kind: String::new(), title: id.into(), status: TaskStatus::Running, started_at: at, ended_at: None, duration_ms: None, summary: String::new(), output_file: None, parent: None });
+            self.tasks.len() - 1
+        });
+        let t = &mut self.tasks[i];
+        let s = |k: &str| e[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(k) = s("kind") {
+            t.kind = k;
+        }
+        t.parent = s("parent").or(t.parent.take());
+        t.output_file = s("outputFile").or(t.output_file.take());
+        t.duration_ms = e["durationMs"].as_u64().or(t.duration_ms);
+        if let Some(x) = s("summary") {
+            // Never announced (no task_started seen): its summary names it better than its id.
+            if t.title == t.id {
+                t.title = one_line(&x);
+            }
+            t.summary = x;
+        }
+        if let Some(x) = s("title") {
+            t.title = x;
+        }
+        let status = TaskStatus::parse(e["status"].as_str().unwrap_or("running"));
+        match e["event"].as_str() {
+            Some("done") => {
+                t.status = status;
+                if status != TaskStatus::Running {
+                    t.ended_at.get_or_insert(at);
+                }
+            }
+            // Claude Desktop: a kill that lands after the task completed reads as stopped.
+            Some("updated") if status == TaskStatus::Stopped && t.status == TaskStatus::Completed => t.status = TaskStatus::Stopped,
+            _ => {}
+        }
+    }
+
+    /// background_tasks_changed: the full list of tasks alive now. Unknown ones are added as
+    /// running; running ones missing from it ended without a notification Moe saw.
+    fn live_tasks(&mut self, live: &[Value], at: u64) {
+        for l in live {
+            self.task_event(&json!({"event": "started", "id": l["id"], "kind": l["kind"], "title": l["title"], "parent": l["parent"]}), at);
+        }
+        for t in self.tasks.iter_mut().filter(|t| t.status == TaskStatus::Running && !live.iter().any(|l| l["id"] == t.id.as_str())) {
+            t.status = TaskStatus::Completed;
+            t.ended_at = Some(at);
+        }
+    }
+
+    /// The agent process is gone: its background tasks and any work of its own died with it.
+    pub fn agent_exited(&mut self) {
+        let at = now_ms();
+        for t in self.tasks.iter_mut().filter(|t| t.status == TaskStatus::Running) {
+            t.status = TaskStatus::Stopped;
+            t.ended_at = Some(at);
+        }
+        self.awake = None;
+    }
+
+    pub fn tasks_running(&self) -> bool {
+        self.tasks.iter().any(|t| t.status == TaskStatus::Running)
     }
 
     /// Folds one `session/update` params object (`{sessionId, update}`).
@@ -628,7 +758,18 @@ impl Transcript {
                         .map(|m| McpServer { name: m["name"].as_str().unwrap_or_default().into(), status: m["status"].as_str().unwrap_or_default().into(), error: m["error"].as_str().map(str::to_string) })
                         .collect();
                 }
-                let c = &u["_meta"]["moe"]["context"];
+                let m = &u["_meta"]["moe"];
+                let at = m["at"].as_u64().unwrap_or_else(now_ms);
+                if m["task"].is_object() {
+                    self.task_event(&m["task"], at);
+                }
+                if let Some(live) = m["tasks"].as_array() {
+                    self.live_tasks(live, at);
+                }
+                if let Some(a) = m["awake"].as_bool() {
+                    self.awake = a.then_some(at);
+                }
+                let c = &m["context"];
                 if c.is_object() {
                     self.context = Some(ContextUsage {
                         total: c["total"].as_u64().unwrap_or(0),
@@ -687,6 +828,7 @@ impl Transcript {
             }
         }
         self.items.push(Item::TurnEnd { secs, stop: stop.clone() });
+        self.awake = None;
         stop
     }
 
@@ -792,6 +934,66 @@ mod tests {
         assert_eq!(one_line("\n  \ncd /x; cargo test\n"), "cd /x; cargo test");
         assert_eq!(one_line("cd /x; cargo test"), "cd /x; cargo test");
         assert_eq!(one_line(""), "");
+    }
+
+    fn task(m: Value) -> Value {
+        up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": m}}))
+    }
+
+    #[test]
+    fn a_background_task_runs_then_finishes_with_its_elapsed_time() {
+        let mut t = Transcript::default();
+        t.apply(&task(json!({"at": 1_000, "task": {"event": "started", "id": "b1", "kind": "local_bash", "title": "npm test"}})));
+        let b = &t.tasks[0];
+        assert_eq!((b.status, b.title.as_str(), b.kind.as_str(), b.started_at), (TaskStatus::Running, "npm test", "local_bash", 1_000));
+        assert_eq!(b.elapsed_ms(4_500), 3_500, "live while running");
+        assert!(t.tasks_running());
+        t.apply(&task(json!({"at": 2_000, "task": {"event": "progress", "id": "b1", "summary": "ran 3 of 9"}})));
+        assert_eq!((t.tasks[0].status, t.tasks[0].summary.as_str(), t.tasks[0].title.as_str()), (TaskStatus::Running, "ran 3 of 9", "npm test"));
+        t.apply(&task(json!({"at": 6_000, "task": {"event": "done", "id": "b1", "status": "failed", "summary": "exit 1", "outputFile": "/tmp/b1.out"}})));
+        let b = &t.tasks[0];
+        assert_eq!((b.status, b.ended_at, b.output_file.as_deref(), b.summary.as_str()), (TaskStatus::Failed, Some(6_000), Some("/tmp/b1.out"), "exit 1"));
+        assert_eq!(b.elapsed_ms(99_000), 5_000, "frozen at the end");
+        assert!(!t.tasks_running());
+        // The CLI's own duration wins over Moe's clock.
+        t.apply(&task(json!({"at": 7_000, "task": {"event": "started", "id": "a1", "kind": "local_agent", "title": "Explore"}})));
+        t.apply(&task(json!({"at": 9_000, "task": {"event": "done", "id": "a1", "status": "completed", "durationMs": 1_234}})));
+        assert_eq!(t.tasks[1].elapsed_ms(99_000), 1_234);
+        // Claude Desktop: killed after it completed reads as stopped; a kill of a failed one changes nothing.
+        t.apply(&task(json!({"task": {"event": "updated", "id": "a1", "status": "stopped"}})));
+        t.apply(&task(json!({"task": {"event": "updated", "id": "b1", "status": "stopped"}})));
+        assert_eq!((t.tasks[1].status, t.tasks[0].status), (TaskStatus::Stopped, TaskStatus::Failed));
+    }
+
+    #[test]
+    fn tasks_seen_late_and_the_live_list() {
+        let mut t = Transcript::default();
+        // A notification for a task Moe never saw start (attached mid-way) still lists it, named by its summary.
+        t.apply(&task(json!({"at": 5, "task": {"event": "done", "id": "x", "status": "completed", "summary": "Background command \"ls\" completed\nmore"}})));
+        assert_eq!((t.tasks[0].title.as_str(), t.tasks[0].status), ("Background command \"ls\" completed…", TaskStatus::Completed));
+        t.apply(&task(json!({"at": 10, "task": {"event": "started", "id": "gone", "title": "old"}})));
+        t.apply(&task(json!({"at": 20, "tasks": [{"id": "w1", "kind": "local_workflow", "title": "Review"}, {"id": "s1", "kind": "local_agent", "title": "step", "parent": "w1"}]})));
+        let ids: Vec<(&str, TaskStatus)> = t.tasks.iter().map(|b| (b.id.as_str(), b.status)).collect();
+        assert_eq!(ids, [("x", TaskStatus::Completed), ("gone", TaskStatus::Completed), ("w1", TaskStatus::Running), ("s1", TaskStatus::Running)]);
+        assert_eq!((t.tasks[1].ended_at, t.tasks[3].parent.as_deref()), (Some(20), Some("w1")));
+        t.agent_exited();
+        assert!(!t.tasks_running(), "the agent's exit takes its tasks along");
+        assert_eq!(t.tasks[2].status, TaskStatus::Stopped);
+    }
+
+    #[test]
+    fn work_a_task_woke_shows_until_its_result() {
+        let mut t = Transcript::default();
+        t.push_user("oi".into(), vec![]);
+        t.end_turn(&json!({"stopReason": "end_turn"}), 1);
+        t.apply(&task(json!({"at": 50, "task": {"event": "done", "id": "b1", "status": "completed"}, "awake": true})));
+        assert_eq!(t.awake, Some(50));
+        assert!(!t.awaiting_turn_end(), "still not a turn of Moe's (card #28)");
+        t.apply(&task(json!({"at": 90, "awake": false})));
+        assert_eq!(t.awake, None);
+        t.apply(&task(json!({"awake": true})));
+        t.push_user("again".into(), vec![]);
+        assert_eq!(t.awake, None, "a new prompt's own turn takes over");
     }
 
     #[test]
