@@ -484,7 +484,9 @@ impl Moe {
         let view = cx.new(|cx| crate::settings_window::SettingsWindow::new(main, window.window_handle(), cx));
         let title: gpui::SharedString = self.i18n.t("settings").into();
         tracing::info!("settings opened");
-        window.open_dialog(cx, move |d, _, _| d.title(title.clone()).w(crate::theme::z(820.)).child(gpui::div().h(crate::theme::z(540.)).child(view.clone())));
+        let bg = crate::theme::Pal::of(cx).content;
+        // Solid: the theme background is transparent so the window blur shows behind the sidebar.
+        window.open_dialog(cx, move |d, _, _| d.bg(bg).title(title.clone()).w(crate::theme::z(820.)).child(gpui::div().h(crate::theme::z(540.)).child(view.clone())));
     }
 
     /// Picks a project: new sessions start there; the chat shows the empty state for it.
