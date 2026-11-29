@@ -476,7 +476,8 @@ impl Moe {
                         .context_menu({
                             let (entity, proj) = (cx.entity(), proj.clone());
                             let limit = crate::orchestra::wip_limit(&proj);
-                            let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"));
+                            let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"), i.t("orch-base"));
+                            let base = crate::orchestra::base_branch(&proj);
                             let running = coord.is_some();
                             move |menu, window, cx| {
                                 let (e1, p1) = (entity.clone(), proj.clone());
@@ -491,6 +492,17 @@ impl Moe {
                                     m
                                 });
                                 let (e2, p2, e3, p3, e4, p4) = (entity.clone(), proj.clone(), entity.clone(), proj.clone(), entity.clone(), proj.clone());
+                                let (e6, p6, base6) = (entity.clone(), proj.clone(), base.clone());
+                                let bsub = PopupMenu::build(window, cx, move |mut m, _, _| {
+                                    for (b, _) in crate::app::local_branches(&p6) {
+                                        let (e, p, b2) = (e6.clone(), p6.clone(), b.clone());
+                                        m = m.item(PopupMenuItem::new(b.clone()).checked(base6.as_deref() == Some(b.as_str())).on_click(move |_, _, cx| {
+                                            crate::orchestra::set_base_branch(&p, &b2);
+                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                        }));
+                                    }
+                                    m.max_h(z(420.)).scrollable(true)
+                                });
                                 menu.item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
                                     .item(PopupMenuItem::new(tr.1.clone()).disabled(!running).on_click(move |_, _, cx| {
                                         e2.update(cx, |m, cx| {
@@ -498,6 +510,7 @@ impl Moe {
                                         });
                                     }))
                                     .item(PopupMenuItem::submenu(tr.0.clone(), sub))
+                                    .item(PopupMenuItem::submenu(tr.4.clone(), bsub))
                                     .separator()
                                     .item(PopupMenuItem::new(tr.2.clone()).on_click(move |_, _, cx| {
                                         e3.update(cx, |m, cx| {
@@ -876,6 +889,76 @@ impl Moe {
 
     // ---- chat ------------------------------------------------------------
 
+    /// The orchestrator's welcome: what it does, the board at a glance, ways to start.
+    fn orchestrator_empty(&self, project: PathBuf, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        let i = &self.i18n;
+        let p = *p;
+        let cards = Self::board_cards(&project);
+        let count = |l: &str| cards.iter().filter(|c| c.lane == l).count();
+        let stat = |label: String, n: usize, color: Hsla| {
+            v_flex()
+                .items_center()
+                .gap(z(2.))
+                .px(z(16.))
+                .py(z(10.))
+                .rounded(z(12.))
+                .bg(p.fill)
+                .min_w(z(96.))
+                .child(div().text_size(z(20.)).font_weight(FontWeight::SEMIBOLD).text_color(if n > 0 { color } else { p.subtle }).child(n.to_string()))
+                .child(div().text_size(z(12.)).text_color(p.subtle).child(label))
+        };
+        let sugs = ["orch-sug-state", "orch-sug-fix", "orch-sug-plan", "orch-sug-review"];
+        let pb = project.clone();
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(z(16.))
+            .px(z(GUTTER))
+            .child(enter(
+                div().size(z(64.)).rounded(z(18.)).bg(p.acc.opacity(0.14)).flex().items_center().justify_center().child(icon(bx!("sitemap"), 30., p.acc)),
+                eid("orch-e-i", 0),
+            ))
+            .child(enter(div().text_center().text_size(z(26.)).font_weight(FontWeight::SEMIBOLD).child(i.ta("orch-session", &[("name", self.project_name(&project).into())])), eid("orch-e-t", 0)))
+            .child(enter(div().max_w(z(560.)).text_center().text_color(p.muted).child(i.t("orch-empty-sub")), eid("orch-e-s", 0)))
+            .child(enter(
+                h_flex()
+                    .id("orch-e-board")
+                    .gap(z(8.))
+                    .cursor_pointer()
+                    .child(stat(i.t("lane-inbox"), count("inbox"), p.text))
+                    .child(stat(i.t("lane-building"), count("building") + count("validating"), p.acc))
+                    .child(stat(i.t("lane-needs_you"), count("needs_you"), p.amber))
+                    .child(stat(i.t("lane-ready"), count("ready"), p.green))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_board(pb.clone(), cx))),
+                eid("orch-e-b", 0),
+            ))
+            .child(h_flex().gap(z(8.)).flex_wrap().justify_center().max_w(z(640.)).children(sugs.iter().enumerate().map(|(n, k)| {
+                let text = i.t(k);
+                let fill = text.clone();
+                div()
+                    .id(eid("orch-sug", n as u64))
+                    .px(z(12.))
+                    .py(z(7.))
+                    .rounded(z(999.))
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(z(13.))
+                    .text_color(p.muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover).text_color(p.text))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let v = fill.clone();
+                        this.composer.update(cx, |s, cx| {
+                            s.set_value(v, window, cx);
+                            s.focus(window, cx);
+                        });
+                    }))
+            })))
+            .into_any_element()
+    }
+
     fn hero(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let sugs = ["sug-build", "sug-review", "sug-audit", "sug-feature"];
@@ -921,6 +1004,10 @@ impl Moe {
         let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return self.hero(p, cx) };
         if s.t.items.is_empty() && !s.connecting {
             return self.hero(p, cx);
+        }
+        // An orchestrator nobody has talked to yet (or just /clear-ed): its own welcome.
+        if s.role == "coordinator" && !s.running && !s.connecting && s.t.items.iter().all(|it| matches!(it, Item::User { system: Some(_), .. })) {
+            return self.orchestrator_empty(s.cwd.clone(), p, cx);
         }
         let imgs: Vec<Img> = s
             .t
@@ -1215,13 +1302,16 @@ impl Moe {
                     .id(eid("th", k))
                     .gap(z(6.))
                     .min_w_0()
-                    .cursor_pointer()
                     .text_size(z(15.))
                     .text_color(p.subtle)
-                    .hover(move |st| st.text_color(p.muted))
                     .child(label)
-                    .child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx))),
+                    // One line (or nothing, e.g. thinking the agent did not send) has no more to show.
+                    .when(!one_line, |d| {
+                        d.cursor_pointer()
+                            .hover(move |st| st.text_color(p.muted))
+                            .child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx)))
+                    }),
             )
             .child(
                 // Trimmed: thinking ends with blank lines that would pad the block.
@@ -1823,6 +1913,44 @@ impl Moe {
                     .with_animation(eid("att", n as u64), Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()), |el, v| el.opacity(v)),
             );
         }
+        // "/" lists commands: Moe's own first, then the agent's, filtered by what is typed.
+        let typed = self.composer.read(cx).value().to_string();
+        let slash = (typed.starts_with('/') && !typed.contains(' ')).then(|| {
+            let q = typed.trim_start_matches('/').to_lowercase();
+            let mut cmds: Vec<(String, String)> = vec![("clear".into(), i.t("cmd-clear"))];
+            if let Some(s) = self.cur() {
+                cmds.extend(s.t.commands.iter().filter(|c| c.as_str() != "clear").map(|c| (c.clone(), String::new())));
+            }
+            cmds.retain(|(c, _)| c.to_lowercase().starts_with(&q) || (!q.is_empty() && c.to_lowercase().contains(&q)));
+            cmds.truncate(8);
+            cmds
+        });
+        let slash_list = slash.filter(|c| !c.is_empty()).map(|cmds| {
+            let mut list = v_flex().mb(z(6.)).p(z(4.)).rounded(z(12.)).border_1().border_color(p.border).bg(p.card).shadow(p.card_shadow());
+            for (n, (name, desc)) in cmds.into_iter().enumerate() {
+                let fill = if name == "clear" { "/clear".to_string() } else { format!("/{name} ") };
+                list = list.child(
+                    h_flex()
+                        .id(eid("slash", n as u64))
+                        .gap(z(10.))
+                        .px(z(10.))
+                        .py(z(6.))
+                        .rounded(z(8.))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p.hover))
+                        .child(div().text_size(z(14.)).text_color(p.text).child(format!("/{name}")))
+                        .child(div().min_w_0().truncate().text_size(z(13.)).text_color(p.subtle).child(desc))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let v = fill.clone();
+                            this.composer.update(cx, |s, cx| {
+                                s.set_value(v, window, cx);
+                                s.focus(window, cx);
+                            });
+                        })),
+                );
+            }
+            list
+        });
         // Claude's composer: 14 px radius, 1 px ring, soft shadow, 32 px controls.
         div()
             .w_full()
@@ -1831,6 +1959,7 @@ impl Moe {
             .px(z(GUTTER))
             .pt(z(8.))
             .pb(z(10.))
+            .when_some(slash_list, |d, l| d.child(l))
             .child(
                 v_flex()
                     .id("composer")

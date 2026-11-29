@@ -37,6 +37,8 @@ agent says.
 
 ## Decision log
 
+The decisions now live as ADRs in [docs/adr](adr/) (one file per decision). The list below is the original log.
+
 - 2026-11-29: SQLite (rusqlite, bundled) replaces the JSON files; JSON sessions are
   imported once on first launch and left on disk.
 - 2026-11-29: per-session holder processes instead of one daemon: no single point of

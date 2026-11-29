@@ -99,7 +99,7 @@ impl Claude {
 
         let weak = Arc::downgrade(&me);
         let turn_end = me.turn.clone();
-        let mut st = Translate { acp, sid, always: Arc::new(Mutex::new(HashSet::new())), streamed_text: false };
+        let mut st = Translate { acp, sid, always: Arc::new(Mutex::new(HashSet::new())), streamed_text: false, streamed_thinking: false };
         crate::read_lines(
             stdout,
             move |v| {
@@ -194,6 +194,9 @@ struct Translate {
     always: Arc<Mutex<HashSet<String>>>,
     /// Text came as stream deltas this message, so the final assistant message must not repeat it.
     streamed_text: bool,
+    /// Thinking arrived as deltas for this message; otherwise it comes whole in the
+    /// assistant message (e.g. --thinking-display highlights) and is sent from there.
+    streamed_thinking: bool,
 }
 
 /// `model` from ~/.claude/settings.json, if set.
@@ -301,12 +304,16 @@ impl Translate {
             "stream_event" => {
                 let e = &v["event"];
                 match (e["type"].as_str(), e["delta"]["type"].as_str()) {
-                    (Some("message_start"), _) => self.streamed_text = false,
+                    (Some("message_start"), _) => {
+                        self.streamed_text = false;
+                        self.streamed_thinking = false;
+                    }
                     (Some("content_block_delta"), Some("text_delta")) => {
                         self.streamed_text = true;
                         self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": e["delta"]["text"]}}));
                     }
                     (Some("content_block_delta"), Some("thinking_delta")) => {
+                        self.streamed_thinking = true;
                         self.up(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": e["delta"]["thinking"]}}));
                     }
                     _ => {}
@@ -316,6 +323,9 @@ impl Translate {
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
                     match b["type"].as_str() {
                         Some("text") if !self.streamed_text => self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": b["text"]}})),
+                        Some("thinking") if !self.streamed_thinking && b["thinking"].as_str().is_some_and(|t| !t.trim().is_empty()) => {
+                            self.up(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": b["thinking"]}}));
+                        }
                         Some("tool_use") => {
                             let name = b["name"].as_str().unwrap_or_default();
                             let input = &b["input"];

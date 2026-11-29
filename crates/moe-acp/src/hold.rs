@@ -23,6 +23,9 @@ use crate::{AcpError, AgentKind, Result, start_child, tail_collector};
 const JOURNAL_CAP: usize = 64 << 20;
 /// How long a holder whose agent exited waits for a Moe to collect the exit notice.
 const GRACE: Duration = Duration::from_secs(600);
+/// An agent nobody is attached to and that said nothing for this long is stopped
+/// (MOE_HOLD_IDLE_TTL, seconds, overrides it).
+const IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
@@ -155,6 +158,8 @@ struct State {
     generation: u64,
     exit: Option<(String, Instant)>,
     delivered: bool,
+    /// Last line to or from the agent: the idle TTL counts from here.
+    last_activity: Instant,
 }
 
 impl State {
@@ -193,13 +198,14 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     listener.set_nonblocking(true)?;
     tracing::info!(sock = %sock.display(), "holder listening");
 
-    let state = Arc::new(Mutex::new(State { journal: Journal::new(JOURNAL_CAP), client: None, generation: 0, exit: None, delivered: false }));
+    let state = Arc::new(Mutex::new(State { journal: Journal::new(JOURNAL_CAP), client: None, generation: 0, exit: None, delivered: false, last_activity: Instant::now() }));
     {
         let (state, child) = (state.clone(), child.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let mut st = state.lock().unwrap();
+                st.last_activity = Instant::now();
                 let seq = st.journal.push(line.clone());
                 st.send(&frame(seq, &line));
             }
@@ -217,6 +223,10 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
         });
     }
 
+    // TTL: with no Moe attached and nothing said either way for this long, the agent is
+    // abandoned (Moe was quit and never came back): stop it instead of keeping it forever.
+    let idle_ttl = std::env::var("MOE_HOLD_IDLE_TTL").ok().and_then(|s| s.parse().ok()).map_or(IDLE_TTL, Duration::from_secs);
+    let mut expired = false;
     loop {
         match listener.accept() {
             Ok((conn, _)) => {
@@ -232,8 +242,13 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
             Err(e) => tracing::warn!(error = %e, "accept failed"),
         }
         let st = state.lock().unwrap();
-        if st.exit.as_ref().is_some_and(|(_, at)| st.delivered || at.elapsed() > grace) {
+        if st.exit.as_ref().is_some_and(|(_, at)| st.delivered || expired || at.elapsed() > grace) {
             break;
+        }
+        if !expired && st.exit.is_none() && st.client.is_none() && st.last_activity.elapsed() > idle_ttl {
+            tracing::info!(idle_secs = st.last_activity.elapsed().as_secs(), "idle TTL reached with no client; stopping the agent");
+            expired = true;
+            let _ = child.lock().unwrap().kill();
         }
     }
     let _ = std::fs::remove_file(sock);
@@ -282,6 +297,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
             let _ = child.lock().unwrap().kill();
             continue;
         }
+        state.lock().unwrap().last_activity = Instant::now();
         let mut w = stdin.lock().unwrap();
         writeln!(w, "{line}")?;
         w.flush()?;

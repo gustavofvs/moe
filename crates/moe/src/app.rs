@@ -103,6 +103,8 @@ pub struct Moe {
     pub coord_queue: HashMap<u64, Vec<String>>,
     /// A card is being merged (merges are serial).
     pub integrating: bool,
+    /// The composer starts with "/": the command list is showing.
+    pub slash_open: bool,
     /// Each project's icon file (discovered like Orca, remote ones cached on disk).
     pub project_icons: HashMap<PathBuf, Option<PathBuf>>,
     /// The user's display names and icons for projects (Editar projeto).
@@ -123,10 +125,17 @@ impl Moe {
         let i18n = I18n::new(lang);
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(i18n.t("composer-placeholder")));
         let subs = vec![
-            cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = ev {
-                    this.submit(window, cx);
+            cx.subscribe_in(&composer, window, |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                // The "/" command list follows what is typed.
+                InputEvent::Change => {
+                    let slash = input.read(cx).value().starts_with('/');
+                    if slash || this.slash_open {
+                        this.slash_open = slash;
+                        cx.notify();
+                    }
                 }
+                _ => {}
             }),
         ];
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, lang.code());
@@ -178,6 +187,7 @@ impl Moe {
             board_version: 0,
             coord_queue: HashMap::new(),
             integrating: false,
+            slash_open: false,
             project_icons: HashMap::new(),
             project_names: s.names.clone(),
             custom_icons: s.icons.clone(),
@@ -407,6 +417,13 @@ impl Moe {
         let Some(id) = self.current else { return };
         if let Some(s) = self.session_mut(id) {
             s.archived = !s.archived;
+            // An archived session needs no running agent; unarchiving resumes it on demand.
+            if s.archived {
+                stop_agent(s);
+                s.client = None;
+                s.acp_id = None;
+                s.running = false;
+            }
         }
         self.save(id);
         self.current = None;
@@ -902,6 +919,13 @@ impl Moe {
             return;
         }
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        // Moe's own command: a fresh conversation (the agent is stopped; nothing is sent).
+        if text == "/clear" {
+            if let Some(id) = self.current {
+                self.clear_session(id, cx);
+            }
+            return;
+        }
         let images = std::mem::take(&mut self.attachments);
         let sid = match self.current {
             Some(id) => id,
@@ -921,10 +945,11 @@ impl Moe {
         let mut s = Session::new(id, agent, cwd, self.level);
         s.parent = parent;
         s.branch_name = git_branch(&s.cwd);
+        // Workers and reviewers too: an agent Moe starts works in the mode the user chose.
+        s.perm_mode = self.new_perm_mode.clone();
         if parent.is_none() {
             s.model = self.new_model.take();
             s.effort = self.new_effort.take();
-            s.perm_mode = self.new_perm_mode.clone();
         }
         tracing::info!(id, agent = agent.code(), cwd = %s.cwd.display(), ?parent, "session created");
         self.sessions.insert(0, s);
@@ -958,6 +983,35 @@ impl Moe {
         s.t.push_user(text, images);
         self.scroll.scroll_to_bottom();
         self.send_blocks(sid, blocks, cx);
+    }
+
+    /// /clear: empties the conversation and stops the agent. An orchestrator starts over
+    /// with fresh instructions and the current board, sent with the next message.
+    pub fn clear_session(&mut self, id: u64, cx: &mut Context<Self>) {
+        let coordinator = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.role == "coordinator");
+        let instructions = coordinator.then(|| {
+            let cwd = self.sessions.iter().find(|s| s.id == id).map(|s| s.cwd.clone()).unwrap_or_default();
+            crate::orchestra::coordinator_prompt(&cwd, &crate::orchestra::cards_json(&Self::board_cards(&cwd), &self.sessions))
+        });
+        let Some(s) = self.session_mut(id) else { return };
+        stop_agent(s);
+        s.client = None;
+        s.acp_id = None;
+        s.running = false;
+        s.connecting = false;
+        s.queue.clear();
+        s.last_seq = 0;
+        s.reveal = (usize::MAX, 0);
+        s.t = moe_core::Transcript::default();
+        if let Some(text) = instructions {
+            s.t.items.push(Item::User { text: text.clone(), images: vec![], at: moe_db::now() as u64, system: Some("orchestrator".into()) });
+            s.preamble = Some(text);
+        }
+        self.coord_queue.remove(&id);
+        self.open.retain(|(sid, _)| *sid != id);
+        tracing::info!(id, coordinator, "session cleared");
+        self.save(id);
+        cx.notify();
     }
 
     /// A message Moe writes to an agent (instructions, briefs, [moe] notes): sent like a
@@ -1466,7 +1520,7 @@ impl Moe {
                 .detach();
                 Ok("Moe restarts in a moment; you keep running and it reattaches.".into())
             }
-            "board_list" | "board_add" | "board_move" | "board_decide" | "spawn_worker" | "integrate" => self.board_tool(&req.tool, a, from, cx),
+            "board_list" | "board_add" | "board_move" | "board_decide" | "spawn_worker" | "integrate" | "set_base_branch" | "adr" => self.board_tool(&req.tool, a, from, cx),
             other => Err(format!("unknown tool {other}")),
         }
     }
@@ -1583,7 +1637,7 @@ pub fn transcript_markdown(s: &Session) -> String {
 
 /// (added, removed, files) of uncommitted work, untracked files counted as added lines.
 /// Ends a session's agent for good (it would otherwise outlive Moe under its holder).
-fn stop_agent(s: &Session) {
+pub fn stop_agent(s: &Session) {
     match &s.client {
         Some(c) => c.terminate(),
         None if moe_acp::hold::alive(&s.key) => {

@@ -28,11 +28,23 @@ pub fn wip_limit(project: &Path) -> i64 {
     store::with("wip limit", |db| db.setting(&format!("wip:{}", project_key(project)))).flatten().and_then(|v| v.parse().ok()).filter(|n| (1..=10).contains(n)).unwrap_or(WIP_LIMIT)
 }
 
+/// The branch workers start from and integration merges into (asked once, then kept).
+pub fn base_branch(project: &Path) -> Option<String> {
+    store::with("base branch", |db| db.setting(&format!("base:{}", project_key(project)))).flatten().filter(|b| !b.is_empty())
+}
+
+pub fn set_base_branch(project: &Path, branch: &str) {
+    tracing::info!(project = %project.display(), branch, "base branch set");
+    store::with("base branch", |db| db.set_setting(&format!("base:{}", project_key(project)), branch));
+}
+
 pub fn set_wip_limit(project: &Path, n: i64) {
     tracing::info!(project = %project.display(), n, "worker limit set");
     store::with("wip limit", |db| db.set_setting(&format!("wip:{}", project_key(project)), &n.to_string()));
 }
 pub const LEASE: Duration = Duration::from_secs(30 * 60);
+/// An idle agent (no turn running) is stopped after this; its session resumes it later.
+pub const AGENT_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub fn project_key(p: &Path) -> String {
     p.display().to_string()
@@ -60,7 +72,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// A worktree on `moe/card-<id>` for the card (reused on a retry).
-fn ensure_worktree(project: &Path, card: i64) -> Result<(PathBuf, String), String> {
+fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, String), String> {
     let dir = worktree_dir(project, card);
     let branch = format!("moe/card-{card}");
     if dir.join(".git").exists() {
@@ -73,7 +85,7 @@ fn ensure_worktree(project: &Path, card: i64) -> Result<(PathBuf, String), Strin
     let made = if git(project, &["rev-parse", "--verify", "--quiet", &branch]).is_ok() {
         git(project, &["worktree", "add", &d, &branch])
     } else {
-        git(project, &["worktree", "add", "-b", &branch, &d, "HEAD"])
+        git(project, &["worktree", "add", "-b", &branch, &d, base])
     };
     made?;
     tracing::info!(card, dir = %dir.display(), %branch, "worker worktree created");
@@ -167,25 +179,30 @@ pub fn cards_json(cards: &[Card], sessions: &[crate::session::Session]) -> Value
 
 pub fn coordinator_prompt(project: &Path, board: &Value) -> String {
     let wip = wip_limit(project);
+    let base = base_branch(project).unwrap_or_else(|| "not set yet".into());
+    let adrs = list_adrs(project);
+    let adr_list = if adrs.is_empty() { "none yet".to_string() } else { adrs.iter().map(|(n, t, s, _)| format!("ADR {n:04} {t} ({s})")).collect::<Vec<_>>().join("; ") };
     format!(
-        "You are Moe's orchestrator for the project at {path}. Your job is to get the demands on this project's kanban to done, with the fewest wasted moves. \
-Moe's kanban lives in SQLite and is the source of truth: what a worker says counts only once the board shows it.
+        "You are Moe's orchestrator for the project at {path}: the main agent of this project. Your job is to get the user's requests done, with the fewest wasted moves. \
+Moe's kanban lives in SQLite and is the source of truth: what a worker says counts only once the board shows it. You own the board: the user never adds cards, they ask you, and you turn requests into cards with board_add (one card per separable piece; none for a question you can just answer).
 
-For every demand:
+For every request:
 1. Triage. Urgent (something is down, clients are affected, data is at risk) means you take it NOW, ahead of everything else; if it is small, fix it yourself instead of waiting for a worker. Otherwise order by value and effort.
-2. Understand: read before deciding (in parallel, read-only). Nothing writes yet.
-3. Plan: write the contract and every non-obvious decision with board_decide (the decision log).
-4. Impact: find who uses what will change before changing it.
-5. Execute: do it yourself when it is small or touches files a worker already holds; otherwise spawn_worker (one worker per card, in its own git worktree and branch). A worker sees nothing of this conversation: its brief must say the goal, the files/area, what done looks like and how to check it.
-6. Verify: workers move their card to validating; Moe runs the project's gates itself and moves the card to ready or back to building. Read a worker's diff before trusting its report.
-7. Integrate: integrate(card) merges ready cards one at a time and runs the gates on the whole.
+2. Understand: read before deciding (in parallel, read-only). Read the ADRs in docs/adr first: they are the project's memory and accepted ones bind every change.
+3. Plan: the contract of each piece. Every decision that is not obvious from the code (a contract, a data model, a trade-off, something ruled out) becomes an ADR with the adr tool: one decision each, with context, options and consequences. Never rewrite an old ADR; supersede it. Smaller notes go on the card with board_decide.
+4. Impact: before changing something, find who uses it (references, callers, consumers of an API). Changes that others depend on go expand → migrate → contract (add the new, move the users, then remove the old), never big-bang. Lock today's behaviour in a characterization test before refactoring.
+5. Execute: do it yourself when it is small or touches files a worker already holds; otherwise spawn_worker (one worker per card, in its own git worktree and branch from the base branch). Writing is single-threaded per area: never two workers on the same files. A worker sees nothing of this conversation: its brief must carry the goal, the files/area, the relevant ADRs, what done looks like and how to check it.
+6. Verify: workers move their card to validating; Moe runs the project's gates, then a clean-context reviewer reads the diff against the card and the ADRs. Only then is a card ready. Read the diff yourself before telling the user something is done.
+7. Integrate: integrate(card) merges ready cards into the base branch one at a time and runs the gates on the whole.
 
-You own the board: the user never adds cards, they ask you, and you turn requests into cards with board_add (one card per separable piece; none for a question you can just answer). Keep each card's title a short imperative.
+Base branch: {base}. Workers start from it and integrate merges into it. If it is not set, ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch. Whenever you are unsure about something the user should decide, ask; never guess.
+
+ADRs so far: {adr_list}.
 
 Rails Moe enforces: at most {wip} workers at once; workers cannot spawn workers; a worker that goes silent loses its card (lease) and it returns to the inbox; anything that needs a human goes to needs_you with one clear question.
 
-Tools (Moe's sessions MCP): board_list, board_add, board_move, board_decide, spawn_worker, integrate, plus get_session/send_message to talk to workers.
-Moe writes to you with lines starting with [moe] when a demand arrives, a card moves, a worker ends a turn, or gates pass or fail. Answer by acting with the tools, then end your turn with a one- or two-line status. When the board is empty, say so and stop.
+Tools (Moe's sessions MCP): board_list, board_add, board_move, board_decide, adr, spawn_worker, integrate, set_base_branch, plus get_session/send_message to talk to workers.
+Moe writes to you with lines starting with [moe] when a card moves, a worker ends a turn, gates pass or fail, or a review comes back. Answer by acting with the tools, then end your turn with a one- or two-line status.
 
 The board now:
 {board}",
@@ -206,15 +223,32 @@ fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str)
 Brief from the orchestrator:
 {brief}
 
-Rules:
+How to work:
+- Read docs/adr first. Accepted ADRs bind your change. If your work needs a decision that is not there, or would contradict one, stop: board_move to needs_you with the question as the note.
+- Impact before change: find every caller of what you change and fix them in the same change. Lock today's behaviour in a characterization test before refactoring. A change others depend on goes expand → migrate → contract.
 - Only this card. Never call spawn_worker or start_session.
 - Commit your work on your branch with clear messages.
-- When it is done and your own checks pass, call board_move with card={id}, lane=\"validating\", epoch={epoch}, and a note saying what changed and what you verified. Moe then runs the project's gates itself.
-- If you need a human decision, call board_move with lane=\"needs_you\", epoch={epoch} and the question as the note, and stop.
+- When it is done and your own checks pass, call board_move with card={id}, lane=\"validating\", epoch={epoch}, and a note saying what changed and what you verified. Moe then runs the project's gates and a clean-context reviewer reads your diff.
 - Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}",
         id = card.id,
         title = card.title,
         dir = dir.display(),
+    )
+}
+
+fn reviewer_prompt(card: &Card, base: &str, epoch: i64) -> String {
+    format!(
+        "You are a clean-context reviewer for Moe card #{id} \"{title}\". You have not seen how it was built, on purpose.
+
+The card:
+{spec}
+
+Review the change on this branch: run `git diff {base}...HEAD` and `git log {base}..HEAD --oneline`, and read docs/adr. Do not edit files.
+Check: does it do what the card asks, nothing more; does it respect the accepted ADRs; are callers of anything changed updated; is behaviour that changed covered by a test; anything risky (data loss, security, breaking an API consumer).
+Then call board_move with card={id}, epoch={epoch} and either lane=\"ready\" with a one-line verdict, or lane=\"building\" with the concrete problems (file:line, what is wrong, what would fix it) as the note. Keep the note short; only real problems.",
+        id = card.id,
+        title = card.title,
+        spec = if card.spec.is_empty() { card.title.clone() } else { card.spec.clone() },
     )
 }
 
@@ -293,9 +327,10 @@ impl Moe {
     pub fn stop_orchestrator(&mut self, project: &Path, cx: &mut Context<Self>) {
         let Some(cid) = self.coordinator(project) else { return };
         if let Some(s) = self.session_mut(cid) {
-            if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
-                c.cancel(a);
-            }
+            crate::app::stop_agent(s);
+            s.client = None;
+            s.acp_id = None;
+            s.running = false;
             s.archived = true;
         }
         self.coord_queue.remove(&cid);
@@ -345,6 +380,14 @@ impl Moe {
         if lane == "validating" {
             self.run_card_gates(card.clone(), cx);
         }
+        // Sent back from validating (review or gates) with a note: the worker that owns the
+        // branch fixes it.
+        if before.lane == "validating" && card.lane == "building"
+            && let Some(n) = note
+            && let Some(wid) = card.session_key.as_ref().and_then(|k| self.sessions.iter().find(|s| &s.key == k && s.role == "worker" && !s.running)).map(|s| s.id)
+        {
+            self.send_system(wid, format!("[moe] Your card came back from validation. Fix this, then move it to validating again (epoch {}):\n{}", card.lease_epoch, short(n, 3000)), "note", cx);
+        }
         if before.lane != card.lane {
             let mut text = format!("card #{id} \"{}\" moved {} → {}", card.title, before.lane, card.lane);
             if let Some(n) = note {
@@ -372,21 +415,41 @@ impl Moe {
         .detach();
     }
 
+    fn spawn_reviewer(&mut self, card: &Card, cx: &mut Context<Self>) {
+        let Some(dir) = card.worktree.clone().map(PathBuf::from).filter(|d| d.is_dir()) else {
+            let _ = self.move_card(card.id, "ready", None, Some("gates passed (no worktree to review)"), cx);
+            return;
+        };
+        let project = PathBuf::from(&card.project);
+        let base = base_branch(&project).unwrap_or_else(|| "HEAD~1".into());
+        let parent = self.coordinator(&project);
+        let agent = parent.and_then(|c| self.sessions.iter().find(|s| s.id == c)).map_or(self.agent, |s| s.agent);
+        let sid = self.create_session(agent, dir, parent, cx);
+        if let Some(s) = self.session_mut(sid) {
+            s.role = "reviewer".into();
+            s.level = moe_core::Level::Off;
+            s.card_id = Some(card.id);
+            s.title = format!("review #{} {}", card.id, card.title);
+        }
+        tracing::info!(card = card.id, sid, "clean-context reviewer started");
+        self.send_system(sid, reviewer_prompt(card, &base, card.lease_epoch), "worker", cx);
+        self.board_changed(cx);
+    }
+
     fn gates_done(&mut self, id: i64, ok: bool, out: &str, cx: &mut Context<Self>) {
         store::with("gate log", |db| db.log(id, "gate", &format!("{} {}", if ok { "pass" } else { "FAIL" }, short(out, 2000))));
         let Some(card) = store::with("card", |db| db.card(id)) else { return };
         if card.lane != "validating" {
             return;
         }
-        let lane = if ok { "ready" } else { "building" };
-        let note = if ok { "gates passed".to_string() } else { format!("gates failed:\n{}", short(out, 1500)) };
-        let _ = self.move_card(id, lane, None, Some(&note), cx);
-        // CI failed: the worker that owns the branch fixes it.
-        if !ok
-            && let Some(wid) = card.session_key.as_ref().and_then(|k| self.sessions.iter().find(|s| &s.key == k)).filter(|s| !s.running).map(|s| s.id)
-        {
-            self.send_system(wid, format!("[moe] The gates failed on your branch. Fix it, then move the card to validating again (epoch {}).\n{}", card.lease_epoch, short(out, 3000)), "note", cx);
+        if ok {
+            // Gates pass: a reviewer with a clean context reads the diff before "ready".
+            store::with("gate log", |db| db.log(id, "gate", "gates passed; clean-context review started"));
+            self.spawn_reviewer(&card, cx);
+            return;
         }
+        let note = format!("gates failed:\n{}", short(out, 1500));
+        let _ = self.move_card(id, "building", None, Some(&note), cx);
     }
 
     /// The sessions MCP's kanban tools.
@@ -400,7 +463,7 @@ impl Moe {
             "board_list" => {
                 let cards = Self::board_cards(&project);
                 let wip = store::with("wip", |db| db.wip(&project_key(&project))).unwrap_or(0);
-                Ok(serde_json::to_string_pretty(&json!({"project": project, "wip": wip, "wip_limit": wip_limit(&project), "cards": cards_json(&cards, &self.sessions)})).unwrap_or_default())
+                Ok(serde_json::to_string_pretty(&json!({"project": project, "base_branch": base_branch(&project), "checked_out": git(&project, &["symbolic-ref", "--short", "HEAD"]).ok(), "wip": wip, "wip_limit": wip_limit(&project), "adrs": list_adrs(&project).iter().map(|(n, t, s, f)| json!({"n": n, "title": t, "status": s, "file": f})).collect::<Vec<_>>(), "cards": cards_json(&cards, &self.sessions)})).unwrap_or_default())
             }
             "board_add" => {
                 let title = a["title"].as_str().ok_or("title is required")?;
@@ -420,16 +483,29 @@ impl Moe {
                 let id = card_arg()?;
                 let lane = a["lane"].as_str().ok_or("lane is required")?;
                 let epoch = a["epoch"].as_i64();
-                if caller_role == "worker" {
+                if caller_role == "worker" || caller_role == "reviewer" {
                     if caller_card != Some(id) {
-                        return Err(format!("you are the worker of card #{}; you can only move your own card", caller_card.unwrap_or_default()));
+                        return Err(format!("you work on card #{}; you can only move that card", caller_card.unwrap_or_default()));
                     }
                     if epoch.is_none() {
-                        return Err("workers must pass their lease epoch".into());
+                        return Err("pass the card's lease epoch".into());
                     }
                 }
                 let c = self.move_card(id, lane, epoch, a["note"].as_str(), cx)?;
                 Ok(format!("card #{} is now in {}{}", c.id, c.lane, if c.lane == "validating" { "; Moe is running the gates" } else { "" }))
+            }
+            "adr" => {
+                let (file, committed) = write_adr(&project, a)?;
+                if let Some(c) = a["card"].as_i64() {
+                    store::with("decision", |db| db.log(c, "decision", &format!("ADR {}", file.display())));
+                }
+                Ok(format!("ADR written: {}{}", file.display(), if committed { " (committed)" } else { " (not committed: the checkout is not on the base branch; commit it with the work)" }))
+            }
+            "set_base_branch" => {
+                let b = a["branch"].as_str().ok_or("branch is required")?.trim();
+                git(&project, &["rev-parse", "--verify", "--quiet", b]).map_err(|_| format!("{b} is not a branch of this project"))?;
+                set_base_branch(&project, b);
+                Ok(format!("base branch is now {b}: workers start from it and integration merges into it"))
             }
             "board_decide" => {
                 let id = card_arg()?;
@@ -453,7 +529,8 @@ impl Moe {
                 if card.session_key.as_ref().is_some_and(|k| self.sessions.iter().any(|s| &s.key == k && (s.running || s.connecting))) {
                     return Err(format!("card #{id} already has a working worker"));
                 }
-                let (dir, branch) = ensure_worktree(&project, id)?;
+                let base = base_branch(&project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
+                let (dir, branch) = ensure_worktree(&project, id, &base)?;
                 let agent = a["agent"].as_str().and_then(AgentKind::from_code).or(caller.map(|c| c.agent)).unwrap_or(self.agent);
                 let sid = self.create_session(agent, dir.clone(), from, cx);
                 let skey = self.session_mut(sid).map(|s| s.key.clone()).unwrap_or_default();
@@ -517,8 +594,18 @@ impl Moe {
         cx.notify();
     }
 
-    /// Every minute: renew leases of workers that are active, expire silent ones.
+    /// Every minute: renew leases of workers that are active, expire silent ones, and stop
+    /// agents idle past `AGENT_TTL` (the next message reconnects and resumes them).
     pub fn leases_tick(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now();
+        for s in self.sessions.iter_mut().filter(|s| s.client.is_some() && !s.running && !s.connecting) {
+            if now.duration_since(s.last_activity).is_ok_and(|d| d > AGENT_TTL) {
+                tracing::info!(sid = s.id, key = %s.key, "agent idle past its TTL; stopping it (resumes on the next message)");
+                crate::app::stop_agent(s);
+                s.client = None;
+                s.acp_id = None;
+            }
+        }
         for s in self.sessions.iter().filter(|s| s.role == "worker" && (s.running || s.connecting)) {
             if let Some(c) = s.card_id.and_then(|c| store::with("card", |db| db.card(c)))
                 && c.session_key.as_deref() == Some(&s.key)
@@ -546,6 +633,17 @@ impl Moe {
         let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return };
         match s.role.as_str() {
             "coordinator" => self.flush_coordinator(sid, cx),
+            // A reviewer is done once its card left validating: stop and archive it.
+            "reviewer" => {
+                let gone = s.card_id.and_then(|c| store::with("card", |db| db.card(c))).is_none_or(|c| c.lane != "validating");
+                if gone && let Some(s) = self.session_mut(sid) {
+                    crate::app::stop_agent(s);
+                    s.client = None;
+                    s.acp_id = None;
+                    s.archived = true;
+                    self.save(sid);
+                }
+            }
             "worker" => {
                 let (key, tokens, last) = (s.key.clone(), s.t.usage.tokens, s.t.last_agent_text().unwrap_or_default());
                 let Some(c) = s.card_id.and_then(|c| store::with("card", |db| db.card(c))) else { return };
@@ -561,9 +659,105 @@ impl Moe {
     }
 }
 
+// ---- ADRs (docs/adr, MADR): the project's decision log, in the repo ----------------
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(60).collect()
+}
+
+/// (number, title, status, file) of each ADR in `docs/adr`.
+pub fn list_adrs(project: &Path) -> Vec<(u32, String, String, PathBuf)> {
+    let dir = project.join("docs/adr");
+    let mut out: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let n: u32 = name.split('-').next()?.parse().ok()?;
+            let text = std::fs::read_to_string(&path).ok()?;
+            let title = text.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(&name).to_string();
+            let status = text.lines().find_map(|l| l.strip_prefix("Status:").or_else(|| l.strip_prefix("- Status:"))).unwrap_or("accepted").trim().to_string();
+            Some((n, title, status, path))
+        })
+        .collect();
+    out.sort_by_key(|a| a.0);
+    out
+}
+
+/// Writes the next ADR (MADR layout); a superseded one is marked, never rewritten.
+/// Returns its path. Commits just these files when the checkout is on the base branch.
+fn write_adr(project: &Path, a: &Value) -> Result<(PathBuf, bool), String> {
+    let title = a["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or("title is required")?.trim();
+    let decision = a["decision"].as_str().ok_or("decision is required")?;
+    let existing = list_adrs(project);
+    let n = existing.last().map_or(1, |l| l.0 + 1);
+    let dir = project.join("docs/adr");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{n:04}-{}.md", slug(title)));
+    let opt = |k: &str| a[k].as_str().filter(|s| !s.trim().is_empty());
+    let mut md = format!("# {title}\n\nStatus: {}\nDate: {}\n", opt("status").unwrap_or("accepted"), today());
+    if let Some(s) = a["supersedes"].as_u64() {
+        md.push_str(&format!("Supersedes: ADR {s:04}\n"));
+    }
+    if let Some(c) = a["card"].as_i64() {
+        md.push_str(&format!("Card: #{c}\n"));
+    }
+    md.push_str(&format!("\n## Context\n\n{}\n\n## Decision\n\n{decision}\n", opt("context").unwrap_or("(not given)")));
+    if let Some(o) = opt("options") {
+        md.push_str(&format!("\n## Options considered\n\n{o}\n"));
+    }
+    md.push_str(&format!("\n## Consequences\n\n{}\n", opt("consequences").unwrap_or("(not given)")));
+    std::fs::write(&file, md).map_err(|e| e.to_string())?;
+    let mut touched = vec![file.clone()];
+    if let Some(s) = a["supersedes"].as_u64()
+        && let Some((_, _, _, old)) = existing.iter().find(|e| u64::from(e.0) == s)
+        && let Ok(text) = std::fs::read_to_string(old)
+    {
+        let name = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let marked = text.lines().map(|l| if l.starts_with("Status:") { format!("Status: superseded by [ADR {n:04}]({name})") } else { l.to_string() }).collect::<Vec<_>>().join("\n") + "\n";
+        let _ = std::fs::write(old, marked);
+        touched.push(old.clone());
+    }
+    tracing::info!(project = %project.display(), n, file = %file.display(), "ADR written");
+    // Commit only the ADR files, and only on the base branch: never someone else's work.
+    let on_base = base_branch(project).is_none_or(|b| git(project, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|c| c == b));
+    let committed = on_base && {
+        let paths: Vec<String> = touched.iter().map(|p| p.display().to_string()).collect();
+        let mut args = vec!["add", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let msg = format!("docs(adr): {n:04} {title}");
+        git(project, &args).is_ok() && {
+            let mut c = vec!["commit", "-m", msg.as_str(), "--"];
+            c.extend(paths.iter().map(String::as_str));
+            git(project, &c).is_ok()
+        }
+    };
+    Ok((file, committed))
+}
+
+fn today() -> String {
+    std::process::Command::new("date").arg("+%Y-%m-%d").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
 /// Merges `branch` into the project's checked-out branch and runs the gates on the
 /// result. Refuses on a dirty checkout; undoes the merge when it conflicts or fails.
 fn integrate_branch(project: &Path, branch: &str) -> Result<String, String> {
+    if let Some(base) = base_branch(project) {
+        let current = git(project, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_default();
+        if current != base {
+            return Err(format!("the project checkout is on {current}, not on the base branch {base}; Moe will not merge elsewhere or switch your checkout. Ask the user to switch to {base} (or change the base branch)"));
+        }
+    }
     if !git(project, &["status", "--porcelain"])?.is_empty() {
         return Err("the project checkout has uncommitted changes; commit or stash them first, Moe will not merge over them".into());
     }
@@ -594,6 +788,24 @@ mod tests {
         assert_eq!(gates_cmd(&d).as_deref(), Some("npm test"));
         std::fs::write(d.join("Cargo.toml"), "").unwrap();
         assert!(gates_cmd(&d).unwrap().starts_with("cargo build"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn adrs_number_up_and_supersede_without_rewriting() {
+        let d = std::env::temp_dir().join(format!("moe-adr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (a1, _) = write_adr(&d, &json!({"title": "Store links in D1, not KV!", "decision": "Use D1."})).unwrap();
+        assert!(a1.ends_with("docs/adr/0001-store-links-in-d1-not-kv.md"));
+        let (a2, _) = write_adr(&d, &json!({"title": "Move links to Postgres", "decision": "Use Postgres.", "supersedes": 1})).unwrap();
+        assert!(a2.file_name().unwrap().to_string_lossy().starts_with("0002-"));
+        let old = std::fs::read_to_string(&a1).unwrap();
+        assert!(old.contains("Status: superseded by [ADR 0002]"), "{old}");
+        assert!(old.contains("Use D1."), "the old decision stays as written");
+        let list = list_adrs(&d);
+        assert_eq!(list.iter().map(|a| a.0).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(list[1].2, "accepted");
         let _ = std::fs::remove_dir_all(&d);
     }
 
