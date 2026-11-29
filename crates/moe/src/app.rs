@@ -1473,6 +1473,12 @@ impl Moe {
                 s.connecting = false;
             }
         }
+        // Work the agent does on its own (a background task woke it) counts as activity.
+        if let Some(s) = self.session_mut(sid)
+            && s.t.awake.is_some()
+        {
+            s.last_activity = std::time::SystemTime::now();
+        }
         if at_bottom && self.current == Some(sid) {
             self.scroll.scroll_to_bottom();
         }
@@ -1634,6 +1640,12 @@ impl Moe {
                         let follow = this.follow;
                         let mut more = false;
                         for s in &mut this.sessions {
+                            // A wake whose closing result never came: 10 min of silence ends it, so the
+                            // tick and the idle-agent TTL don't wait on it forever.
+                            if s.t.awake.is_some() && s.last_activity.elapsed().is_ok_and(|d| d > Duration::from_secs(600)) {
+                                tracing::warn!(sid = s.id, "agent awake with no output for 10 min; treating its work as ended");
+                                s.t.awake = None;
+                            }
                             more |= s.tick_reveal() | s.running | s.connecting | s.t.awake.is_some();
                         }
                         if follow {
