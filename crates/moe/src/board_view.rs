@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, Render, SharedString, Window, div, img, prelude::*};
-use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{h_flex, v_flex};
 use moe_db::{Card, LANES};
@@ -43,7 +42,7 @@ impl Moe {
         let p = *p;
         let i = &self.i18n;
         let cards = Self::board_cards(project);
-        let name = project.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let name = self.project_name(project);
         let wip = cards.iter().filter(|c| c.session_key.is_some() && matches!(c.lane.as_str(), "building" | "validating")).count();
         let coord = self.coordinator(project).and_then(|c| self.sessions.iter().find(|s| s.id == c));
         let (coord_id, coord_busy) = (coord.map(|c| c.id), coord.is_some_and(|c| c.running || c.connecting));
@@ -88,7 +87,6 @@ impl Moe {
             .child(div().flex_none().text_size(z(14.)).font_weight(FontWeight::SEMIBOLD).text_color(if coord_busy { p.text } else { p.muted }).child(state))
             .child(div().flex_1().min_w_0().truncate().text_size(z(14.)).text_color(p.subtle).child(line))
             .when(coord.is_some(), |d| d.child(div().flex_none().text_size(z(13.)).text_color(p.acc).child(i.t("orch-open"))));
-        let ask = div().w_full().child(Input::new(&self.board_input));
         // Six lanes share the width; a narrow window scrolls them sideways.
         let mut lanes = h_flex().id("lanes").items_start().gap(z(8.)).w_full().flex_1().min_h_0().overflow_x_scroll();
         for lane in LANES {
@@ -146,7 +144,6 @@ impl Moe {
             .gap(z(12.))
             .child(header)
             .child(status)
-            .child(ask)
             .when(cards.is_empty(), |d| {
                 d.child(
                     v_flex()

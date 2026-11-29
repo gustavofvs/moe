@@ -370,7 +370,7 @@ impl Moe {
         let p = *p;
         let mut list = v_flex().gap(z(1.));
         for (n, proj) in self.projects.iter().enumerate() {
-            let name = proj.file_name().map_or_else(|| proj.display().to_string(), |s| s.to_string_lossy().into_owned());
+            let name = self.project_name(proj);
             let folded = self.collapsed.contains(proj);
             let (pa, pb) = (proj.clone(), proj.clone());
             list = list.child(
@@ -387,7 +387,7 @@ impl Moe {
                     .text_size(z(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(move |st| st.bg(p.hover))
-                    .child(project_icon(proj, self.project_icons.get(proj).and_then(Option::as_ref), &p))
+                    .child(project_icon(proj, self.project_icon_file(proj).as_ref(), &p))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .child({
                         let pc = proj.clone();
@@ -415,7 +415,7 @@ impl Moe {
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pb.clone(), cx)))
                     .context_menu({
                         let (entity, proj) = (cx.entity(), proj.clone());
-                        let tr = (i.t("proj-branch"), i.t("finder"), i.t("proj-remove"), i.t("m-board"));
+                        let tr = (i.t("proj-branch"), i.t("finder"), i.t("proj-remove"), i.t("m-board"), i.t("proj-edit-menu"));
                         move |menu, window, cx| {
                             // Branches are read when the menu opens, so the list is current.
                             let branches = crate::app::local_branches(&proj);
@@ -431,7 +431,9 @@ impl Moe {
                                 m.max_h(z(420.)).scrollable(true)
                             });
                             let (e2, p2, e3, p3, e4, p4) = (entity.clone(), proj.clone(), entity.clone(), proj.clone(), entity.clone(), proj.clone());
-                            menu.item(PopupMenuItem::submenu(tr.0.clone(), sub))
+                            let (e5, p5) = (entity.clone(), proj.clone());
+                            menu.item(PopupMenuItem::new(tr.4.clone()).on_click(move |_, window, cx| e5.update(cx, |m, cx| m.edit_project(p5.clone(), window, cx))))
+                                .item(PopupMenuItem::submenu(tr.0.clone(), sub))
                                 .item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
                                 .item(PopupMenuItem::new(tr.1.clone()).on_click(move |_, _, _| {
                                     let _ = std::process::Command::new("open").arg(&p2).spawn();
@@ -450,7 +452,7 @@ impl Moe {
             {
                 let coord = self.coordinator(proj).and_then(|c| self.sessions.iter().find(|s| s.id == c));
                 let busy = coord.is_some_and(|c| c.running || c.connecting);
-                let on = self.board.as_deref() == Some(proj.as_path()) || coord.is_some_and(|c| self.current == Some(c.id));
+                let on = coord.is_some_and(|c| self.current == Some(c.id));
                 let pc = proj.clone();
                 list = list.child(
                     h_flex()
@@ -468,7 +470,9 @@ impl Moe {
                         .child(if busy { glyph_n("orch-row-glyph", n as u64, p.acc).into_any_element() } else { icon(bx!("sitemap"), 15., if coord.is_some() { p.muted } else { p.subtle }).into_any_element() })
                         .child(div().flex_1().min_w_0().truncate().text_color(if coord.is_some() { p.text } else { p.muted }).child(i.t("orchestrator")))
                         .when_some(coord.map(|c| c.last_activity), |d, t| d.child(div().text_size(z(12.)).text_color(p.subtle).child(ago(t))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_board(pc.clone(), cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_orchestrator(pc.clone(), cx);
+                        }))
                         .context_menu({
                             let (entity, proj) = (cx.entity(), proj.clone());
                             let limit = crate::orchestra::wip_limit(&proj);

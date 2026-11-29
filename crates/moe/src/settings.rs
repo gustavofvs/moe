@@ -22,6 +22,9 @@ pub struct Settings {
     pub perm_mode: Option<String>,
     pub inspector: Option<bool>,
     pub sidebar: Option<bool>,
+    /// Display names and icons the user gave projects, by folder.
+    pub names: BTreeMap<String, String>,
+    pub icons: BTreeMap<String, String>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -42,6 +45,7 @@ impl Settings {
         });
         let s = |k: &str| v[k].as_str().map(str::to_string);
         let projects = v["projects"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+        let map = |k: &str| -> BTreeMap<String, String> { v[k].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default() };
         let plugins = v["plugins"].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_bool().map(|b| (k.clone(), b))).collect()).unwrap_or_default();
         Settings {
             lang: s("lang"),
@@ -55,13 +59,15 @@ impl Settings {
             perm_mode: s("perm_mode"),
             inspector: v["inspector"].as_bool(),
             sidebar: v["sidebar"].as_bool(),
+            names: map("names"),
+            icons: map("icons"),
         }
     }
 
     pub fn save(&self) {
         let v = json!({
             "lang": self.lang, "agent": self.agent, "cwd": self.cwd, "level": self.level, "projects": self.projects, "plugins": self.plugins,
-            "thinking": self.thinking, "thinking_display": self.thinking_display, "perm_mode": self.perm_mode, "inspector": self.inspector, "sidebar": self.sidebar,
+            "thinking": self.thinking, "thinking_display": self.thinking_display, "perm_mode": self.perm_mode, "inspector": self.inspector, "sidebar": self.sidebar, "names": self.names, "icons": self.icons,
         });
         crate::store::with("save settings", |db| db.set_setting("app", &v.to_string()));
     }

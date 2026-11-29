@@ -272,7 +272,14 @@ impl Moe {
                 }
                 self.send_user(id, r.to_string(), vec![], cx);
             }
-            None => self.send_system(id, instructions, "orchestrator", cx),
+            // Opened from the sidebar: nothing is sent until the user writes; their first
+            // message carries the instructions (no turn spent on a greeting).
+            None => {
+                if let Some(s) = self.session_mut(id) {
+                    s.t.items.push(Item::User { text: instructions.clone(), images: vec![], at: moe_db::now() as u64, system: Some("orchestrator".into()) });
+                    s.preamble = Some(instructions);
+                }
+            }
         }
         // create_session selects the new session; stay where the user was.
         self.current = current;
@@ -322,27 +329,6 @@ impl Moe {
         tracing::info!(cid, n = notes.len(), "coordinator notified");
         let text = notes.into_iter().map(|n| format!("[moe] {n}")).collect::<Vec<_>>().join("\n");
         self.send_system(cid, text, "note", cx);
-    }
-
-    /// What the user asks on the board goes to the orchestrator, never straight onto the
-    /// board: it knows the project better and decides the cards (board_add). A leading "!"
-    /// marks it urgent; a busy orchestrator gets it as soon as its turn ends, urgent first.
-    pub fn ask_orchestrator(&mut self, project: &Path, text: &str, cx: &mut Context<Self>) {
-        let urgent = text.starts_with('!');
-        let ask = text.trim_start_matches('!').trim();
-        if ask.is_empty() {
-            return;
-        }
-        let msg = if urgent { format!("URGENT: {ask}") } else { ask.to_string() };
-        tracing::info!(project = %project.display(), urgent, "request for the orchestrator");
-        match self.coordinator(project) {
-            None => {
-                self.spawn_coordinator(project.to_path_buf(), Some(&msg), cx);
-            }
-            Some(cid) if self.sessions.iter().any(|s| s.id == cid && !s.running && !s.connecting) => self.send_user(cid, msg, vec![], cx),
-            Some(_) => self.notify_coordinator(project, format!("the user asks: {ask}"), urgent, cx),
-        }
-        self.board_changed(cx);
     }
 
     /// After any card change: repaint and let plugins (Backboard) sync.

@@ -98,7 +98,6 @@ pub struct Moe {
     _subs: Vec<Subscription>,
     /// The project whose kanban board fills the main area (orchestrator mode).
     pub board: Option<PathBuf>,
-    pub board_input: Entity<gpui_component::input::InputState>,
     pub board_version: u64,
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
     pub coord_queue: HashMap<u64, Vec<String>>,
@@ -106,6 +105,9 @@ pub struct Moe {
     pub integrating: bool,
     /// Each project's icon file (discovered like Orca, remote ones cached on disk).
     pub project_icons: HashMap<PathBuf, Option<PathBuf>>,
+    /// The user's display names and icons for projects (Editar projeto).
+    pub project_names: BTreeMap<String, String>,
+    pub custom_icons: BTreeMap<String, String>,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -120,20 +122,10 @@ impl Moe {
         let lang = s.lang.as_deref().and_then(Lang::from_code).unwrap_or_else(Lang::detect);
         let i18n = I18n::new(lang);
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(i18n.t("composer-placeholder")));
-        let board_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(i18n.t("board-ask")));
         let subs = vec![
             cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = ev {
                     this.submit(window, cx);
-                }
-            }),
-            cx.subscribe_in(&board_input, window, |this, input, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev
-                    && let Some(project) = this.board.clone()
-                {
-                    let text = input.read(cx).value().to_string();
-                    input.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.ask_orchestrator(&project, &text, cx);
                 }
             }),
         ];
@@ -183,11 +175,12 @@ impl Moe {
             focus: cx.focus_handle(),
             _subs: subs,
             board: None,
-            board_input,
             board_version: 0,
             coord_queue: HashMap::new(),
             integrating: false,
             project_icons: HashMap::new(),
+            project_names: s.names.clone(),
+            custom_icons: s.icons.clone(),
         };
         me.add_project(me.cwd.clone());
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
@@ -251,6 +244,8 @@ impl Moe {
             perm_mode: Some(self.new_perm_mode.clone()),
             inspector: Some(self.inspector_open),
             sidebar: Some(self.sidebar_open),
+            names: self.project_names.clone(),
+            icons: self.custom_icons.clone(),
         }
         .save();
     }
@@ -585,6 +580,116 @@ impl Moe {
             }
             Err(e) => tracing::error!(error = %e, "git not runnable"),
         }
+        cx.notify();
+    }
+
+    /// The project's name in the sidebar: the user's, else its folder's.
+    pub fn project_name(&self, project: &std::path::Path) -> String {
+        self.project_names.get(&project.display().to_string()).cloned().unwrap_or_else(|| project.file_name().map_or_else(|| project.display().to_string(), |n| n.to_string_lossy().into_owned()))
+    }
+
+    /// The project's icon: the user's pick, else the discovered one.
+    pub fn project_icon_file(&self, project: &std::path::Path) -> Option<PathBuf> {
+        self.custom_icons.get(&project.display().to_string()).map(PathBuf::from).filter(|p| p.is_file()).or_else(|| self.project_icons.get(project).cloned().flatten())
+    }
+
+    /// Editar projeto: display name (saved on Salvar or Enter) and icon (applied at once).
+    pub fn edit_project(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::{IntoElement as _, ParentElement as _, Styled as _};
+        use gpui_component::button::{Button, ButtonVariants as _};
+        use gpui_component::{Sizable as _, WindowExt as _};
+        let name = self.project_name(&project);
+        let input = cx.new(|cx| {
+            let mut s = gpui_component::input::InputState::new(window, cx);
+            s.set_value(name, window, cx);
+            s
+        });
+        let entity = cx.entity();
+        let p = crate::theme::Pal::of(cx);
+        let (t_title, t_name, t_icon, t_pick, t_auto, t_save, t_cancel) =
+            (self.i18n.t("proj-edit"), self.i18n.t("proj-name"), self.i18n.t("proj-icon"), self.i18n.t("proj-icon-pick"), self.i18n.t("proj-icon-auto"), self.i18n.t("proj-save"), self.i18n.t("proj-cancel"));
+        let save = {
+            let (entity, input, project) = (entity.clone(), input.clone(), project.clone());
+            move |window: &mut Window, cx: &mut gpui::App| {
+                let v = input.read(cx).value().trim().to_string();
+                let project = project.clone();
+                entity.update(cx, |m, cx| m.rename_project(&project, &v, cx));
+                window.close_dialog(cx);
+            }
+        };
+        tracing::info!(project = %project.display(), "edit project");
+        window.open_dialog(cx, move |d, _, cx| {
+            let m = entity.read(cx);
+            let icon = m.project_icon_file(&project);
+            let (e1, e2, p1, p2) = (entity.clone(), entity.clone(), project.clone(), project.clone());
+            let (s1, s2) = (save.clone(), save.clone());
+            d.bg(p.content)
+                .title(t_title.clone())
+                .w(crate::theme::z(460.))
+                .child(
+                    gpui_component::v_flex()
+                        .gap(crate::theme::z(14.))
+                        .child(gpui_component::v_flex().gap(crate::theme::z(6.)).child(gpui::div().text_size(crate::theme::z(13.)).text_color(p.muted).child(t_name.clone())).child(gpui_component::input::Input::new(&input)))
+                        .child(
+                            gpui_component::v_flex().gap(crate::theme::z(6.)).child(gpui::div().text_size(crate::theme::z(13.)).text_color(p.muted).child(t_icon.clone())).child(
+                                gpui_component::h_flex()
+                                    .gap(crate::theme::z(10.))
+                                    .child(match icon {
+                                        Some(f) => gpui::img(f).size(crate::theme::z(36.)).rounded(crate::theme::z(8.)).into_any_element(),
+                                        None => gpui::div().size(crate::theme::z(36.)).rounded(crate::theme::z(8.)).bg(p.fill).into_any_element(),
+                                    })
+                                    .child(Button::new("proj-icon-pick").small().label(t_pick.clone()).on_click(move |_, _, cx| e1.update(cx, |m, cx| m.pick_project_icon(p1.clone(), cx))))
+                                    .child(Button::new("proj-icon-auto").small().ghost().label(t_auto.clone()).on_click(move |_, _, cx| e2.update(cx, |m, cx| m.set_project_icon(&p2, None, cx)))),
+                            ),
+                        ),
+                )
+                .footer(
+                    gpui_component::h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap(crate::theme::z(8.))
+                        .child(Button::new("proj-cancel").ghost().label(t_cancel.clone()).on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("proj-save").primary().label(t_save.clone()).on_click(move |_, window, cx| s1(window, cx))),
+                )
+                .on_ok(move |_, window, cx| {
+                    s2(window, cx);
+                    true
+                })
+        });
+    }
+
+    pub fn rename_project(&mut self, project: &std::path::Path, name: &str, cx: &mut Context<Self>) {
+        let key = project.display().to_string();
+        let folder = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name.is_empty() || name == folder {
+            self.project_names.remove(&key);
+        } else {
+            self.project_names.insert(key, name.to_string());
+        }
+        tracing::info!(project = %project.display(), name, "project renamed");
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn pick_project_icon(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(self.i18n.t("proj-icon-pick").into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(f) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.set_project_icon(&project, Some(f), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_project_icon(&mut self, project: &std::path::Path, icon: Option<PathBuf>, cx: &mut Context<Self>) {
+        let key = project.display().to_string();
+        match icon {
+            Some(f) => self.custom_icons.insert(key, f.display().to_string()),
+            None => self.custom_icons.remove(&key),
+        };
+        self.save_settings();
         cx.notify();
     }
 
