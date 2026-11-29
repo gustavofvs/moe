@@ -76,10 +76,11 @@ fn color_of(p: &Pal, c: moe_plugins::wit_ui::Color) -> Hsla {
 }
 
 /// A project's icon: a logo found in the repo, else its initial on a tinted square.
-fn project_icon(dir: &std::path::Path, p: &Pal) -> AnyElement {
-    const CANDIDATES: [&str; 7] = ["assets/icon.png", "icon.png", "logo.png", "public/favicon.png", "static/favicon.png", "public/logo.png", "src-tauri/icons/128x128.png"];
-    if let Some(f) = CANDIDATES.iter().map(|c| dir.join(c)).find(|f| f.is_file()) {
-        return img(f).size(z(18.)).rounded(z(5.)).flex_none().into_any_element();
+/// The project's discovered icon (Orca-style, resolved in the background), else a
+/// colored initial.
+fn project_icon(dir: &std::path::Path, found: Option<&PathBuf>, p: &Pal) -> AnyElement {
+    if let Some(f) = found {
+        return img(f.clone()).size(z(18.)).rounded(z(5.)).flex_none().into_any_element();
     }
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let hues = [0.02, 0.08, 0.13, 0.33, 0.52, 0.6, 0.75, 0.9];
@@ -386,7 +387,7 @@ impl Moe {
                     .text_size(z(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(move |st| st.bg(p.hover))
-                    .child(project_icon(proj, &p))
+                    .child(project_icon(proj, self.project_icons.get(proj).and_then(Option::as_ref), &p))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .child({
                         let pc = proj.clone();

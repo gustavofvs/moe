@@ -88,12 +88,28 @@ pub fn gates_cmd(dir: &Path) -> Option<String> {
     None
 }
 
+/// The project's cargo target dir, shared with its workers' worktrees (Rust projects only).
+pub fn shared_target(project: &Path) -> Option<PathBuf> {
+    project.join("Cargo.toml").exists().then(|| project.join("target"))
+}
+
 /// Runs the gates (blocking; call off the UI thread). (passed, last lines of output)
 pub fn run_gates(dir: &Path) -> (bool, String) {
+    run_gates_in(dir, None)
+}
+
+/// `shared_target`: a Rust project's own target dir, so a worker's worktree reuses its
+/// build instead of compiling (and storing) everything again.
+pub fn run_gates_in(dir: &Path, shared_target: Option<&Path>) -> (bool, String) {
     let Some(cmd) = gates_cmd(dir) else { return (true, "no gates detected for this project (no Cargo.toml / package.json test / go.mod / mix.exs)".into()) };
     tracing::info!(dir = %dir.display(), %cmd, "gates running");
     let started = std::time::Instant::now();
-    let child = std::process::Command::new("/bin/zsh").arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).stdout(std::process::Stdio::piped()).spawn();
+    let mut command = std::process::Command::new("/bin/zsh");
+    command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).stdout(std::process::Stdio::piped());
+    if let Some(t) = shared_target {
+        command.env("CARGO_TARGET_DIR", t);
+    }
+    let child = command.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return (false, format!("could not run gates: {e}")),
@@ -167,6 +183,7 @@ The board now:
 }
 
 fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str) -> String {
+    let cargo = shared_target(Path::new(&card.project)).map_or_else(String::new, |t| format!("\n- Run every cargo command with CARGO_TARGET_DIR={} (the project's shared build dir; never build into your worktree).", t.display()));
     format!(
         "You are a Moe worker on card #{id} \"{title}\". You work only in your own git worktree {dir} on branch {branch}; do not touch other checkouts.
 
@@ -178,7 +195,7 @@ Rules:
 - Commit your work on your branch with clear messages.
 - When it is done and your own checks pass, call board_move with card={id}, lane=\"validating\", epoch={epoch}, and a note saying what changed and what you verified. Moe then runs the project's gates itself.
 - If you need a human decision, call board_move with lane=\"needs_you\", epoch={epoch} and the question as the note, and stop.
-- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).",
+- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}",
         id = card.id,
         title = card.title,
         dir = dir.display(),
@@ -300,7 +317,8 @@ impl Moe {
         let dir = card.worktree.clone().map_or_else(|| PathBuf::from(&card.project), PathBuf::from);
         cx.spawn(async move |this, cx| {
             let d = dir.clone();
-            let (ok, out) = cx.background_executor().spawn(async move { run_gates(&d) }).await;
+            let shared = shared_target(Path::new(&card.project));
+            let (ok, out) = cx.background_executor().spawn(async move { run_gates_in(&d, shared.as_deref()) }).await;
             this.update(cx, |this, cx| this.gates_done(card.id, ok, &out, cx)).ok();
         })
         .detach();

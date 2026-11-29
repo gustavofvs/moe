@@ -104,6 +104,8 @@ pub struct Moe {
     pub coord_queue: HashMap<u64, Vec<String>>,
     /// A card is being merged (merges are serial).
     pub integrating: bool,
+    /// Each project's icon file (discovered like Orca, remote ones cached on disk).
+    pub project_icons: HashMap<PathBuf, Option<PathBuf>>,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -185,6 +187,7 @@ impl Moe {
             board_version: 0,
             coord_queue: HashMap::new(),
             integrating: false,
+            project_icons: HashMap::new(),
         };
         me.add_project(me.cwd.clone());
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
@@ -257,8 +260,29 @@ impl Moe {
         }
     }
 
+    /// Finds the project's icon in the background (files first, then the GitHub owner's
+    /// avatar, downloaded once into ~/Library/Caches/Moe/icons).
+    pub fn discover_icon(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+        if self.project_icons.contains_key(&project) {
+            return;
+        }
+        self.project_icons.insert(project.clone(), None);
+        let p = project.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move { resolve_icon(&p) }).await;
+            this.update(cx, |this, cx| {
+                tracing::debug!(project = %project.display(), icon = ?found, "project icon");
+                this.project_icons.insert(project, found);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Finds the project's git worktrees in the background.
     pub fn discover_worktrees(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+        self.discover_icon(project.clone(), cx);
         let p = project.clone();
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async move { list_worktrees(&p) }).await;
@@ -1305,6 +1329,28 @@ pub fn transcript_markdown(s: &Session) -> String {
 }
 
 /// (added, removed, files) of uncommitted work, untracked files counted as added lines.
+/// A project's icon as a local file (blocking).
+fn resolve_icon(project: &std::path::Path) -> Option<PathBuf> {
+    match moe_core::discover_icon(project)? {
+        moe_core::ProjectIcon::File(f) => Some(f),
+        moe_core::ProjectIcon::Remote(url) => {
+            let dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Caches/Moe/icons");
+            let name = format!("{:016x}.png", url.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))));
+            let file = dir.join(name);
+            if file.is_file() {
+                return Some(file);
+            }
+            std::fs::create_dir_all(&dir).ok()?;
+            let ok = std::process::Command::new("curl").args(["-fsSL", "--max-time", "10", "-o"]).arg(&file).arg(&url).status().is_ok_and(|s| s.success());
+            if !ok {
+                tracing::debug!(%url, "project avatar not downloaded");
+                let _ = std::fs::remove_file(&file);
+            }
+            ok.then_some(file)
+        }
+    }
+}
+
 fn git_changes(dir: &std::path::Path) -> Option<(u64, u64, usize)> {
     let run = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     let numstat = run(&["diff", "--numstat", "HEAD"]).or_else(|| run(&["diff", "--numstat"]))?;
