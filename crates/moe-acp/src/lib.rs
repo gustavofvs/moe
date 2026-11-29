@@ -414,6 +414,11 @@ pub fn permission_selected(option_id: &str) -> Value {
     json!({"outcome": {"outcome": "selected", "optionId": option_id}})
 }
 
+/// Answer to an `AskUserQuestion` prompt: allowed, with `{question: label}` answers.
+pub fn permission_answered(answers: &Value) -> Value {
+    json!({"outcome": {"outcome": "selected", "optionId": "allow"}, "_meta": {"moe": {"answers": answers}}})
+}
+
 pub fn permission_cancelled() -> Value {
     json!({"outcome": {"outcome": "cancelled"}})
 }

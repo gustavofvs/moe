@@ -59,6 +59,8 @@ pub struct Session {
     pub last_seq: u64,
     /// Sent ahead of the next user message, not shown in its bubble (a coordinator's
     /// instructions when it starts from the user's request).
+    /// Messages sent while a turn was running; each goes out when a turn ends, in order.
+    pub queued: Vec<(String, Vec<moe_core::Img>)>,
     pub preamble: Option<String>,
 }
 
@@ -154,6 +156,7 @@ impl Session {
             worktree: None,
             last_seq: 0,
             preamble: None,
+            queued: vec![],
         }
     }
 

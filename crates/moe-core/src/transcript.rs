@@ -151,6 +151,57 @@ pub struct Permission {
     pub options: Vec<PermOption>,
     /// Name of the option picked, once answered.
     pub answer: Option<String>,
+    /// Claude's `AskUserQuestion`: questions to answer instead of allow/reject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
+    /// Option indexes picked per question while answering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picked: Vec<Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub header: String,
+    pub question: String,
+    pub multi: bool,
+    /// (label, description)
+    pub options: Vec<(String, String)>,
+}
+
+impl Permission {
+    /// Picks option `o` of question `q`: toggles it on a multi-select, replaces the pick otherwise.
+    pub fn pick(&mut self, q: usize, o: usize) {
+        let multi = self.questions.get(q).is_some_and(|x| x.multi);
+        self.picked.resize(self.questions.len(), vec![]);
+        let Some(p) = self.picked.get_mut(q) else { return };
+        if !multi {
+            *p = vec![o];
+        } else if let Some(i) = p.iter().position(|&x| x == o) {
+            p.remove(i);
+        } else {
+            p.push(o);
+        }
+    }
+
+    pub fn is_picked(&self, q: usize, o: usize) -> bool {
+        self.picked.get(q).is_some_and(|p| p.contains(&o))
+    }
+
+    /// `AskUserQuestion`'s `answers` (`{question: label}`, multi-select labels joined by ", ").
+    /// `other` answers every question with no pick; None until each question has an answer.
+    // shortcut: one "other" text for all unpicked questions, upgrade to one field per question if multi-question asks get common.
+    pub fn answers(&self, other: &str) -> Option<serde_json::Map<String, Value>> {
+        let other = other.trim();
+        self.questions
+            .iter()
+            .enumerate()
+            .map(|(q, x)| {
+                let labels: Vec<&str> = self.picked.get(q).into_iter().flatten().filter_map(|&o| x.options.get(o).map(|(l, _)| l.as_str())).collect();
+                let a = if labels.is_empty() { other.to_string() } else { labels.join(", ") };
+                (!a.is_empty()).then(|| (x.question.clone(), Value::String(a)))
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -249,6 +300,21 @@ fn block_text(b: &Value) -> Option<String> {
 
 fn block_image(b: &Value) -> Option<Img> {
     (b["type"] == "image").then(|| Img::from_b64(b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or("")))?
+}
+
+/// `AskUserQuestion`'s `questions` input → [`Question`]s.
+fn questions_of(v: &Value) -> Vec<Question> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| Question {
+            header: s(&q["header"]),
+            question: s(&q["question"]),
+            multi: q["multiSelect"].as_bool().unwrap_or(false),
+            options: q["options"].as_array().into_iter().flatten().map(|o| (s(&o["label"]), s(&o["description"]))).collect(),
+        })
+        .collect()
 }
 
 fn command_of(raw: &Value) -> Option<String> {
@@ -455,6 +521,8 @@ impl Transcript {
             command: command_of(&tc["rawInput"]),
             options,
             answer: None,
+            questions: questions_of(&tc["_meta"]["moe"]["questions"]),
+            picked: vec![],
         }));
     }
 
@@ -634,5 +702,27 @@ mod tests {
         let Item::Permission(p) = &t.items[0] else { panic!() };
         assert_eq!((p.command.as_deref(), p.options[0].kind.as_str(), &p.rpc_id), (Some("rm -rf build"), "allow_once", &json!(7)));
         assert_eq!(command_of(&json!({"CommandLine": "echo hi"})).as_deref(), Some("echo hi"));
+    }
+
+    #[test]
+    fn questions_pick_and_answer() {
+        let mut t = Transcript::default();
+        let qs = json!([
+            {"header": "Base", "question": "Which branch?", "multiSelect": false, "options": [{"label": "develop", "description": "d"}, {"label": "main", "description": "m"}]},
+            {"header": "Do", "question": "What?", "multiSelect": true, "options": [{"label": "a", "description": ""}, {"label": "b", "description": ""}]}
+        ]);
+        t.push_permission(json!(1), &json!({"toolCall": {"title": "AskUserQuestion", "_meta": {"moe": {"questions": qs}}}, "options": []}));
+        let Item::Permission(p) = &mut t.items[0] else { panic!() };
+        assert_eq!((p.questions.len(), p.questions[1].multi, p.questions[0].options[1].0.as_str()), (2, true, "main"));
+        assert_eq!(p.answers(""), None);
+        p.pick(0, 0);
+        p.pick(0, 1);
+        p.pick(1, 0);
+        p.pick(1, 1);
+        p.pick(1, 0);
+        let a = p.answers("").unwrap();
+        assert_eq!((a["Which branch?"].as_str(), a["What?"].as_str()), (Some("main"), Some("b")));
+        p.pick(1, 1);
+        assert_eq!(p.answers(" typed ").unwrap()["What?"], "typed");
     }
 }

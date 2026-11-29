@@ -79,6 +79,8 @@ pub struct Moe {
     /// Session whose title is being edited, and its input.
     pub renaming: Option<u64>,
     pub rename_input: Entity<gpui_component::input::InputState>,
+    /// `AskUserQuestion`'s "other answer" field (one question card waits at a time).
+    pub ask_other: Entity<gpui_component::input::InputState>,
     /// `caffeinate` keeping the Mac awake while sessions run.
     pub keep_awake: Option<std::process::Child>,
     pub show_archived: bool,
@@ -143,6 +145,7 @@ impl Moe {
             }),
         ];
         let side_placeholder = i18n.t("side-placeholder");
+        let ask_placeholder = i18n.t("ask-other");
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
         let mut me = Moe {
@@ -175,6 +178,7 @@ impl Moe {
             view_mode: TranscriptView::Normal,
             renaming: None,
             rename_input: cx.new(|cx| gpui_component::input::InputState::new(window, cx)),
+            ask_other: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(ask_placeholder)),
             keep_awake: None,
             show_archived: false,
             artifact_open: None,
@@ -220,6 +224,18 @@ impl Moe {
             _ => {}
         });
         me._subs.push(subs2);
+        let subs3 = cx.subscribe_in(&me.ask_other, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => {
+                let pending = this.cur().and_then(|s| s.t.items.iter().rposition(|it| matches!(it, Item::Permission(p) if p.answer.is_none() && !p.questions.is_empty())).map(|i| (s.id, i)));
+                if let Some((sid, idx)) = pending {
+                    this.submit_answers(sid, idx, window, cx);
+                }
+            }
+            // The Answer button depends on the typed text.
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        me._subs.push(subs3);
         for p in me.projects.clone() {
             me.discover_worktrees(p, cx);
         }
@@ -934,11 +950,21 @@ impl Moe {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        if self.cur().is_some_and(|s| s.running) {
-            tracing::debug!("submit ignored: turn still running");
+        self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        // Busy: queue it, like Claude Code; it goes out when the turn ends.
+        if text != "/clear"
+            && let Some(id) = self.current
+            && let Some(s) = self.session_mut(id)
+            && s.running
+        {
+            let images = std::mem::take(&mut self.attachments);
+            if let Some(s) = self.session_mut(id) {
+                s.queued.push((text, images));
+                tracing::info!(sid = id, queued = s.queued.len(), "message queued");
+            }
+            cx.notify();
             return;
         }
-        self.composer.update(cx, |s, cx| s.set_value("", window, cx));
         // Moe's own command: a fresh conversation (the agent is stopped; nothing is sent).
         if text == "/clear" {
             if let Some(id) = self.current {
@@ -1097,6 +1123,33 @@ impl Moe {
             }
             p.answer = Some(o.name.clone());
         }
+        cx.notify();
+    }
+
+    /// Picks option `o` of question `q` on `AskUserQuestion` item `idx`.
+    pub fn pick_answer(&mut self, sid: u64, idx: usize, q: usize, o: usize, cx: &mut Context<Self>) {
+        if let Some(s) = self.session_mut(sid)
+            && let Some(Item::Permission(p)) = s.t.items.get_mut(idx)
+            && p.answer.is_none()
+        {
+            p.pick(q, o);
+        }
+        cx.notify();
+    }
+
+    /// Sends `AskUserQuestion` item `idx`'s answers (the picks, or the "other" text) back to the agent.
+    pub fn submit_answers(&mut self, sid: u64, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let other = self.ask_other.read(cx).value().to_string();
+        let Some(s) = self.session_mut(sid) else { return };
+        let client = s.client.clone();
+        let Some(Item::Permission(p)) = s.t.items.get_mut(idx) else { return };
+        let Some(answers) = p.answers(&other).filter(|_| p.answer.is_none()) else { return };
+        tracing::info!(sid, questions = answers.len(), "questions answered");
+        p.answer = Some(answers.values().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" · "));
+        if let Some(c) = client {
+            c.respond(p.rpc_id.clone(), moe_acp::permission_answered(&serde_json::Value::Object(answers)));
+        }
+        self.ask_other.update(cx, |st, cx| st.set_value("", window, cx));
         cx.notify();
     }
 
@@ -1300,6 +1353,7 @@ impl Moe {
                     // answered by the session's permission mode
                 } else if s.level.auto_approve()
                     && let Some(Item::Permission(p)) = s.t.items.last_mut()
+                    && p.questions.is_empty()
                     && let Some(o) = p.options.iter().find(|o| o.kind == "allow_once")
                 {
                     tracing::info!(sid, title = %p.title, "ultra: auto-approved once");
@@ -1336,6 +1390,9 @@ impl Moe {
     fn turn_done(&mut self, sid: u64, r: Result<Value, moe_acp::AcpError>, cx: &mut Context<Self>) {
         // Coordinator/worker bookkeeping once this turn is fully recorded.
         let me = cx.entity();
+        // The user's queued message first, then coordinator notes (they wait for an idle session).
+        let me2 = me.clone();
+        cx.defer(move |cx| me2.update(cx, |this, cx| this.send_queued(sid, cx)));
         cx.defer(move |cx| me.update(cx, |this, cx| this.orchestra_turn_end(sid, cx)));
         let Some(s) = self.session_mut(sid) else { return };
         s.running = false;
@@ -1363,7 +1420,8 @@ impl Moe {
             return;
         }
         let decision = orchestrator::decide(&s.t, &stop, s.level, s.rounds);
-        let auto = matches!(decision, Decision::Continue(_)) && s.level.max_rounds() > s.rounds;
+        // A message the user queued takes the next turn instead of an automatic continue.
+        let auto = matches!(decision, Decision::Continue(_)) && s.level.max_rounds() > s.rounds && s.queued.is_empty();
         let prompt = match &decision {
             Decision::Continue(n) if auto => Some(n.prompt()),
             _ => None,
@@ -1381,6 +1439,28 @@ impl Moe {
             self.send_blocks(sid, vec![json!({"type": "text", "text": p})], cx);
         }
         self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Sends the session's oldest queued message if it is idle.
+    pub fn send_queued(&mut self, sid: u64, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        if s.running || s.connecting || s.queued.is_empty() {
+            return;
+        }
+        let (text, images) = s.queued.remove(0);
+        tracing::info!(sid, left = s.queued.len(), "queued message sent");
+        self.send_user(sid, text, images, cx);
+    }
+
+    /// Drops queued message `n` of the current session.
+    pub fn unqueue(&mut self, n: usize, cx: &mut Context<Self>) {
+        if let Some(id) = self.current
+            && let Some(s) = self.session_mut(id)
+            && n < s.queued.len()
+        {
+            s.queued.remove(n);
+        }
         cx.notify();
     }
 
@@ -1646,7 +1726,8 @@ fn auto_answer(s: &mut Session, idx: usize) -> bool {
     let mode = s.perm_mode.clone();
     let client = s.client.clone();
     let Some(Item::Permission(p)) = s.t.items.get_mut(idx) else { return false };
-    if p.answer.is_some() {
+    // Questions are for the user, whatever the mode.
+    if p.answer.is_some() || !p.questions.is_empty() {
         return false;
     }
     let edit = p.command.is_none() && (p.title.starts_with("Edit") || p.title.starts_with("Write") || p.title.starts_with("MultiEdit"));

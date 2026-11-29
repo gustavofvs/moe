@@ -16,7 +16,7 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::TextView;
 use gpui_component::menu::ContextMenuExt as _;
-use gpui_component::{ActiveTheme as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use moe_core::{Artifact, ChartKind, ChartSpec, Decision, Diff, Img, Item, Next, Permission, Segment, Step, StepStatus, Tool, ToolStatus};
 
 use crate::app::*;
@@ -1711,6 +1711,9 @@ impl Moe {
         let mono = cx.theme().mono_font_family.clone();
         let waiting = perm.answer.is_none();
         let base = self.sessions.iter().find(|s| s.id == sid).map(|s| format!("{}/", s.cwd.display())).unwrap_or_default();
+        if !perm.questions.is_empty() {
+            return self.questions(sid, idx, perm, &p, cx);
+        }
         // Once answered, a permission is history: one quiet line, not a card.
         if let Some(a) = &perm.answer {
             return h_flex()
@@ -1752,6 +1755,62 @@ impl Moe {
         } else {
             card.into_any_element()
         }
+    }
+
+    /// Claude's `AskUserQuestion`: each question with its options, an "other" field, Answer / Skip.
+    fn questions(&self, sid: u64, idx: usize, perm: &Permission, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        let i = &self.i18n;
+        let (k, p) = (key(sid, idx), *p);
+        if let Some(a) = &perm.answer {
+            return h_flex()
+                .gap(z(8.))
+                .text_size(z(13.))
+                .text_color(p.subtle)
+                .child(icon(bx!("chat"), 13., p.subtle))
+                .child(div().min_w_0().truncate().child(a.clone()))
+                .into_any_element();
+        }
+        let ready = perm.answers(self.ask_other.read(cx).value().as_ref()).is_some();
+        let skip = perm.options.iter().position(|o| o.kind.starts_with("reject"));
+        let questions = perm.questions.iter().enumerate().map(|(q, x)| {
+            v_flex()
+                .gap(z(6.))
+                .child(h_flex().gap(z(8.)).text_size(z(13.)).child(div().px(z(6.)).rounded(z(4.)).bg(p.fill).text_color(p.muted).child(x.header.clone())).when(x.multi, |d| d.child(div().text_color(p.subtle).child(i.t("ask-multi")))))
+                .child(div().text_size(z(14.)).font_weight(FontWeight::MEDIUM).child(x.question.clone()))
+                .children(x.options.iter().enumerate().map(|(o, (label, desc))| {
+                    let on = perm.is_picked(q, o);
+                    v_flex()
+                        .id(eid("askopt", k * 100 + (q * 10 + o) as u64))
+                        .px(z(10.))
+                        .py(z(7.))
+                        .rounded(z(8.))
+                        .border_1()
+                        .border_color(if on { p.acc } else { p.border })
+                        .when(on, |d| d.bg(p.acc.opacity(0.1)))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p.hover))
+                        .child(div().text_size(z(13.5)).child(label.clone()))
+                        .when(!desc.is_empty(), |d| d.child(div().text_size(z(12.5)).text_color(p.muted).child(desc.clone())))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_answer(sid, idx, q, o, cx)))
+                }))
+        });
+        v_flex()
+            .gap(z(12.))
+            .p(z(14.))
+            .rounded(z(12.))
+            .border_1()
+            .border_color(p.acc.opacity(0.6))
+            .bg(p.acc.opacity(0.05))
+            .child(h_flex().gap(z(8.)).text_size(z(14.)).child(icon(bx!("chat"), 16., p.acc)).child(div().font_weight(FontWeight::SEMIBOLD).child(i.t("ask-title"))))
+            .children(questions)
+            .child(input::Input::new(&self.ask_other).small())
+            .child(
+                h_flex()
+                    .gap(z(6.))
+                    .child(Button::new(eid("asksend", k)).small().primary().label(i.t("ask-send")).disabled(!ready).on_click(cx.listener(move |this, _, window, cx| this.submit_answers(sid, idx, window, cx))))
+                    .when_some(skip, |d, n| d.child(Button::new(eid("askskip", k)).small().ghost().label(i.t("ask-skip")).on_click(cx.listener(move |this, _, _, cx| this.answer_permission(sid, idx, n, cx))))),
+            )
+            .into_any_element()
     }
 
     fn artifact_card(&self, s: &Session, id: &str, version: u32, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
@@ -2147,6 +2206,23 @@ impl Moe {
             }
             list
         });
+        // Messages waiting for the turn to end, each removable.
+        let queued: Vec<String> = self.cur().map(|s| s.queued.iter().map(|(t, im)| if im.is_empty() { t.clone() } else { format!("[{} img] {t}", im.len()) }).collect()).unwrap_or_default();
+        let queue = (!queued.is_empty()).then(|| {
+            v_flex().mb(z(6.)).gap(z(4.)).children(queued.into_iter().enumerate().map(|(n, t)| {
+                h_flex()
+                    .gap(z(8.))
+                    .px(z(12.))
+                    .py(z(6.))
+                    .rounded(z(10.))
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(z(13.5))
+                    .child(icon(bx!("time"), 13., p.subtle))
+                    .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(t.lines().next().unwrap_or_default().to_string()))
+                    .child(div().id(eid("unq", n as u64)).cursor_pointer().child(icon(bx!("x"), 13., p.subtle)).on_click(cx.listener(move |this, _, _, cx| this.unqueue(n, cx))))
+            }))
+        });
         // Claude's composer: 14 px radius, 1 px ring, soft shadow, 32 px controls.
         div()
             .w_full()
@@ -2156,6 +2232,7 @@ impl Moe {
             .pt(z(8.))
             .pb(z(10.))
             .when_some(slash_list, |d, l| d.child(l))
+            .children(queue)
             .child(
                 v_flex()
                     .id("composer")

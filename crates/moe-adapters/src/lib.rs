@@ -99,14 +99,15 @@ impl Acp {
         self.send(&json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": update}}));
     }
 
-    /// Asks the client to pick a permission option; `cb` gets the chosen option id (None if cancelled).
-    pub fn ask_permission(&self, session: &str, tool_call: Value, options: Value, cb: impl FnOnce(Option<String>) + Send + 'static) {
+    /// Asks the client to pick a permission option; `cb` gets the chosen option id (None if
+    /// cancelled) and the whole result (`AskUserQuestion` answers ride in its `_meta.moe.answers`).
+    pub fn ask_permission(&self, session: &str, tool_call: Value, options: Value, cb: impl FnOnce(Option<String>, &Value) + Send + 'static) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.waiting.lock().unwrap().insert(
             id,
             Box::new(move |result: Value| {
                 let chosen = (result["outcome"]["outcome"] == "selected").then(|| result["outcome"]["optionId"].as_str().unwrap_or_default().to_string());
-                cb(chosen);
+                cb(chosen, &result);
             }),
         );
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": tool_call, "options": options}}));

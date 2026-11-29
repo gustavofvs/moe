@@ -451,17 +451,26 @@ impl Translate {
         let name = req["tool_name"].as_str().unwrap_or_default().to_string();
         let input = req["input"].clone();
         let allow = json!({"behavior": "allow", "updatedInput": input});
-        if self.always.lock().unwrap().contains(&name) {
+        // AskUserQuestion is answered, never allowed blindly: "always" would hand Claude empty answers.
+        let ask = name == "AskUserQuestion";
+        if !ask && self.always.lock().unwrap().contains(&name) {
             tracing::debug!(tool = %name, "allowed for the session");
             write_line(&me.stdin, &json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": allow}}));
             return;
         }
-        let tool_call = json!({"toolCallId": req["tool_use_id"].as_str().unwrap_or(&name), "title": tool_title(&name, &input), "kind": tool_kind(&name), "rawInput": input});
+        let mut tool_call = json!({"toolCallId": req["tool_use_id"].as_str().unwrap_or(&name), "title": tool_title(&name, &input), "kind": tool_kind(&name), "rawInput": input});
+        let options = if ask {
+            tool_call["_meta"] = json!({"moe": {"questions": input["questions"]}});
+            json!([{"optionId": "allow", "name": "Answer", "kind": "allow_once"}, {"optionId": "reject", "name": "Skip", "kind": "reject_once"}])
+        } else {
+            permission_options()
+        };
         let weak = Arc::downgrade(me);
         let always = self.always.clone();
-        self.acp.ask_permission(&self.sid, tool_call, permission_options(), move |choice| {
+        self.acp.ask_permission(&self.sid, tool_call, options, move |choice, result| {
             let Some(me) = weak.upgrade() else { return };
             let response = match choice.as_deref() {
+                Some("allow") if ask => ask_answer(&input, &result["_meta"]["moe"]["answers"]),
                 Some("allow") => allow,
                 Some("always") => {
                     always.lock().unwrap().insert(name.clone());
@@ -475,9 +484,27 @@ impl Translate {
     }
 }
 
+/// `AskUserQuestion`'s permission answer: the input plus the user's answers, or a deny when none came.
+fn ask_answer(input: &Value, answers: &Value) -> Value {
+    if !answers.is_object() {
+        return json!({"behavior": "deny", "message": "The user did not answer in Moe."});
+    }
+    let mut updated = input.clone();
+    updated["answers"] = answers.clone();
+    json!({"behavior": "allow", "updatedInput": updated})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_user_question_carries_answers() {
+        let input = json!({"questions": [{"question": "Q?"}]});
+        let r = ask_answer(&input, &json!({"Q?": "yes"}));
+        assert_eq!((r["behavior"].as_str(), r["updatedInput"]["answers"]["Q?"].as_str(), r["updatedInput"]["questions"][0]["question"].as_str()), (Some("allow"), Some("yes"), Some("Q?")));
+        assert_eq!(ask_answer(&input, &Value::Null)["behavior"], "deny");
+    }
 
     #[test]
     fn maps_tools() {
