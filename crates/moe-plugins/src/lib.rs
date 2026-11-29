@@ -14,8 +14,10 @@
 //! | \`read-text\`, \`exists\` | \`read:<path prefix>\` |
 //! | \`open\` | \`open:<path prefix>\` |
 //! | \`register-mcp\`, \`call-mcp\` | \`mcp:<command prefix>\` |
+//! | \`exec.run\` | \`exec:<command prefix>\` (absolute path; no shell, 120 s, 1 MB per stream) |
 //! | \`board.*\` and the \`card-moved\` event | \`board\` |
 
+mod exec;
 mod mcp;
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
-use wasmtime::{Cache, CacheConfig, Config, Engine, Store};
+use wasmtime::{Cache, CacheConfig, Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 mod bindings {
@@ -155,6 +157,8 @@ struct State {
     /// Moe's database, opened on the first `board` call.
     db_path: PathBuf,
     db: Option<moe_db::Db>,
+    /// Epoch ticks spent inside `exec.run` this event; handed back to the event's budget.
+    exec_ticks: u64,
 }
 
 impl WasiView for State {
@@ -220,7 +224,7 @@ impl State {
     }
 }
 
-use bindings::moe::plugin::{app, board as board_if, fs, log, mcp as mcp_if, types, ui};
+use bindings::moe::plugin::{app, board as board_if, exec as exec_if, fs, log, mcp as mcp_if, types, ui};
 
 fn wit_card(c: moe_db::Card) -> board_if::Card {
     board_if::Card { id: c.id, project: c.project, title: c.title, spec: c.spec, lane: c.lane, urgent: c.urgent, branch: c.branch, external_id: c.external_id, note: c.note }
@@ -387,6 +391,29 @@ impl mcp_if::Host for State {
     }
 }
 
+impl exec_if::Host for State {
+    fn run(&mut self, command: String, args: Vec<String>, cwd: Option<String>) -> std::result::Result<exec_if::Output, String> {
+        let command = expand(&command);
+        // Exact paths only: "exec:~/.cargo/bin/deploy" must not grant ".../deploy-other" or a PATH lookup.
+        let granted = Path::new(&command).is_absolute()
+            && !command.split('/').any(|c| c == "..")
+            && self.perms.iter().filter_map(|p| p.strip_prefix("exec:")).map(expand).any(|pre| command == pre || command.strip_prefix(pre.trim_end_matches('/')).is_some_and(|r| r.starts_with('/')));
+        if !granted {
+            return Err(self.deny("exec.run", &format!("exec:{command}")));
+        }
+        let cwd = cwd.map_or_else(home, |c| PathBuf::from(expand(&c)));
+        let start = Instant::now();
+        let out = exec::run(&command, &args, &cwd);
+        let took = start.elapsed();
+        self.exec_ticks += u64::try_from(took.as_millis() / 100).unwrap_or(u64::MAX) + 1;
+        match &out {
+            Ok(o) => tracing::info!(plugin = %self.name, %command, ?args, code = o.code, ms = took.as_millis(), "plugin exec"),
+            Err(e) => tracing::warn!(plugin = %self.name, %command, ?args, error = %e, ms = took.as_millis(), "plugin exec failed"),
+        }
+        out
+    }
+}
+
 struct Live {
     m: Manifest,
     store: Store<State>,
@@ -416,9 +443,14 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
     bindings::Plugin::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s)?;
     // Empty WASI: nothing inherited, no preopens, no network.
     let wasi = WasiCtxBuilder::new().allow_tcp(false).allow_udp(false).allow_ip_name_lookup(false).build();
-    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None };
+    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None, exec_ticks: 0 };
     let mut store = Store::new(engine, state);
     store.set_epoch_deadline(EPOCH_BUDGET);
+    // Time blocked in exec.run (up to 120 s) does not count against the event's budget.
+    store.epoch_deadline_callback(|mut cx| match std::mem::take(&mut cx.data_mut().exec_ticks) {
+        0 => Err(wasmtime::Trap::Interrupt.into()),
+        ticks => Ok(UpdateDeadline::Continue(ticks)),
+    });
     let plugin = bindings::Plugin::instantiate(&mut store, &component, &linker)?;
     Ok(Live { m: m.clone(), store, plugin })
 }
@@ -432,6 +464,7 @@ fn dispatch(l: &mut Live, event: &wit::Event) {
         return;
     }
     l.store.set_epoch_deadline(EPOCH_BUDGET);
+    l.store.data_mut().exec_ticks = 0;
     if let Err(e) = l.plugin.moe_plugin_handler().call_on_event(&mut l.store, event) {
         tracing::error!(plugin = %l.m.name, error = %e, "plugin event failed");
     }
@@ -641,7 +674,7 @@ mod tests {
     use super::*;
 
     fn state(perms: &[&str]) -> State {
-        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None }
+        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None, exec_ticks: 0 }
     }
 
     #[test]
@@ -658,6 +691,21 @@ mod tests {
         let band = wit_ui::Band { chips: vec![], buttons: vec![], metrics: vec![wit_ui::Metric { label: "a".into(), value: "1".into(), sub: None }], notice: None };
         assert!(ui::Host::set_band(&mut u, "b".into(), Some(band)).is_ok());
         assert_eq!(u.shared.lock().unwrap().bands.len(), 1);
+    }
+
+    #[test]
+    fn exec_needs_an_exact_path_grant() {
+        let mut denied = state(&["ui", "mcp:/bin/echo"]);
+        assert!(exec_if::Host::run(&mut denied, "/bin/echo".into(), vec![], None).unwrap_err().contains("exec:/bin/echo"));
+        let mut s = state(&["exec:/bin/echo"]);
+        for bad in ["/bin/echoes", "echo", "/bin/echo/../sh", "/bin/sh"] {
+            assert!(exec_if::Host::run(&mut s, bad.into(), vec![], None).is_err(), "{bad}");
+        }
+        let out = exec_if::Host::run(&mut s, "/bin/echo".into(), vec!["a b".into(), "$HOME".into()], Some("/tmp".into())).unwrap();
+        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (0, "a b $HOME\n", ""), "argv, no shell");
+        let mut f = state(&["exec:/usr/bin/false"]);
+        assert_eq!(exec_if::Host::run(&mut f, "/usr/bin/false".into(), vec![], None).unwrap().code, 1);
+        assert!(s.exec_ticks > 0);
     }
 
     #[test]

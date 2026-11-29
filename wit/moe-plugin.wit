@@ -148,6 +148,23 @@ interface mcp {
     call: func(command: string, args: list<string>, tool: string, arguments-json: string) -> result<string, string>;
 }
 
+/// Runs a program outside the sandbox. Permission: "exec:<command prefix>" ("~/" allowed),
+/// an exact path such as "exec:~/.cargo/bin/deploy", never a bare name or a shell: the
+/// permission is as strong as the program it names.
+interface exec {
+    record output {
+        /// Exit code; -1 when killed by a signal.
+        code: s32,
+        stdout: string,
+        stderr: string,
+    }
+
+    /// Runs `command` (an absolute path, "~/" expanded) with `args` as its argv, no shell,
+    /// in `cwd` or the user's home. Killed after 120 s; each stream is cut at 1 MB.
+    /// Err only when it could not run; a non-zero exit is an `ok` with that code.
+    run: func(command: string, args: list<string>, cwd: option<string>) -> result<output, string>;
+}
+
 /// Moe's kanban (the cards of crates/moe-db). Permission: "board".
 interface board {
     record card {
@@ -199,6 +216,7 @@ world plugin {
     import ui;
     import fs;
     import mcp;
+    import exec;
     import board;
     export handler;
 }

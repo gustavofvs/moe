@@ -4,6 +4,7 @@
   "workspaces": [
     "sdk",
     "backboard",
+    "deploy",
     "stats-band"
   ],
   "scripts": {
