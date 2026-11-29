@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use gpui::Context;
 use moe_acp::AgentKind;
+use moe_core::Item;
 use moe_db::{Card, NewCard};
 use serde_json::{Value, json};
 
@@ -249,10 +250,18 @@ impl Moe {
             s.level = moe_core::Level::Off;
         }
         tracing::info!(id, project = %project.display(), "orchestrator started");
-        self.send_system(id, coordinator_prompt(&project, &board_now), "orchestrator", cx);
-        if let Some(r) = request {
-            // Queued behind the instructions: the agent reads them first.
-            self.send_user(id, r.to_string(), vec![], cx);
+        let instructions = coordinator_prompt(&project, &board_now);
+        match request {
+            // One message: the instructions ride ahead of the user's request (two prompts in
+            // a row would start two turns); the transcript shows both, the request as a bubble.
+            Some(r) => {
+                if let Some(s) = self.session_mut(id) {
+                    s.t.items.push(Item::User { text: instructions.clone(), images: vec![], at: moe_db::now() as u64, system: Some("orchestrator".into()) });
+                    s.preamble = Some(instructions);
+                }
+                self.send_user(id, r.to_string(), vec![], cx);
+            }
+            None => self.send_system(id, instructions, "orchestrator", cx),
         }
         // create_session selects the new session; stay where the user was.
         self.current = current;

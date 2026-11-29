@@ -57,6 +57,9 @@ pub struct Session {
     pub worktree: Option<PathBuf>,
     /// Last agent output line applied (holder journal sequence), for reattaching.
     pub last_seq: u64,
+    /// Sent ahead of the next user message, not shown in its bubble (a coordinator's
+    /// instructions when it starts from the user's request).
+    pub preamble: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +153,7 @@ impl Session {
             card_id: None,
             worktree: None,
             last_seq: 0,
+            preamble: None,
         }
     }
 

@@ -811,6 +811,10 @@ impl Moe {
 
 ---
 {text}", fork_preamble(s)) } else { text.clone() };
+        let sent = match s.preamble.take() {
+            Some(pre) => format!("{pre}\n\n---\n\n{sent}"),
+            None => sent,
+        };
         if !sent.is_empty() {
             blocks.insert(0, json!({"type": "text", "text": sent}));
         }
