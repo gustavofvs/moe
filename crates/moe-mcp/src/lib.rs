@@ -224,16 +224,27 @@ pub fn serve_stdio() -> Result<()> {
 }
 
 fn forward(path: &Path, conn: &mut Option<(UnixStream, BufReader<UnixStream>)>, req: &Value) -> Result<Value> {
+    // A connection from before a Moe restart fails on write (EPIPE): the request never left, so
+    // one retry on a fresh connection is safe. A failed read is not retried (it may have run).
+    if send(path, conn, req).is_err() {
+        *conn = None;
+        send(path, conn, req)?;
+    }
+    let (_, r) = conn.as_mut().expect("sent above");
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn send(path: &Path, conn: &mut Option<(UnixStream, BufReader<UnixStream>)>, req: &Value) -> Result<()> {
     if conn.is_none() {
         let s = UnixStream::connect(path).map_err(|source| McpError::Socket { path: path.into(), source })?;
         let r = BufReader::new(s.try_clone()?);
         *conn = Some((s, r));
     }
-    let (w, r) = conn.as_mut().expect("connected above");
+    let (w, _) = conn.as_mut().expect("connected above");
     writeln!(w, "{req}")?;
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    Ok(serde_json::from_str(&line)?)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -256,6 +267,26 @@ mod tests {
         let err = forward(&path, &mut conn, &json!({"tool": "x", "args": {}})).unwrap();
         assert_eq!(err["err"], "nope");
         assert!(tools().as_array().unwrap().iter().any(|t| t["name"] == "start_session"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_connection_from_before_a_restart_reconnects() {
+        let path = std::env::temp_dir().join(format!("moe-test-restart-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // The old Moe: accepts the connection, then goes away.
+        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut conn = None;
+        send(&path, &mut conn, &json!({})).unwrap();
+        drop(old.accept().unwrap());
+        drop(old);
+        std::fs::remove_file(&path).unwrap();
+        listen(&path, |_, reply| {
+            let _ = reply.send(Ok("new moe".into()));
+        })
+        .unwrap();
+        let ok = forward(&path, &mut conn, &json!({"tool": "list_sessions", "args": {}})).unwrap();
+        assert_eq!(ok["ok"], "new moe");
         let _ = std::fs::remove_file(&path);
     }
 }
