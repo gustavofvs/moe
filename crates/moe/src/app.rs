@@ -1265,6 +1265,7 @@ impl Moe {
                     c.cancel(acp);
                 }
                 stop_agent(s);
+                crate::store::delete(&s.key);
                 self.sessions.retain(|s| s.id != id);
                 if self.current == Some(id) {
                     self.current = None;
