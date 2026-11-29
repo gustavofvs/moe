@@ -214,6 +214,28 @@ pub struct Transcript {
     /// The agent's plugin band (Claude Code mods' AbovePrompt tree); redrawn live, not saved.
     #[serde(skip)]
     pub above_prompt: Option<Value>,
+    /// The agent's MCP servers and their state (Claude's mcp_status), for Conectores.
+    #[serde(default)]
+    pub mcp: Vec<McpServer>,
+    /// What fills the context window, by category (Claude's get_context_usage).
+    #[serde(default)]
+    pub context: Option<ContextUsage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    /// connected, needs-auth, failed, pending, disabled
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub total: u64,
+    pub max: u64,
+    /// (name, tokens, kind: used | deferred | buffer | free)
+    pub categories: Vec<(String, u64, String)>,
 }
 
 fn block_text(b: &Value) -> Option<String> {
@@ -393,6 +415,20 @@ impl Transcript {
                 }
                 if let Some(r) = u["_meta"]["moe"]["resume"].as_str() {
                     self.resume = Some(r.to_string());
+                }
+                if let Some(list) = u["_meta"]["moe"]["mcp"].as_array() {
+                    self.mcp = list
+                        .iter()
+                        .map(|m| McpServer { name: m["name"].as_str().unwrap_or_default().into(), status: m["status"].as_str().unwrap_or_default().into(), error: m["error"].as_str().map(str::to_string) })
+                        .collect();
+                }
+                let c = &u["_meta"]["moe"]["context"];
+                if c.is_object() {
+                    self.context = Some(ContextUsage {
+                        total: c["total"].as_u64().unwrap_or(0),
+                        max: c["max"].as_u64().unwrap_or(0),
+                        categories: c["categories"].as_array().into_iter().flatten().map(|x| (x["name"].as_str().unwrap_or_default().to_string(), x["tokens"].as_u64().unwrap_or(0), x["kind"].as_str().unwrap_or("used").to_string())).collect(),
+                    });
                 }
             }
             other => tracing::debug!(update = other, "ignored session update"),

@@ -88,6 +88,11 @@ impl I18n {
         self.fmt(id, None)
     }
 
+    /// The message, or `fallback` when there is none (text that comes from an agent).
+    pub fn t_or(&self, id: &str, fallback: &str) -> String {
+        if self.bundle.has_message(id) { self.fmt(id, None) } else { fallback.to_string() }
+    }
+
     /// The message with arguments: `i.ta("worked-for", &[("secs", 12.into())])`.
     pub fn ta(&self, id: &str, args: &[(&str, FluentValue)]) -> String {
         let mut a = FluentArgs::new();

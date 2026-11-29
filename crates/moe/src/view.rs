@@ -33,6 +33,10 @@ const INSPECTOR_W: f32 = 320.;
 const ARTIFACT_W: f32 = 480.;
 const BAR_H: f32 = 44.;
 const ROW_H: f32 = 32.;
+/// Keys in `Moe::open` for the inspector's expandable sections (never a transcript index).
+const CTX_KEY: usize = usize::MAX - 1;
+const MCP_KEY: usize = usize::MAX - 2;
+const MCP_MORE_KEY: usize = usize::MAX - 3;
 
 fn eid(name: &'static str, n: u64) -> ElementId {
     ElementId::NamedInteger(name.into(), n)
@@ -704,7 +708,10 @@ impl Moe {
         let cost = u.cost.as_ref().map(|(a, c)| if c == "USD" { format!("{}{a:.2}", '$') } else { format!("{a:.2} {c}") });
         let home = std::env::var("HOME").unwrap_or_default();
         let parent = s.cwd.parent().map(|p| p.display().to_string().replace(&home, "~")).unwrap_or_default();
-        let connectors = self.plugins.mcp_servers().len() + 1;
+        let connectors = if s.t.mcp.is_empty() { self.plugins.mcp_servers().len() + 1 } else { s.t.mcp.len() };
+        let attention = s.t.mcp.iter().filter(|m| matches!(m.status.as_str(), "failed" | "needs-auth")).count();
+        let sid = s.id;
+        let (ctx_open, mcp_open) = (self.open.contains(&(sid, CTX_KEY)), self.open.contains(&(sid, MCP_KEY)));
         let changes = self.git_changes.get(&s.cwd).copied();
         let label_row = |t: String| h_flex().h(z(ROW_H)).text_size(z(15.)).text_color(p.text).child(t);
         let content = v_flex()
@@ -723,12 +730,15 @@ impl Moe {
             .child(div().h(z(1.)).my(z(10.)).bg(p.line))
             .child(
                 h_flex()
+                    .id("insp-ctx")
                     .h(z(36.))
                     .px(z(4.))
                     .gap(z(10.))
                     .text_size(z(15.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, CTX_KEY, cx)))
                     .child(i.t("context-title"))
-                    .child(icon(bx!("chevron-right"), 14., p.subtle))
+                    .child(icon(if ctx_open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
                     .child(div().flex_1())
                     .child(div().text_color(p.muted).child(if u.ctx_size > 0 { format!("{:.0}%", ctx_pct * 100.) } else { "—".into() }))
                     .child(div().w(z(36.)).h(z(8.)).rounded_full().bg(p.fill).child(div().h_full().rounded_full().min_w(z(8.)).w(relative(ctx_pct)).bg(ctx_color))),
@@ -748,18 +758,23 @@ impl Moe {
                             .join(" · "),
                     ),
             )
+            .when(ctx_open, |d| d.child(self.context_breakdown(s, &p)))
             .child(div().h(z(1.)).my(z(10.)).bg(p.line))
             .child(
                 h_flex()
+                    .id("insp-mcp")
                     .h(z(36.))
                     .px(z(4.))
                     .gap(z(10.))
                     .text_size(z(15.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, MCP_KEY, cx)))
                     .child(i.t("connectors"))
-                    .child(icon(bx!("chevron-right"), 14., p.subtle))
+                    .child(icon(if mcp_open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
                     .child(div().flex_1())
-                    .child(div().text_color(p.muted).child(i.ta("connectors-n", &[("n", connectors.into())]))),
+                    .child(div().text_color(if attention > 0 { p.amber } else { p.muted }).child(if attention > 0 { i.ta("connectors-attention", &[("n", attention.into())]) } else { i.ta("connectors-n", &[("n", connectors.into())]) })),
             )
+            .when(mcp_open, |d| d.child(self.connectors_list(s, &p, cx)))
             .when_some(changes, |d, (add, del, n)| {
                 d.child(div().h(z(1.)).my(z(10.)).bg(p.line)).child(label_row(i.t("changes"))).child(
                     h_flex()
@@ -897,6 +912,108 @@ impl Moe {
     }
 
     // ---- chat ------------------------------------------------------------
+
+    /// Contexto, expanded: what fills the window, by category (Claude's /context).
+    fn context_breakdown(&self, s: &Session, p: &Pal) -> AnyElement {
+        let i = &self.i18n;
+        let p = *p;
+        let Some(c) = &s.t.context else {
+            return div().px(z(4.)).pb(z(6.)).text_size(z(13.)).text_color(p.subtle).child(i.t("ctx-after-turn")).into_any_element();
+        };
+        let max = c.max.max(1) as f64;
+        let color = |name: &str| match name {
+            "Messages" => p.acc,
+            "MCP tools" => gpui::hsla(0.06, 0.75, 0.55, 1.),
+            "System tools" => p.green,
+            "Skills" => p.amber,
+            _ => p.subtle,
+        };
+        let mut bar = h_flex().w_full().h(z(6.)).rounded_full().bg(p.fill).overflow_hidden();
+        for (name, tokens, kind) in &c.categories {
+            if kind == "used" && *tokens > 0 {
+                bar = bar.child(div().h_full().w(relative((*tokens as f64 / max) as f32)).bg(color(name)));
+            }
+        }
+        let mut rows = v_flex().gap(z(4.)).pt(z(8.));
+        for (name, tokens, kind) in &c.categories {
+            let pct = if kind == "deferred" { "—".to_string() } else { format!("{:.1}%", *tokens as f64 / max * 100.) };
+            rows = rows.child(
+                h_flex()
+                    .gap(z(8.))
+                    .text_size(z(13.))
+                    .child(div().size(z(9.)).rounded(z(2.)).flex_none().bg(if kind == "free" { p.fill } else { color(name) }))
+                    .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(i.t_or(&format!("ctx-{}", name.to_lowercase().replace([' ', '(', ')'], "-").trim_end_matches('-')), name)))
+                    .child(div().text_color(p.subtle).child(tokens_text(*tokens)))
+                    .child(div().w(z(44.)).text_right().text_color(p.subtle).child(pct)),
+            );
+        }
+        v_flex()
+            .px(z(4.))
+            .pb(z(6.))
+            .gap(z(6.))
+            .child(h_flex().text_size(z(13.)).child(div().flex_1().text_color(p.text).child(i.ta("ctx-used", &[("pct", format!("{:.0}", c.total as f64 / max * 100.).into())]))).child(div().text_color(p.subtle).child(format!("{} / {}", tokens_text(c.total), tokens_text(c.max)))))
+            .child(bar)
+            .child(rows)
+            .into_any_element()
+    }
+
+    /// Conectores, expanded: the agent's MCP servers with their state.
+    fn connectors_list(&self, s: &Session, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        let i = &self.i18n;
+        let p = *p;
+        let sid = s.id;
+        let servers: Vec<moe_core::McpServer> = if s.t.mcp.is_empty() {
+            let mut v: Vec<moe_core::McpServer> = self.plugins.mcp_servers().iter().filter_map(|m| m["name"].as_str()).map(|n| moe_core::McpServer { name: n.into(), status: "pending".into(), error: None }).collect();
+            v.push(moe_core::McpServer { name: "moe".into(), status: "pending".into(), error: None });
+            v
+        } else {
+            s.t.mcp.clone()
+        };
+        let more = self.open.contains(&(sid, MCP_MORE_KEY));
+        let n = servers.len();
+        let mut list = v_flex().gap(z(2.)).pb(z(4.));
+        for m in servers.iter().take(if more { usize::MAX } else { 6 }) {
+            // "plugin:linear:linear" → "linear"
+            let name = m.name.rsplit(':').next().unwrap_or(&m.name).to_string();
+            let (dot, label) = match m.status.as_str() {
+                "connected" => (p.green, String::new()),
+                "needs-auth" => (p.amber, i.t("mcp-needs-auth")),
+                "failed" => (p.red, i.t("mcp-failed")),
+                "disabled" => (p.subtle, i.t("mcp-disabled")),
+                _ => (p.subtle, i.t("mcp-pending")),
+            };
+            let err = m.error.clone();
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("mcp-{}", m.name)))
+                    .h(z(30.))
+                    .px(z(4.))
+                    .gap(z(10.))
+                    .rounded(z(6.))
+                    .text_size(z(14.))
+                    .child(div().size(z(20.)).rounded(z(5.)).bg(p.fill).flex().items_center().justify_center().text_size(z(11.)).text_color(p.muted).child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .when(!label.is_empty(), |d| d.child(div().text_size(z(12.)).text_color(dot).child(label)))
+                    .child(div().size(z(6.)).rounded_full().bg(dot))
+                    .when_some(err, |d, e| d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(e.clone()).build(window, cx))),
+            );
+        }
+        if n > 6 {
+            list = list.child(
+                div()
+                    .id("mcp-more")
+                    .px(z(4.))
+                    .py(z(4.))
+                    .text_size(z(13.))
+                    .text_color(p.subtle)
+                    .cursor_pointer()
+                    .hover(move |st| st.text_color(p.text))
+                    .child(i.t(if more { "show-less" } else { "show-more" }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, MCP_MORE_KEY, cx))),
+            );
+        }
+        list.into_any_element()
+    }
 
     /// The orchestrator's welcome: what it does, the board at a glance, ways to start.
     fn orchestrator_empty(&self, project: PathBuf, p: &Pal, cx: &mut Context<Self>) -> AnyElement {

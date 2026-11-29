@@ -35,6 +35,14 @@ fn ask_ui(w: &Mutex<ChildStdin>) {
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-ui-render-{}", next_id()), "request": req}));
 }
 
+/// Asks Claude Code for its MCP servers' state and what fills the context window
+/// (Claude Desktop's mcp_status and get_context_usage); answered as control_responses.
+fn ask_status(w: &Mutex<ChildStdin>) {
+    let n = next_id();
+    write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-mcp-{n}"), "request": {"subtype": "mcp_status"}}));
+    write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-ctx-{n}"), "request": {"subtype": "get_context_usage"}}));
+}
+
 fn next_id() -> u64 {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -114,6 +122,7 @@ impl Claude {
             },
         );
         ask_ui(&me.stdin);
+        ask_status(&me.stdin);
         Ok(me)
     }
 }
@@ -386,12 +395,31 @@ impl Translate {
                     done(Ok(json!({"stopReason": stop, "usage": {"inputTokens": input, "outputTokens": output, "totalTokens": input + output}})));
                 }
                 ask_ui(&me.stdin);
+                ask_status(&me.stdin);
             }
             "control_request" => self.control(me, v),
             "system" if v["subtype"] == "ui_invalidate" => ask_ui(&me.stdin),
             "control_response" => {
                 let r = &v["response"];
                 let rid = r["request_id"].as_str().unwrap_or_default();
+                if rid.starts_with("moe-st-mcp") && r["subtype"] == "success" {
+                    // Names and state only: configs carry secrets (headers, tokens).
+                    let list: Vec<Value> = r["response"]["mcpServers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|m| json!({"name": m["name"], "status": m["status"], "error": m["error"]}))
+                        .collect();
+                    tracing::debug!(servers = list.len(), "claude mcp status");
+                    self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"mcp": list}}}));
+                    return;
+                }
+                if rid.starts_with("moe-st-ctx") && r["subtype"] == "success" {
+                    let c = &r["response"];
+                    let cats: Vec<Value> = c["categories"].as_array().into_iter().flatten().map(|x| json!({"name": x["name"], "tokens": x["tokens"], "kind": x["kind"]})).collect();
+                    self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"context": {"total": c["totalTokens"], "max": c["maxTokens"], "categories": cats}}}}));
+                    return;
+                }
                 if !rid.starts_with("moe-ui-") {
                     return;
                 }
