@@ -4,10 +4,13 @@
 //! oneshots on its own executor. Updates are handed over as raw JSON; parsing them
 //! into chat items is moe-core's job.
 
+pub mod hold;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -28,6 +31,10 @@ pub enum AcpError {
     Rpc { code: i64, message: String },
     #[error("unexpected reply: {0}")]
     Protocol(&'static str),
+    #[error("agent holder: {0}")]
+    Hold(String),
+    #[error("holder socket: {0}")]
+    Socket(#[from] std::io::Error),
 }
 
 pub type Result<T, E = AcpError> = std::result::Result<T, E>;
@@ -94,16 +101,66 @@ pub enum Event {
     Exited(String),
     /// `session/load` finished: updates before this were history being replayed.
     Loaded,
+    /// A response to a request id this client never sent (e.g. the `session/prompt`
+    /// result of a turn that ended while Moe was away).
+    Orphan(Value),
 }
 
 type Reply = oneshot::Receiver<Result<Value>>;
 type Pending = Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>;
 
 pub struct Client {
-    stdin: Mutex<ChildStdin>,
-    child: Mutex<Child>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    /// The agent process when this client owns it; None when attached to a holder.
+    child: Mutex<Option<Child>>,
+    sock: Option<UnixStream>,
     next: AtomicU64,
+    seq: AtomicU64,
     pending: Pending,
+}
+
+/// First request id of a client attached to a holder: microseconds since the epoch
+/// (stays below 2^53, so JS agents keep it exact), so ids never repeat across restarts of Moe.
+fn id_base() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_micros() as u64)
+}
+
+/// Collects the tail (last ~4 KB) of a pipe on its own thread.
+pub(crate) fn tail_collector(mut stderr: impl Read + Send + 'static) -> Arc<Mutex<String>> {
+    let tail = Arc::new(Mutex::new(String::new()));
+    let tail_w = tail.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let mut t = tail_w.lock().unwrap();
+            t.push_str(&String::from_utf8_lossy(&buf[..n]));
+            let len = t.len();
+            if len > 4000 {
+                let cut = t.char_indices().map(|(i, _)| i).find(|&i| i >= len - 4000).unwrap_or(0);
+                t.drain(..cut);
+            }
+        }
+    });
+    tail
+}
+
+/// Starts the agent process with piped stdio and the usual PATH.
+pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path) -> Result<Child> {
+    let exe = which(bin).ok_or_else(|| AcpError::NotFound(bin.to_string()))?;
+    let child = Command::new(exe)
+        .args(args)
+        .current_dir(cwd)
+        .env("PATH", search_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| AcpError::Spawn { bin: bin.to_string(), source })?;
+    tracing::info!(bin = %bin, ?args, cwd = %cwd.display(), "agent process started");
+    Ok(child)
 }
 
 /// Apps opened from Finder get a minimal PATH; add the usual install places so
@@ -149,69 +206,60 @@ impl Client {
         Self::spawn_command(&bin, &args, cwd, events)
     }
 
+    fn new(writer: Box<dyn Write + Send>, child: Option<Child>, sock: Option<UnixStream>, first_id: u64, seq: u64) -> Arc<Self> {
+        Arc::new(Client { writer: Mutex::new(writer), child: Mutex::new(child), sock, next: AtomicU64::new(first_id), seq: AtomicU64::new(seq), pending: Mutex::new(HashMap::new()) })
+    }
+
     /// Starts any ACP agent program.
     pub fn spawn_command(bin: &str, args: &[String], cwd: &Path, events: mpsc::UnboundedSender<Event>) -> Result<Arc<Self>> {
-        let path = search_path();
-        let exe = which(bin).ok_or_else(|| AcpError::NotFound(bin.to_string()))?;
-        let mut child = Command::new(exe)
-            .args(args)
-            .current_dir(cwd)
-            .env("PATH", path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|source| AcpError::Spawn { bin: bin.to_string(), source })?;
-        tracing::info!(bin = %bin, ?args, cwd = %cwd.display(), "agent process started");
+        let mut child = start_child(bin, args, cwd)?;
         let stdin = child.stdin.take().ok_or(AcpError::Pipe("stdin"))?;
         let stdout = child.stdout.take().ok_or(AcpError::Pipe("stdout"))?;
-        let mut stderr = child.stderr.take().ok_or(AcpError::Pipe("stderr"))?;
-        let client = Arc::new(Client { stdin: Mutex::new(stdin), child: Mutex::new(child), next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()) });
-
-        let tail = Arc::new(Mutex::new(String::new()));
-        let tail_w = tail.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let mut t = tail_w.lock().unwrap();
-                t.push_str(&String::from_utf8_lossy(&buf[..n]));
-                let len = t.len();
-                if len > 4000 {
-                    let cut = t.char_indices().map(|(i, _)| i).find(|&i| i >= len - 4000).unwrap_or(0);
-                    t.drain(..cut);
-                }
-            }
-        });
-
+        let stderr = child.stderr.take().ok_or(AcpError::Pipe("stderr"))?;
+        let client = Self::new(Box::new(stdin), Some(child), None, 1, 0);
+        let tail = tail_collector(stderr);
         let weak = Arc::downgrade(&client);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
-                    tracing::debug!(%line, "non-JSON line from agent");
-                    continue;
-                };
-                if !dispatch(&weak, &events, msg) {
-                    break;
-                }
-            }
-            if let Some(c) = weak.upgrade() {
-                for (_, tx) in c.pending.lock().unwrap().drain() {
-                    let _ = tx.send(Err(AcpError::Exited));
-                }
-            }
+            pump(&weak, &events, BufReader::new(stdout), false);
             let tail = tail.lock().unwrap().trim().to_string();
-            tracing::info!(stderr_tail = %tail.lines().last().unwrap_or_default(), "agent exited");
-            let _ = events.unbounded_send(Event::Exited(tail));
+            finish(&weak, &events, tail);
         });
         Ok(client)
     }
 
+    /// Connects to a holder (see [`hold`]) and gets every agent line after `from_seq`
+    /// replayed, then the live ones. Pass the last [`Client::seq`] you persisted (0 for all).
+    pub fn attach(sock: &Path, from_seq: u64) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Event>)> {
+        let stream = UnixStream::connect(sock)?;
+        let mut writer = stream.try_clone()?;
+        writeln!(writer, "{}", json!({"moe_hold": "attach", "from": from_seq}))?;
+        let client = Self::new(Box::new(writer), None, Some(stream.try_clone()?), id_base(), from_seq);
+        let (tx, rx) = mpsc::unbounded();
+        let weak = Arc::downgrade(&client);
+        tracing::info!(sock = %sock.display(), from_seq, "attached to holder");
+        std::thread::spawn(move || {
+            let tail = pump(&weak, &tx, BufReader::new(stream), true).unwrap_or_default();
+            finish(&weak, &tx, tail);
+        });
+        Ok((client, rx))
+    }
+
+    /// Sequence of the last agent line delivered as an [`Event`]; persist it and pass it to [`Client::attach`].
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
+    /// Ends the agent process (dropping an attached client leaves it running).
+    pub fn terminate(&self) {
+        if self.sock.is_some() {
+            self.send(&json!({"moe_hold": "kill"}));
+        } else if let Some(c) = self.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+    }
+
     fn send(&self, v: &Value) {
-        let mut w = self.stdin.lock().unwrap();
+        let mut w = self.writer.lock().unwrap();
         let _ = writeln!(w, "{v}");
         let _ = w.flush();
     }
@@ -266,6 +314,52 @@ pub fn flat(r: std::result::Result<Result<Value>, oneshot::Canceled>) -> Result<
     r.map_err(|_| AcpError::Exited)?
 }
 
+/// Reads agent lines until the stream ends, dispatching each. `framed` lines come from a
+/// holder (`{"seq", "line"}` or `{"exit"}`); returns the exit notice text if one arrived.
+fn pump(weak: &Weak<Client>, events: &mpsc::UnboundedSender<Event>, reader: impl BufRead, framed: bool) -> Option<String> {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let (seq, raw) = if framed {
+            let Ok(env) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(t) = env["exit"].as_str() {
+                return Some(t.to_string());
+            }
+            (env["seq"].as_u64(), env["line"].as_str().unwrap_or_default().to_string())
+        } else {
+            (None, line)
+        };
+        let Some(client) = weak.upgrade() else { break };
+        let open = match serde_json::from_str::<Value>(raw.trim()) {
+            Ok(msg) => dispatch(weak, events, msg),
+            Err(_) => {
+                tracing::debug!(line = %raw, "non-JSON line from agent");
+                true
+            }
+        };
+        match seq {
+            Some(s) => client.seq.store(s, Ordering::Relaxed),
+            None => {
+                client.seq.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !open {
+            break;
+        }
+    }
+    None
+}
+
+/// The agent is gone: fail what is pending and tell the app.
+fn finish(weak: &Weak<Client>, events: &mpsc::UnboundedSender<Event>, tail: String) {
+    if let Some(c) = weak.upgrade() {
+        for (_, tx) in c.pending.lock().unwrap().drain() {
+            let _ = tx.send(Err(AcpError::Exited));
+        }
+    }
+    tracing::info!(stderr_tail = %tail.lines().last().unwrap_or_default(), "agent exited");
+    let _ = events.unbounded_send(Event::Exited(tail));
+}
+
 /// Routes one message from the agent. Returns false when nobody listens anymore.
 fn dispatch(weak: &Weak<Client>, events: &mpsc::UnboundedSender<Event>, msg: Value) -> bool {
     let Some(client) = weak.upgrade() else { return false };
@@ -281,13 +375,14 @@ fn dispatch(weak: &Weak<Client>, events: &mpsc::UnboundedSender<Event>, msg: Val
         }
         (Some(_), None) => true,
         (None, Some(id)) => {
-            if let Some(tx) = id.as_u64().and_then(|id| client.pending.lock().unwrap().remove(&id)) {
-                let r = match msg.get("error") {
-                    Some(e) => Err(AcpError::Rpc { code: e["code"].as_i64().unwrap_or(0), message: error_text(e) }),
-                    None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                let _ = tx.send(r);
-            }
+            let Some(tx) = id.as_u64().and_then(|id| client.pending.lock().unwrap().remove(&id)) else {
+                return events.unbounded_send(Event::Orphan(msg)).is_ok();
+            };
+            let r = match msg.get("error") {
+                Some(e) => Err(AcpError::Rpc { code: e["code"].as_i64().unwrap_or(0), message: error_text(e) }),
+                None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            let _ = tx.send(r);
             true
         }
         (None, None) => true,
@@ -305,7 +400,12 @@ fn error_text(e: &Value) -> String {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.child.lock().unwrap().kill();
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+        if let Some(s) = &self.sock {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -328,6 +428,25 @@ mod tests {
             assert!(!a.command().0.is_empty());
             assert_eq!(AgentKind::from_code(a.code()), Some(a));
         }
+    }
+
+    #[test]
+    fn id_base_is_time_based_and_js_safe() {
+        let (a, b) = (id_base(), id_base());
+        assert!(a > 1_000_000_000_000_000 && a < (1 << 53) && b >= a);
+    }
+
+    #[test]
+    fn unknown_response_ids_become_orphans() {
+        let c = Client::new(Box::new(std::io::sink()), None, None, 5, 0);
+        let (tx, mut rx) = mpsc::unbounded();
+        let mut mine = c.request("ping", json!({}));
+        let weak = Arc::downgrade(&c);
+        assert!(dispatch(&weak, &tx, json!({"id": 5, "result": {"ok": 1}})));
+        assert_eq!(futures::executor::block_on(&mut mine).unwrap().unwrap()["ok"], 1);
+        assert!(rx.try_recv().is_err(), "a known id is not an orphan");
+        assert!(dispatch(&weak, &tx, json!({"id": 99, "result": {"stopReason": "end_turn"}})));
+        assert!(matches!(rx.try_recv(), Ok(Event::Orphan(v)) if v["id"] == 99));
     }
 
     #[test]
