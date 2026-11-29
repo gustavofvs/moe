@@ -352,6 +352,57 @@ fn tool_call(v: &Value, b: &Value) -> Value {
     call
 }
 
+/// Claude Desktop's task status (events.js `F`): killed/cancelled stop, blocked fails, the rest completes.
+fn task_status(s: &str) -> &'static str {
+    match s {
+        "running" => "running",
+        "failed" | "blocked" => "failed",
+        "stopped" | "killed" | "cancelled" => "stopped",
+        _ => "completed",
+    }
+}
+
+/// A background-task `system` message → Moe's `_meta.moe` (`task`, or `tasks` for the live
+/// list). None for anything else and for what Claude Desktop hides: spawned sessions,
+/// ambient and skip_transcript tasks.
+fn task_meta(v: &Value, at: u64) -> Option<Value> {
+    let sub = v["subtype"].as_str()?;
+    if sub == "background_tasks_changed" {
+        let live: Vec<Value> = v["tasks"]
+            .as_array()?
+            .iter()
+            .filter(|t| t["ambient"] != true && t["task_type"] != "spawned_session")
+            .map(|t| json!({"id": t["task_id"], "kind": t["task_type"], "title": t["description"], "parent": t["parent_task_id"]}))
+            .collect();
+        return Some(json!({"tasks": live, "at": at}));
+    }
+    let event = match sub {
+        "task_started" => "started",
+        "task_progress" => "progress",
+        "task_notification" => "done",
+        "task_updated" => "updated",
+        _ => return None,
+    };
+    if v["task_type"] == "spawned_session" || v["ambient"] == true || v["skip_transcript"] == true {
+        return None;
+    }
+    let mut t = json!({"event": event, "id": v["task_id"].as_str()?});
+    let status = if event == "updated" { &v["patch"]["status"] } else { &v["status"] };
+    for (k, x) in [("kind", &v["task_type"]), ("title", &v["description"]), ("parent", &v["parent_task_id"]), ("summary", &v["summary"]), ("outputFile", &v["output_file"]), ("durationMs", &v["usage"]["duration_ms"])] {
+        if !x.is_null() {
+            t[k] = x.clone();
+        }
+    }
+    if let Some(s) = status.as_str() {
+        t["status"] = json!(task_status(s));
+    }
+    Some(json!({"task": t, "at": at}))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Tool result content (string or blocks) → ACP tool content.
 pub(crate) fn result_content(c: &Value) -> Vec<Value> {
     match c {
@@ -478,12 +529,24 @@ impl Translate {
                     tracing::info!(pending = t.steers.len(), "turn ended before a steer was read; waiting for its turn");
                 } else if let Some(done) = t.done.take() {
                     done(Ok(json!({"stopReason": stop, "usage": {"inputTokens": input, "outputTokens": output, "totalTokens": input + output}})));
+                } else {
+                    // No prompt of Moe's: the end of work a background task woke.
+                    self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"awake": false, "at": now_ms()}}}));
                 }
                 ask_ui(&me.stdin);
                 ask_status(&me.stdin);
             }
             "control_request" => self.control(me, v),
             "system" if v["subtype"] == "ui_invalidate" => ask_ui(&me.stdin),
+            "system" if let Some(mut m) = task_meta(v, now_ms()) => {
+                // A task that ends with no prompt running wakes the CLI into a turn of its own
+                // (card #28): shown as working until that turn's prompt-less `result`.
+                if m["task"]["event"] == "done" && m["task"]["status"] != "running" && me.turn.lock().unwrap().done.is_none() {
+                    tracing::info!(task = %m["task"]["id"], "background task ended between turns; claude wakes on its own");
+                    m["awake"] = json!(true);
+                }
+                self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": m}}));
+            }
             "control_response" => {
                 let r = &v["response"];
                 let rid = r["request_id"].as_str().unwrap_or_default();
@@ -613,6 +676,29 @@ mod tests {
         t.cancelled = true;
         assert!(!t.waits_for_steer());
         assert!(t.steers.is_empty());
+    }
+
+    #[test]
+    fn reads_background_task_events() {
+        let started = json!({"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "tu", "description": "npm test", "task_type": "local_bash", "uuid": "u", "session_id": "s"});
+        assert_eq!(task_meta(&started, 7), Some(json!({"at": 7, "task": {"event": "started", "id": "b1", "kind": "local_bash", "title": "npm test"}})));
+        let progress = json!({"type": "system", "subtype": "task_progress", "task_id": "a1", "description": "Explore", "usage": {"total_tokens": 9, "tool_uses": 2, "duration_ms": 1500}, "summary": "reading"});
+        assert_eq!(task_meta(&progress, 8).unwrap()["task"], json!({"event": "progress", "id": "a1", "title": "Explore", "summary": "reading", "durationMs": 1500}));
+        let done = json!({"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed", "output_file": "/tmp/o", "summary": "ok"});
+        assert_eq!(task_meta(&done, 9).unwrap()["task"], json!({"event": "done", "id": "b1", "status": "completed", "outputFile": "/tmp/o", "summary": "ok"}));
+        let killed = json!({"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "killed"}});
+        assert_eq!(task_meta(&killed, 9).unwrap()["task"], json!({"event": "updated", "id": "b1", "status": "stopped"}));
+        let live = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "w1", "task_type": "local_workflow", "description": "Review", "parent_task_id": null},
+            {"task_id": "h", "task_type": "local_agent", "description": "hidden", "ambient": true},
+        ]});
+        assert_eq!(task_meta(&live, 10), Some(json!({"at": 10, "tasks": [{"id": "w1", "kind": "local_workflow", "title": "Review", "parent": null}]})));
+        // What Claude Desktop hides, and what isn't a task event.
+        for hidden in [json!({"subtype": "task_started", "task_id": "x", "task_type": "spawned_session"}), json!({"subtype": "task_notification", "task_id": "x", "ambient": true}), json!({"subtype": "task_progress", "task_id": "x", "skip_transcript": true}), json!({"subtype": "task_started"}), json!({"subtype": "init"})] {
+            assert_eq!(task_meta(&hidden, 0), None, "{hidden}");
+        }
+        let st: Vec<&str> = ["running", "completed", "failed", "stopped", "killed", "cancelled", "blocked", "pending"].map(task_status).to_vec();
+        assert_eq!(st, ["running", "completed", "failed", "stopped", "stopped", "stopped", "failed", "completed"]);
     }
 
     #[test]
