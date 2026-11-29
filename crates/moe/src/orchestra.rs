@@ -167,6 +167,8 @@ For every demand:
 6. Verify: workers move their card to validating; Moe runs the project's gates itself and moves the card to ready or back to building. Read a worker's diff before trusting its report.
 7. Integrate: integrate(card) merges ready cards one at a time and runs the gates on the whole.
 
+You own the board: the user never adds cards, they ask you, and you turn requests into cards with board_add (one card per separable piece; none for a question you can just answer). Keep each card's title a short imperative.
+
 Rails Moe enforces: at most {wip} workers at once; workers cannot spawn workers; a worker that goes silent loses its card (lease) and it returns to the inbox; anything that needs a human goes to needs_you with one clear question.
 
 Tools (Moe's sessions MCP): board_list, board_add, board_move, board_decide, spawn_worker, integrate, plus get_session/send_message to talk to workers.
@@ -229,13 +231,13 @@ impl Moe {
             self.select(id, cx);
             return id;
         }
-        let id = self.spawn_coordinator(project, cx);
+        let id = self.spawn_coordinator(project, None, cx);
         self.select(id, cx);
         id
     }
 
     /// Creates the project's coordinator without leaving the current view.
-    fn spawn_coordinator(&mut self, project: PathBuf, cx: &mut Context<Self>) -> u64 {
+    fn spawn_coordinator(&mut self, project: PathBuf, request: Option<&str>, cx: &mut Context<Self>) -> u64 {
         let (current, board) = (self.current, self.board.clone());
         let board_now = cards_json(&Self::board_cards(&project), &self.sessions);
         let id = self.create_session(self.agent, project.clone(), None, cx);
@@ -248,6 +250,10 @@ impl Moe {
         }
         tracing::info!(id, project = %project.display(), "orchestrator started");
         self.send_system(id, coordinator_prompt(&project, &board_now), "orchestrator", cx);
+        if let Some(r) = request {
+            // Queued behind the instructions: the agent reads them first.
+            self.send_user(id, r.to_string(), vec![], cx);
+        }
         // create_session selects the new session; stay where the user was.
         self.current = current;
         self.board = board;
@@ -282,24 +288,25 @@ impl Moe {
         self.send_system(cid, text, "note", cx);
     }
 
-    /// A demand from the board UI (a leading "!" marks it urgent).
-    pub fn add_demand(&mut self, project: &Path, text: &str, cx: &mut Context<Self>) {
+    /// What the user asks on the board goes to the orchestrator, never straight onto the
+    /// board: it knows the project better and decides the cards (board_add). A leading "!"
+    /// marks it urgent; a busy orchestrator gets it as soon as its turn ends, urgent first.
+    pub fn ask_orchestrator(&mut self, project: &Path, text: &str, cx: &mut Context<Self>) {
         let urgent = text.starts_with('!');
-        let title = text.trim_start_matches('!').trim();
-        if title.is_empty() {
+        let ask = text.trim_start_matches('!').trim();
+        if ask.is_empty() {
             return;
         }
-        let new = NewCard { project: project_key(project), title: title.into(), urgent, ..Default::default() };
-        if let Some(id) = store::with("add card", |db| db.add_card(&new)) {
-            // Like Orchestrator.inc: telling the board what you want is enough; the
-            // orchestrator starts on its own (its first brief already lists this card).
-            if self.coordinator(project).is_some() {
-                self.notify_coordinator(project, format!("new demand #{id}: {title}"), urgent, cx);
-            } else {
-                self.spawn_coordinator(project.to_path_buf(), cx);
+        let msg = if urgent { format!("URGENT: {ask}") } else { ask.to_string() };
+        tracing::info!(project = %project.display(), urgent, "request for the orchestrator");
+        match self.coordinator(project) {
+            None => {
+                self.spawn_coordinator(project.to_path_buf(), Some(&msg), cx);
             }
-            self.board_changed(cx);
+            Some(cid) if self.sessions.iter().any(|s| s.id == cid && !s.running && !s.connecting) => self.send_user(cid, msg, vec![], cx),
+            Some(_) => self.notify_coordinator(project, format!("the user asks: {ask}"), urgent, cx),
         }
+        self.board_changed(cx);
     }
 
     /// After any card change: repaint and let plugins (Backboard) sync.

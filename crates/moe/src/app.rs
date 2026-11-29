@@ -133,7 +133,7 @@ impl Moe {
                 {
                     let text = input.read(cx).value().to_string();
                     input.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.add_demand(&project, &text, cx);
+                    this.ask_orchestrator(&project, &text, cx);
                 }
             }),
         ];
