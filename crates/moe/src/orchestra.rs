@@ -73,6 +73,12 @@ fn worktree_dir(project: &Path, card: i64) -> PathBuf {
     moe_db::data_dir().join("worktrees").join(format!("{name}-{h:08x}")).join(format!("card-{card}"))
 }
 
+/// A folder inside Moe's worker worktrees root: it belongs to its origin project, so it is never
+/// a project of its own nor gets an orchestrator. The user's own git worktrees live elsewhere.
+pub fn is_worker_worktree(p: &Path) -> bool {
+    p.starts_with(moe_db::data_dir().join("worktrees"))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
@@ -346,14 +352,18 @@ impl Moe {
     }
 
     /// Switches the orchestrator on for a project (or opens its coordinator).
-    pub fn start_orchestrator(&mut self, project: PathBuf, cx: &mut Context<Self>) -> u64 {
+    pub fn start_orchestrator(&mut self, project: PathBuf, cx: &mut Context<Self>) -> Option<u64> {
+        if is_worker_worktree(&project) {
+            tracing::warn!(project = %project.display(), "no orchestrator for a worker's worktree");
+            return None;
+        }
         if let Some(id) = self.coordinator(&project) {
             self.select(id, cx);
-            return id;
+            return Some(id);
         }
         let id = self.spawn_coordinator(project, None, cx);
         self.select(id, cx);
-        id
+        Some(id)
     }
 
     /// Creates the project's coordinator without leaving the current view.
@@ -914,5 +924,15 @@ mod tests {
         assert!(a.ends_with("card-3"));
         assert!(!a.starts_with("/x/moe"));
         assert_ne!(a, worktree_dir(Path::new("/y/moe"), 3));
+    }
+
+    #[test]
+    fn only_folders_in_the_worktrees_root_are_worker_worktrees() {
+        assert!(is_worker_worktree(&worktree_dir(Path::new("/x/moe"), 2)));
+        assert!(is_worker_worktree(&worktree_dir(Path::new("/x/moe"), 2).join("crates")));
+        assert!(!is_worker_worktree(Path::new("/Users/me/git/moe")));
+        // The user's own git worktree, and a look-alike name next to the root.
+        assert!(!is_worker_worktree(Path::new("/Users/me/git/moe-wt/card-2")));
+        assert!(!is_worker_worktree(&moe_db::data_dir().join("worktrees-old/card-2")));
     }
 }

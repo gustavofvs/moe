@@ -296,9 +296,9 @@ impl Moe {
         .save();
     }
 
-    /// Adds a project folder (no-op when known) and remembers it.
+    /// Adds a project folder (no-op when known, or a worker's worktree) and remembers it.
     pub fn add_project(&mut self, p: PathBuf) {
-        if !self.projects.contains(&p) {
+        if !self.projects.contains(&p) && !crate::orchestra::is_worker_worktree(&p) {
             tracing::info!(project = %p.display(), "project added");
             self.projects.push(p);
             self.save_settings();
@@ -983,7 +983,8 @@ impl Moe {
     pub fn create_session(&mut self, agent: AgentKind, cwd: PathBuf, parent: Option<u64>, cx: &mut Context<Self>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        // Worktrees are listed under their project, not as projects of their own.
+        // The user's worktrees are listed under their project, not as projects of their own
+        // (add_project already skips workers' worktrees, which `worktrees` may not know yet).
         let in_worktree = self.worktrees.values().flatten().any(|w| w.path == cwd);
         if !in_worktree {
             self.add_project(cwd.clone());
