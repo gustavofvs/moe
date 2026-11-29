@@ -468,7 +468,44 @@ impl Moe {
                         .child(if busy { glyph_n("orch-row-glyph", n as u64, p.acc).into_any_element() } else { icon(bx!("sitemap"), 15., if coord.is_some() { p.muted } else { p.subtle }).into_any_element() })
                         .child(div().flex_1().min_w_0().truncate().text_color(if coord.is_some() { p.text } else { p.muted }).child(i.t("orchestrator")))
                         .when_some(coord.map(|c| c.last_activity), |d, t| d.child(div().text_size(z(12.)).text_color(p.subtle).child(ago(t))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_board(pc.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_board(pc.clone(), cx)))
+                        .context_menu({
+                            let (entity, proj) = (cx.entity(), proj.clone());
+                            let limit = crate::orchestra::wip_limit(&proj);
+                            let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"));
+                            let running = coord.is_some();
+                            move |menu, window, cx| {
+                                let (e1, p1) = (entity.clone(), proj.clone());
+                                let sub = PopupMenu::build(window, cx, move |mut m, _, _| {
+                                    for n in 1..=6_i64 {
+                                        let (e, p) = (e1.clone(), p1.clone());
+                                        m = m.item(PopupMenuItem::new(n.to_string()).checked(n == limit).on_click(move |_, _, cx| {
+                                            crate::orchestra::set_wip_limit(&p, n);
+                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                        }));
+                                    }
+                                    m
+                                });
+                                let (e2, p2, e3, p3, e4, p4) = (entity.clone(), proj.clone(), entity.clone(), proj.clone(), entity.clone(), proj.clone());
+                                menu.item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
+                                    .item(PopupMenuItem::new(tr.1.clone()).disabled(!running).on_click(move |_, _, cx| {
+                                        e2.update(cx, |m, cx| {
+                                            m.start_orchestrator(p2.clone(), cx);
+                                        });
+                                    }))
+                                    .item(PopupMenuItem::submenu(tr.0.clone(), sub))
+                                    .separator()
+                                    .item(PopupMenuItem::new(tr.2.clone()).on_click(move |_, _, cx| {
+                                        e3.update(cx, |m, cx| {
+                                            if running {
+                                                m.stop_orchestrator(&p3, cx);
+                                            } else {
+                                                m.start_orchestrator(p3.clone(), cx);
+                                            }
+                                        });
+                                    }))
+                            }
+                        }),
                 );
                 if let Some(c) = coord {
                     for w in self.sessions.iter().filter(|w| w.parent == Some(c.id) && !w.archived) {

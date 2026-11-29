@@ -11,7 +11,6 @@ use moe_db::{Card, LANES};
 
 use crate::app::Moe;
 use crate::bx;
-use crate::orchestra::WIP_LIMIT;
 use crate::theme::{Pal, z};
 
 /// A card being dragged to another lane, and its drag preview.
@@ -61,7 +60,7 @@ impl Moe {
         let header = h_flex()
             .gap(z(12.))
             .child(div().text_size(z(22.)).font_weight(FontWeight::SEMIBOLD).child(name))
-            .child(div().text_size(z(13.)).text_color(p.subtle).child(i.ta("board-wip", &[("n", wip.into()), ("max", WIP_LIMIT.into())])))
+            .child(div().text_size(z(13.)).text_color(p.subtle).child(i.ta("board-wip", &[("n", wip.into()), ("max", crate::orchestra::wip_limit(project).into())])))
             .child(div().flex_1());
         let status = h_flex()
             .id("orch-status")

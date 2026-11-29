@@ -239,3 +239,5 @@ proj-branch = Trocar de branch
 proj-remove = Remover da lista
 branch-switched = Agora em { $branch }
 orchestrator = Orquestrador
+orch-wip = Workers ao mesmo tempo
+orch-stop = Desligar orquestrador

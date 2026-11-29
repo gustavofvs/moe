@@ -20,7 +20,18 @@ use serde_json::{Value, json};
 use crate::app::Moe;
 use crate::store;
 
+/// Workers at once when the project has no limit of its own.
 pub const WIP_LIMIT: i64 = 3;
+
+/// The project's worker limit (right-click the Orquestrador row), from the database.
+pub fn wip_limit(project: &Path) -> i64 {
+    store::with("wip limit", |db| db.setting(&format!("wip:{}", project_key(project)))).flatten().and_then(|v| v.parse().ok()).filter(|n| (1..=10).contains(n)).unwrap_or(WIP_LIMIT)
+}
+
+pub fn set_wip_limit(project: &Path, n: i64) {
+    tracing::info!(project = %project.display(), n, "worker limit set");
+    store::with("wip limit", |db| db.set_setting(&format!("wip:{}", project_key(project)), &n.to_string()));
+}
 pub const LEASE: Duration = Duration::from_secs(30 * 60);
 
 pub fn project_key(p: &Path) -> String {
@@ -155,6 +166,7 @@ pub fn cards_json(cards: &[Card], sessions: &[crate::session::Session]) -> Value
 }
 
 pub fn coordinator_prompt(project: &Path, board: &Value) -> String {
+    let wip = wip_limit(project);
     format!(
         "You are Moe's orchestrator for the project at {path}. Your job is to get the demands on this project's kanban to done, with the fewest wasted moves. \
 Moe's kanban lives in SQLite and is the source of truth: what a worker says counts only once the board shows it.
@@ -178,7 +190,6 @@ Moe writes to you with lines starting with [moe] when a demand arrives, a card m
 The board now:
 {board}",
         path = project.display(),
-        wip = WIP_LIMIT,
         board = serde_json::to_string_pretty(board).unwrap_or_default()
     )
 }
@@ -268,6 +279,22 @@ impl Moe {
         self.board = board;
         cx.notify();
         id
+    }
+
+    /// Switches the orchestrator off: its session is stopped and archived; workers already
+    /// running keep their cards until they finish.
+    pub fn stop_orchestrator(&mut self, project: &Path, cx: &mut Context<Self>) {
+        let Some(cid) = self.coordinator(project) else { return };
+        if let Some(s) = self.session_mut(cid) {
+            if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
+                c.cancel(a);
+            }
+            s.archived = true;
+        }
+        self.coord_queue.remove(&cid);
+        self.save(cid);
+        tracing::info!(project = %project.display(), cid, "orchestrator stopped");
+        self.board_changed(cx);
     }
 
     /// Tells the project's coordinator something; queued while it works, urgent first.
@@ -387,7 +414,7 @@ impl Moe {
             "board_list" => {
                 let cards = Self::board_cards(&project);
                 let wip = store::with("wip", |db| db.wip(&project_key(&project))).unwrap_or(0);
-                Ok(serde_json::to_string_pretty(&json!({"project": project, "wip": wip, "wip_limit": WIP_LIMIT, "cards": cards_json(&cards, &self.sessions)})).unwrap_or_default())
+                Ok(serde_json::to_string_pretty(&json!({"project": project, "wip": wip, "wip_limit": wip_limit(&project), "cards": cards_json(&cards, &self.sessions)})).unwrap_or_default())
             }
             "board_add" => {
                 let title = a["title"].as_str().ok_or("title is required")?;
@@ -432,8 +459,9 @@ impl Moe {
                 let brief = a["brief"].as_str().or(a["prompt"].as_str()).ok_or("brief is required")?.to_string();
                 let key = project_key(&project);
                 let wip = store::with("wip", |db| db.wip(&key)).unwrap_or(0);
-                if wip >= WIP_LIMIT {
-                    return Err(format!("WIP limit reached ({wip}/{WIP_LIMIT} workers busy). Wait for one to finish, or do it yourself."));
+                let limit = wip_limit(&project);
+                if wip >= limit {
+                    return Err(format!("WIP limit reached ({wip}/{limit} workers busy). Wait for one to finish, or do it yourself."));
                 }
                 let card = store::with("card", |db| db.card(id)).ok_or("no such card")?;
                 if card.session_key.as_ref().is_some_and(|k| self.sessions.iter().any(|s| &s.key == k && (s.running || s.connecting))) {
