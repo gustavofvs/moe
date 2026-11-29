@@ -19,6 +19,10 @@ worked-for = Worked for { $secs }
 steps = { $done }/{ $total } steps
 tool-done = finished
 tool-failed = failed
+# An MCP tool row, as Claude says it; label is "server: tool".
+mcp-used = Used { $label }
+mcp-using = Using { $label }
+mcp-failed = Failed to use { $label }
 plan = Plan
 ask-next = Next
 ask-submit = Submit
