@@ -208,7 +208,7 @@ pub fn serve(kind: &str) -> Result<()> {
                     None => acp.reply(&id, Err(format!("unknown session {sid}"))),
                 }
             }
-            // Moe extension (ADR 0012): a message for the turn in progress.
+            // Moe extension: a message for the turn in progress.
             ("_moe/steer", Some(id)) => {
                 let sid = p["sessionId"].as_str().unwrap_or_default();
                 match sessions.get(sid) {
