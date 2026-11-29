@@ -13,9 +13,9 @@ plugins/
 ## Write one
 
 ```sh
-npx moe-plugin new my-plugin     # scaffolds plugins/my-plugin
-cd my-plugin && npm run build     # check types, bundle, componentize → dist/plugin.wasm
-npm run install-plugin            # copies it to ~/Library/Application Support/Moe/plugins/my-plugin
+bunx moe-plugin new my-plugin    # scaffolds plugins/my-plugin
+cd my-plugin && bun run build     # check types, bundle, componentize → dist/plugin.wasm
+bun run install-plugin            # copies it to ~/Library/Application Support/Moe/plugins/my-plugin
 ```
 
 ```ts

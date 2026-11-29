@@ -8,7 +8,7 @@
     "stats-band"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
-    "check": "npm run check --workspaces --if-present"
+    "build": "bun run --filter '*' build",
+    "check": "bun run --filter '*' check"
   }
 }

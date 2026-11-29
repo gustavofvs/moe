@@ -54,7 +54,7 @@ function build() {
 
 function install() {
   const m = manifest();
-  if (!existsSync("dist/plugin.wasm")) fail("build first (npm run build)");
+  if (!existsSync("dist/plugin.wasm")) fail("build first (bun run build)");
   const to = join(homedir(), "Library/Application Support/Moe/plugins", m.name);
   mkdirSync(to, { recursive: true });
   cpSync("dist/plugin.wasm", join(to, "plugin.wasm"));
@@ -71,7 +71,7 @@ function scaffold(name) {
     const p = join(name, f);
     writeFileSync(p, readFileSync(p, "utf8").replaceAll("__NAME__", name));
   }
-  console.log(`created ${name}/ — edit src/index.ts and plugin.json, then: cd ${name} && npm install && npm run build`);
+  console.log(`created ${name}/ — edit src/index.ts and plugin.json, then: cd ${name} && bun install && bun run build`);
 }
 
 switch (cmd) {

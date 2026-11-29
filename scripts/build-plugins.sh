@@ -3,10 +3,11 @@
 # where the app (and bundle.sh) pick them up as built-ins.
 set -e
 cd "$(dirname "$0")/../plugins"
-[ -d node_modules ] || npm install --no-audit --no-fund
+# bun links node_modules as APFS clones of its global cache: near-free per checkout.
+[ -d node_modules ] || bun install
 mkdir -p ../assets/plugins
 for p in backboard deploy stats-band; do
-  (cd "$p" && npx moe-plugin build)
+  (cd "$p" && bunx moe-plugin build)
   cp "$p/dist/plugin.wasm" "../assets/plugins/$p.wasm"
   cp "$p/plugin.json" "../assets/plugins/$p.json"
 done
