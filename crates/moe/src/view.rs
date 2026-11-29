@@ -911,7 +911,38 @@ impl Moe {
         let sid = s.id;
         let p = *p;
         match it {
-            Item::User { text, images, at } => {
+            Item::User { text, system: Some(kind), .. } => {
+                // Moe's own messages to the agent: one compact, expandable row.
+                let open = self.open.contains(&(sid, idx));
+                let label = match kind.as_str() {
+                    "orchestrator" => i.t("sys-orchestrator"),
+                    "worker" => i.t("sys-worker"),
+                    _ => text.lines().next().unwrap_or_default().trim_start_matches("[moe] ").to_string(),
+                };
+                let more = kind != "note" || text.lines().count() > 1;
+                v_flex()
+                    .w_full()
+                    .gap(z(6.))
+                    .child(
+                        h_flex()
+                            .id(eid("sys", k))
+                            .gap(z(8.))
+                            .min_w_0()
+                            .text_size(z(14.))
+                            .text_color(p.subtle)
+                            .when(more, |d| d.cursor_pointer().hover(move |st| st.text_color(p.muted)).on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx))))
+                            .child(icon(if kind == "note" { bx!("bolt-circle") } else { bx!("sitemap") }, 14., p.subtle))
+                            .child(div().min_w_0().truncate().child(label))
+                            .when(more, |d| d.child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 13., p.subtle))),
+                    )
+                    .child(reveal(
+                        eid("sysc", k),
+                        open && more,
+                        div().ml(z(22.)).pl(z(12.)).border_l_2().border_color(p.line).text_size(z(13.)).line_height(z(19.)).text_color(p.muted).child(TextView::markdown(eid("sysmd", k), text.clone()).selectable(true)),
+                    ))
+                    .into_any_element()
+            }
+            Item::User { text, images, at, .. } => {
                 let ago_text = (*at > 0).then(|| ago(std::time::UNIX_EPOCH + Duration::from_secs(*at)));
                 let copy_text = text.clone();
                 let act = |id: &'static str, ic: &'static str, tip: String| {
@@ -935,11 +966,13 @@ impl Moe {
                     .child(
                         v_flex()
                             .max_w(relative(0.85))
+                            .min_w_0()
                             .gap(z(8.))
                             .items_end()
                             .when(!images.is_empty(), |d| d.child(h_flex().gap(z(6.)).flex_wrap().justify_end().children(images.iter().map(|im| self.thumb(im, 200., &p)))))
                             .when(!text.is_empty(), |d| {
-                                d.child(div().px(z(16.)).py(z(12.)).rounded(z(14.)).bg(p.fill).text_size(z(15.)).line_height(z(22.)).child(TextView::markdown(eid("umd", k), text.clone()).selectable(true)))
+                                // max_w_full: a long message wraps inside the column instead of growing past it.
+                                d.child(div().max_w_full().min_w_0().px(z(16.)).py(z(12.)).rounded(z(14.)).bg(p.fill).text_size(z(15.)).line_height(z(22.)).child(TextView::markdown(eid("umd", k), text.clone()).selectable(true)))
                             }),
                     )
                     // Claude's footer under your message, on hover: time, fork, retry, edit, copy.
@@ -1828,6 +1861,10 @@ fn row_box() -> gpui::Div {
 }
 
 /// Claude Code's working glyph: ·✢✳✶✻✽ and back, 120 ms a frame.
+pub(crate) fn glyph(id: &'static str, color: Hsla) -> impl IntoElement {
+    thinking_glyph(ElementId::Name(id.into()), color)
+}
+
 fn thinking_glyph(id: ElementId, color: Hsla) -> impl IntoElement {
     const FRAMES: [&str; 10] = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
     div().w(z(14.)).flex().justify_center().text_color(color).font_weight(FontWeight::BOLD).with_animation(id, Animation::new(Duration::from_millis(1200)).repeat(), |el, v| {

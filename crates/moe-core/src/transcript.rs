@@ -161,6 +161,10 @@ pub enum Item {
         /// Unix seconds when sent (0 for replayed history).
         #[serde(default)]
         at: u64,
+        /// Sent by Moe, not typed: "orchestrator" (coordinator instructions), "worker" (a
+        /// card's brief) or "note" ([moe] updates). Shown as a compact row, not a bubble.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
     },
     Agent { text: String, images: Vec<Img> },
     Thought { text: String },
@@ -259,7 +263,7 @@ impl Transcript {
 
     pub fn push_user(&mut self, text: String, images: Vec<Img>) {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        self.items.push(Item::User { text, images, at });
+        self.items.push(Item::User { text, images, at, system: None });
     }
 
     /// Folds one `session/update` params object (`{sessionId, update}`).
@@ -293,7 +297,7 @@ impl Transcript {
                     t.push_str(&text);
                     images.extend(img);
                 } else {
-                    self.items.push(Item::User { text, images: img.into_iter().collect(), at: 0 });
+                    self.items.push(Item::User { text, images: img.into_iter().collect(), at: 0, system: None });
                 }
             }
             "tool_call" => {

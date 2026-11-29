@@ -120,7 +120,7 @@ impl Moe {
         let lang = s.lang.as_deref().and_then(Lang::from_code).unwrap_or_else(Lang::detect);
         let i18n = I18n::new(lang);
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(i18n.t("composer-placeholder")));
-        let board_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(i18n.t("board-add")));
+        let board_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(i18n.t("board-ask")));
         let subs = vec![
             cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = ev {
@@ -817,6 +817,19 @@ impl Moe {
         s.t.push_user(text, images);
         self.scroll.scroll_to_bottom();
         self.send_blocks(sid, blocks, cx);
+    }
+
+    /// A message Moe writes to an agent (instructions, briefs, [moe] notes): sent like a
+    /// user message, shown as a compact row of kind `kind`.
+    pub fn send_system(&mut self, sid: u64, text: String, kind: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let n = s.t.items.len();
+        self.send_user(sid, text, vec![], cx);
+        if let Some(s) = self.session_mut(sid)
+            && let Some(Item::User { system, .. }) = s.t.items.get_mut(n)
+        {
+            *system = Some(kind.to_string());
+        }
     }
 
     fn send_blocks(&mut self, sid: u64, blocks: Vec<Value>, cx: &mut Context<Self>) {

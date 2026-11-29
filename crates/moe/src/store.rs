@@ -156,6 +156,20 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
                 if !moe_acp::hold::alive(&s.key) {
                     t.items.retain(|it| !matches!(it, moe_core::Item::Permission(p) if p.answer.is_none()));
                 }
+                // Saved before Moe marked its own messages: recognize them by their opening.
+                for it in &mut t.items {
+                    if let moe_core::Item::User { text, system: system @ None, .. } = it {
+                        *system = if text.starts_with("You are Moe's orchestrator") {
+                            Some("orchestrator".into())
+                        } else if text.starts_with("You are a Moe worker") {
+                            Some("worker".into())
+                        } else if text.starts_with("[moe] ") {
+                            Some("note".into())
+                        } else {
+                            None
+                        };
+                    }
+                }
                 s.t = t;
             }
             Err(e) => tracing::warn!(key = %s.key, error = %e, "transcript unreadable; session kept without history"),

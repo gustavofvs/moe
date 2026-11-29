@@ -229,7 +229,15 @@ impl Moe {
             self.select(id, cx);
             return id;
         }
-        let board = cards_json(&Self::board_cards(&project), &self.sessions);
+        let id = self.spawn_coordinator(project, cx);
+        self.select(id, cx);
+        id
+    }
+
+    /// Creates the project's coordinator without leaving the current view.
+    fn spawn_coordinator(&mut self, project: PathBuf, cx: &mut Context<Self>) -> u64 {
+        let (current, board) = (self.current, self.board.clone());
+        let board_now = cards_json(&Self::board_cards(&project), &self.sessions);
         let id = self.create_session(self.agent, project.clone(), None, cx);
         let name = project.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let title = self.i18n.ta("orch-session", &[("name", name.into())]);
@@ -239,7 +247,11 @@ impl Moe {
             s.level = moe_core::Level::Off;
         }
         tracing::info!(id, project = %project.display(), "orchestrator started");
-        self.send_user(id, coordinator_prompt(&project, &board), vec![], cx);
+        self.send_system(id, coordinator_prompt(&project, &board_now), "orchestrator", cx);
+        // create_session selects the new session; stay where the user was.
+        self.current = current;
+        self.board = board;
+        cx.notify();
         id
     }
 
@@ -267,7 +279,7 @@ impl Moe {
         }
         tracing::info!(cid, n = notes.len(), "coordinator notified");
         let text = notes.into_iter().map(|n| format!("[moe] {n}")).collect::<Vec<_>>().join("\n");
-        self.send_user(cid, text, vec![], cx);
+        self.send_system(cid, text, "note", cx);
     }
 
     /// A demand from the board UI (a leading "!" marks it urgent).
@@ -279,7 +291,13 @@ impl Moe {
         }
         let new = NewCard { project: project_key(project), title: title.into(), urgent, ..Default::default() };
         if let Some(id) = store::with("add card", |db| db.add_card(&new)) {
-            self.notify_coordinator(project, format!("new demand #{id}: {title}"), urgent, cx);
+            // Like Orchestrator.inc: telling the board what you want is enough; the
+            // orchestrator starts on its own (its first brief already lists this card).
+            if self.coordinator(project).is_some() {
+                self.notify_coordinator(project, format!("new demand #{id}: {title}"), urgent, cx);
+            } else {
+                self.spawn_coordinator(project.to_path_buf(), cx);
+            }
             self.board_changed(cx);
         }
     }
@@ -338,7 +356,7 @@ impl Moe {
         if !ok
             && let Some(wid) = card.session_key.as_ref().and_then(|k| self.sessions.iter().find(|s| &s.key == k)).filter(|s| !s.running).map(|s| s.id)
         {
-            self.send_user(wid, format!("[moe] The gates failed on your branch. Fix it, then move the card to validating again (epoch {}).\n{}", card.lease_epoch, short(out, 3000)), vec![], cx);
+            self.send_system(wid, format!("[moe] The gates failed on your branch. Fix it, then move the card to validating again (epoch {}).\n{}", card.lease_epoch, short(out, 3000)), "note", cx);
         }
     }
 
@@ -418,7 +436,7 @@ impl Moe {
                     s.title = format!("#{id} {}", card.title);
                 }
                 let card = store::with("card", |db| db.card(id)).unwrap_or(card);
-                self.send_user(sid, worker_prompt(&card, &dir, &branch, epoch, &brief), vec![], cx);
+                self.send_system(sid, worker_prompt(&card, &dir, &branch, epoch, &brief), "worker", cx);
                 self.board_changed(cx);
                 tracing::info!(card = id, sid, %branch, epoch, "worker spawned");
                 Ok(json!({"session_id": sid.to_string(), "card": id, "branch": branch, "worktree": dir, "epoch": epoch}).to_string())
