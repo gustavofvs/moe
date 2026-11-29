@@ -103,6 +103,69 @@ fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, St
     Ok((dir, branch))
 }
 
+/// Starts a new worker's target as an APFS clone of the project's own (ADR 0011): copy-on-write,
+/// so it takes no space until rebuilt, and the dependencies come already compiled. The project's
+/// path crates get the same artifact hash in every checkout (ADR 0008), so their fingerprints are
+/// dropped and cargo rebuilds them from this worktree's sources. Blocking (a minute for a big
+/// target): run it off the UI thread.
+pub fn clone_target(project: &Path, dir: &Path) {
+    let (src, dst) = (project.join("target"), dir.join("target"));
+    if !dir.join("Cargo.toml").exists() || !src.is_dir() || dst.exists() {
+        return;
+    }
+    // Without the names the clone could hand this worktree another checkout's crates: skip it.
+    let Some(names) = path_packages(dir) else {
+        tracing::warn!(dir = %dir.display(), "target not cloned: cargo metadata failed; the worker builds from scratch");
+        return;
+    };
+    let started = std::time::Instant::now();
+    // -c clonefile (copy-on-write), -p keeps mtimes, which cargo's freshness checks read.
+    let ok = std::process::Command::new("/bin/cp").arg("-cRp").arg(&src).arg(&dst).status().is_ok_and(|s| s.success());
+    if !ok {
+        tracing::warn!(dir = %dir.display(), "target clone failed; the worker builds from scratch");
+        let _ = std::fs::remove_dir_all(&dst);
+        return;
+    }
+    let mut dropped = 0;
+    // target/<profile>/.fingerprint and target/<triple>/<profile>/.fingerprint
+    let profiles = std::fs::read_dir(&dst).into_iter().flatten().flatten().map(|e| e.path()).flat_map(|p| std::iter::once(p.clone()).chain(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path())));
+    for fp in profiles.map(|p| p.join(".fingerprint")).filter(|p| p.is_dir()) {
+        for e in std::fs::read_dir(&fp).into_iter().flatten().flatten() {
+            if is_unit_of(&e.file_name().to_string_lossy(), &names) && std::fs::remove_dir_all(e.path()).is_ok() {
+                dropped += 1;
+            }
+        }
+    }
+    tracing::info!(dir = %dir.display(), ms = started.elapsed().as_millis() as u64, dropped, "worker target cloned");
+}
+
+/// Names of the path packages of the cargo project in `dir`: its workspace members plus, workspace by
+/// workspace, the members of every path dependency's workspace (e.g. a sibling checkout). Offline and
+/// `--no-deps`, so nothing is downloaded; None if any of them fails.
+fn path_packages(dir: &Path) -> Option<Vec<String>> {
+    let (mut names, mut roots, mut todo) = (vec![], Vec::<PathBuf>::new(), vec![dir.to_path_buf()]);
+    while let Some(d) = todo.pop() {
+        if roots.iter().any(|r| d.starts_with(r)) {
+            continue;
+        }
+        let out = std::process::Command::new("/bin/zsh").arg("-lc").arg("cargo metadata --format-version 1 --no-deps --offline").current_dir(&d).output().ok().filter(|o| o.status.success())?;
+        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+        roots.push(PathBuf::from(v["workspace_root"].as_str()?));
+        for p in v["packages"].as_array()? {
+            names.extend(p["name"].as_str().map(str::to_string));
+            todo.extend(p["dependencies"].as_array().into_iter().flatten().filter_map(|d| d["path"].as_str()).map(PathBuf::from));
+        }
+    }
+    names.sort();
+    names.dedup();
+    Some(names)
+}
+
+/// A `.fingerprint` entry (`<package>-<16 hex>`) belongs to one of `names`.
+fn is_unit_of(entry: &str, names: &[String]) -> bool {
+    entry.rsplit_once('-').is_some_and(|(name, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && names.iter().any(|n| n == name))
+}
+
 /// The project's own checks, guessed from what it is built with.
 pub fn gates_cmd(dir: &Path) -> Option<String> {
     if dir.join("Cargo.toml").exists() {
@@ -224,7 +287,7 @@ The board now:
 
 fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str) -> String {
     let cargo = if dir.join("Cargo.toml").exists() && let Some(s) = sccache() {
-        format!("\n- Run cargo with RUSTC_WRAPPER={} so compiled crates are shared with the other checkouts. Never point CARGO_TARGET_DIR at another checkout's target: same-named crates overwrite each other there.", s.display())
+        format!("\n- Run cargo with RUSTC_WRAPPER={} so compiled crates are shared with the other checkouts. Your target/ started as a copy-on-write clone of the project's (ADR 0011): keep it, and never point CARGO_TARGET_DIR at another checkout's target: same-named crates overwrite each other there.", s.display())
     } else {
         String::new()
     };
@@ -562,7 +625,14 @@ impl Moe {
                     s.title = format!("#{id} {}", card.title);
                 }
                 let card = store::with("card", |db| db.card(id)).unwrap_or(card);
-                self.send_system(sid, worker_prompt(&card, &dir, &branch, epoch, &brief), "worker", cx);
+                let prompt = worker_prompt(&card, &dir, &branch, epoch, &brief);
+                // The brief goes out once the warm target is in place, so no cargo runs mid-clone.
+                let (proj, wdir) = (project.clone(), dir.clone());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().spawn(async move { clone_target(&proj, &wdir) }).await;
+                    let _ = this.update(cx, |this, cx| this.send_system(sid, prompt, "worker", cx));
+                })
+                .detach();
                 self.board_changed(cx);
                 tracing::info!(card = id, sid, %branch, epoch, "worker spawned");
                 Ok(json!({"session_id": sid.to_string(), "card": id, "branch": branch, "worktree": dir, "epoch": epoch}).to_string())
@@ -796,6 +866,16 @@ fn integrate_branch(project: &Path, branch: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fingerprint_entries_match_path_packages() {
+        let names = vec!["moe".to_string(), "moe-core".to_string()];
+        assert!(is_unit_of("moe-00a47b66e756ebd5", &names));
+        assert!(is_unit_of("moe-core-0b129a3137175bb3", &names));
+        assert!(!is_unit_of("moe-acp-0b129a3137175bb3", &names));
+        assert!(!is_unit_of("serde-0b129a3137175bb3", &names));
+        assert!(!is_unit_of("moe-core", &names));
+    }
     use super::*;
 
     #[test]
