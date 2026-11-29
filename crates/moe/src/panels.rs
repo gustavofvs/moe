@@ -217,17 +217,17 @@ impl Moe {
             Node::Stack { id, dir, children, .. } => {
                 let stack = *id;
                 let row = *dir == Dir::Row;
-                let mut el = if row { h_flex() } else { v_flex() }.size_full().min_w_0().min_h_0();
+                // The chat's colour shows between the pane cards (no band in the window's chrome colour).
+                let mut el = if row { h_flex() } else { v_flex() }.size_full().min_w_0().min_h_0().bg(p.content);
                 for (i, c) in children.iter().enumerate() {
                     if i > 0 {
-                        // The splitter between child i-1 and i (a hairline that grabs a few px).
+                        // The splitter between child i-1 and i: an invisible strip that grabs a few px
+                        // (the pane cards' outlines already mark the edge).
                         let handle = div()
                             .id(SharedString::from(format!("split-{stack}-{i}")))
                             .flex_none()
-                            .flex()
-                            .justify_center()
-                            .when(row, |d| d.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight).child(div().w(px(1.)).h_full().bg(p.line)))
-                            .when(!row, |d| d.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown).child(div().h(px(1.)).w_full().bg(p.line)))
+                            .when(row, |d| d.w(px(6.)).h_full().cursor(CursorStyle::ResizeLeftRight))
+                            .when(!row, |d| d.h(px(6.)).w_full().cursor(CursorStyle::ResizeUpDown))
                             .on_drag(SplitDrag { stack, index: i - 1 }, |d, _, _, cx| cx.new(|_| d.clone()));
                         el = el.child(handle);
                     }
@@ -268,10 +268,15 @@ impl Moe {
         let menu_entity = cx.entity();
         let open_now = self.layout_of(sid).panes();
         let items: Vec<(Pane, String, bool)> = Pane::MENU.iter().map(|q| (*q, self.i18n.t(pane_key(*q)), open_now.contains(q))).collect();
-        v_flex()
+        // A card, like Claude Desktop's tiles: 1px outline, rounded, content clipped, room around it.
+        let card = v_flex()
             .size_full()
             .min_w_0()
             .bg(p.content)
+            .rounded(z(12.))
+            .border_1()
+            .border_color(p.border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .h(z(36.))
@@ -318,8 +323,8 @@ impl Moe {
                 SharedString::from(format!("pane-in-{pane:?}-{}", self.panels.opened.get(&pane).copied().unwrap_or(0))),
                 gpui::Animation::new(Duration::from_millis(300)).with_easing(ease_out_quart),
                 |el, t| el.opacity(t).relative().left(px((1. - t) * 24.)),
-            )
-            .into_any_element()
+            );
+        div().size_full().min_w_0().min_h_0().p(z(6.)).child(card).into_any_element()
     }
 
     /// No pane chosen: the list, centered, with shortcuts (Claude's empty side pane).
@@ -677,7 +682,9 @@ impl Moe {
             )
             // The native WKWebView sits over this area. Its frame is set after the frame is
             // painted (cx.defer): moving a native view mid-paint re-enters GPUI.
-            .child(div().flex_1().min_h_0().child(gpui::canvas(
+            // shortcut: the native WKWebView ignores GPUI clipping, so it sits 4px inside the card
+            // to keep its square corners off the 12px rounded ones; round its layer if this shows.
+            .child(div().flex_1().min_h_0().px(px(4.)).pb(px(4.)).child(gpui::canvas(
                 move |b, _, _| b,
                 move |b, _, _, cx| {
                     if last.get() != b {
