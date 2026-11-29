@@ -7,6 +7,8 @@
 
 mod app;
 mod assets;
+mod board_view;
+mod orchestra;
 mod session;
 mod settings;
 mod settings_window;
@@ -41,6 +43,7 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
     vec![
         m("Moe".into(), vec![
             MenuItem::action(i.t("m-settings"), OpenSettings),
+            MenuItem::action(i.t("m-restart"), RestartMoe),
             MenuItem::separator(),
             MenuItem::action(i.t("m-hide"), Hide),
             MenuItem::action(i.t("m-hide-others"), HideOthers),
@@ -70,6 +73,7 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
             MenuItem::action(i.t("m-back"), GoBack),
             MenuItem::action(i.t("m-forward"), GoForward),
             MenuItem::separator(),
+            MenuItem::action(i.t("m-board"), OpenBoard),
             MenuItem::action(i.t("m-new"), NewSession),
         ]),
         m(i.t("m-view"), vec![
@@ -82,6 +86,31 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
         m(i.t("m-window"), vec![MenuItem::action(i.t("m-minimize"), Minimize), MenuItem::action(i.t("m-zoom"), Zoom)]),
         m(i.t("m-help"), vec![MenuItem::action(i.t("m-logs"), OpenLogs), MenuItem::action(i.t("m-plugins-dir"), OpenPluginsDir)]),
     ]
+}
+
+/// Relaunches Moe (after it rebuilt itself): a detached shell reopens the bundle once
+/// this process is gone. Agents survive because each runs under its own `moe hold`.
+pub fn restart(cx: &mut App) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    // …/Moe.app/Contents/MacOS/moe → …/Moe.app; outside a bundle, run the binary again.
+    let bundle = exe.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app")).map(std::path::Path::to_path_buf);
+    let cmd = match &bundle {
+        Some(b) => format!("sleep 1; /usr/bin/open -n {}", shell_quote(&b.display().to_string())),
+        None => format!("sleep 1; {} >/dev/null 2>&1 &", shell_quote(&exe.display().to_string())),
+    };
+    tracing::info!(%cmd, "restarting Moe");
+    let spawned = {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+    };
+    match spawned {
+        Ok(_) => cx.quit(),
+        Err(e) => tracing::error!(error = %e, "restart failed; Moe keeps running"),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn load_fonts(cx: &mut App) {
@@ -131,6 +160,7 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("alt-cmd-i", ToggleInspector, None),
             KeyBinding::new("cmd-[", GoBack, None),
+            KeyBinding::new("cmd-b", OpenBoard, None),
             KeyBinding::new("cmd-m", Minimize, None),
             KeyBinding::new("cmd-]", GoForward, None),
             KeyBinding::new("cmd-q", Quit, None),
@@ -143,6 +173,7 @@ fn main() -> Result<()> {
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &RestartMoe, cx| restart(cx));
         cx.on_action(|_: &OpenLogs, _| {
             let logs = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Moe/moe.log");
             let _ = std::process::Command::new("open").arg(logs).spawn();

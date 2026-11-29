@@ -49,6 +49,14 @@ pub struct Session {
     pub fork_context: bool,
     /// default, acceptEdits, plan, auto or bypassPermissions.
     pub perm_mode: String,
+    /// chat, coordinator (a project's orchestrator) or worker (holds a kanban card).
+    pub role: String,
+    /// The kanban card a worker holds.
+    pub card_id: Option<i64>,
+    /// A worker's own git worktree.
+    pub worktree: Option<PathBuf>,
+    /// Last agent output line applied (holder journal sequence), for reattaching.
+    pub last_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +146,10 @@ impl Session {
             replaying: false,
             fork_context: false,
             perm_mode: "default".into(),
+            role: "chat".into(),
+            card_id: None,
+            worktree: None,
+            last_seq: 0,
         }
     }
 

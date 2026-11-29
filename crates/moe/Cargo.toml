@@ -25,6 +25,7 @@ moe-i18n.workspace = true
 moe-mcp.workspace = true
 moe-adapters.workspace = true
 moe-plugins.workspace = true
+moe-db.workspace = true
 
 [lints]
 workspace = true

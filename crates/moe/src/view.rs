@@ -47,7 +47,7 @@ fn hash(s: &str) -> u64 {
     s.bytes().fold(1469598103934665603u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211))
 }
 
-fn icon(path: &'static str, size: f32, color: Hsla) -> gpui::Svg {
+pub(crate) fn icon(path: &'static str, size: f32, color: Hsla) -> gpui::Svg {
     svg().path(path).size(z(size)).flex_none().text_color(color)
 }
 
@@ -388,6 +388,18 @@ impl Moe {
                     .hover(move |st| st.bg(p.hover))
                     .child(project_icon(proj, &p))
                     .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child({
+                        let pc = proj.clone();
+                        div()
+                            .id(eid("proj-board", n as u64))
+                            .invisible()
+                            .group_hover("proj", |st| st.visible())
+                            .child(icon(bx!("columns"), 15., p.muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_board(pc.clone(), cx);
+                            }))
+                    })
                     .child(
                         div()
                             .id(eid("proj-new", n as u64))
@@ -2007,7 +2019,11 @@ impl Render for Moe {
         for im in self.attachments.clone() {
             self.texture(&im);
         }
-        let chat = self.chat(&p, cx);
+        let board = self.board.clone();
+        let chat = match &board {
+            Some(project) => self.board_view(project, &p, cx),
+            None => self.chat(&p, cx),
+        };
         let booting = self.booting;
         v_flex()
             .relative()
@@ -2025,6 +2041,10 @@ impl Render for Moe {
             .on_action(cx.listener(|this, _: &CopyLast, _, cx| this.copy_last(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go(true, cx)))
+            .on_action(cx.listener(|this, _: &OpenBoard, _, cx| {
+                let project = this.cur().map_or_else(|| this.cwd.clone(), |s| s.card_id.and_then(|c| crate::store::with("card", |db| db.card(c))).map_or_else(|| s.cwd.clone(), |c| PathBuf::from(c.project)));
+                this.open_board(project, cx);
+            }))
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &Zoom, window, _| window.zoom_window()))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go(false, cx)))
@@ -2036,7 +2056,7 @@ impl Render for Moe {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(&p, cx))
-                    .child(v_flex().flex_1().min_w_0().h_full().bg(p.content).child(chat).child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx)))
+                    .child(v_flex().flex_1().min_w_0().h_full().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))))
                     .when(self.current.is_some(), |d| match self.artifact_panel(&p, cx) {
                         Some(panel) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(panel)),
                         None => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(self.inspector(&p, cx))),

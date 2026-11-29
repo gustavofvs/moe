@@ -1,80 +1,154 @@
-//! Sessions on disk: one JSON file per session in ~/Library/Application Support/Moe/sessions,
-//! written after each turn and on renames/archives, read back at launch.
+//! Sessions in SQLite (moe-db), the single source of truth. The JSON files of earlier
+//! versions (one per session in ~/Library/Application Support/Moe/sessions) are
+//! imported once on first launch and left on disk.
 
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moe_acp::AgentKind;
 use moe_core::{Level, Transcript};
-use serde_json::{Value, json};
+use moe_db::{Db, SessionRow};
+use serde_json::Value;
 
 use crate::session::Session;
 use crate::settings::data_dir;
 
-fn dir() -> PathBuf {
-    data_dir().join("sessions")
+static DB: LazyLock<Mutex<Option<Db>>> = LazyLock::new(|| {
+    Mutex::new(match Db::open_default() {
+        Ok(db) => Some(db),
+        Err(e) => {
+            tracing::error!(error = %e, "database unavailable; nothing will be saved");
+            None
+        }
+    })
+});
+
+/// Runs `f` on the app's connection; logs and returns None on failure.
+pub fn with<T>(what: &str, f: impl FnOnce(&mut Db) -> moe_db::Result<T>) -> Option<T> {
+    let mut g = DB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let db = g.as_mut()?;
+    match f(db) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(what, error = %e, "database operation failed");
+            None
+        }
+    }
 }
 
-/// A unique, sortable file key for a new session.
+/// A unique, sortable key for a new session.
 pub fn new_key() -> String {
     let n = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("{n:x}")
 }
 
-fn secs(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+fn secs(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn save(s: &Session, parent_key: Option<&str>) {
-    let v = json!({
-        "key": s.key, "agent": s.agent.code(), "cwd": s.cwd, "title": s.title, "level": s.level,
-        "model": s.model, "effort": s.effort, "branch": s.branch_name, "parent": parent_key,
-        "archived": s.archived, "perm_mode": s.perm_mode, "last_activity": secs(s.last_activity), "transcript": s.t,
-    });
-    let path = dir().join(format!("{}.json", s.key));
-    let r = std::fs::create_dir_all(dir()).and_then(|()| std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default()));
-    match r {
-        Ok(()) => tracing::debug!(key = %s.key, "session saved"),
-        Err(e) => tracing::warn!(key = %s.key, error = %e, "session not saved"),
+    let row = SessionRow {
+        key: s.key.clone(),
+        agent: s.agent.code().into(),
+        cwd: s.cwd.display().to_string(),
+        title: s.title.clone(),
+        level: Some(s.level.code().into()),
+        model: s.model.clone(),
+        effort: s.effort.clone(),
+        branch: s.branch_name.clone(),
+        parent: parent_key.map(str::to_string),
+        archived: s.archived,
+        perm_mode: s.perm_mode.clone(),
+        last_activity: secs(s.last_activity),
+        role: s.role.clone(),
+        card_id: s.card_id,
+        worktree: s.worktree.as_ref().map(|w| w.display().to_string()),
+        acp_id: s.acp_id.clone(),
+        last_seq: s.last_seq as i64,
+        transcript: serde_json::to_string(&s.t).unwrap_or_else(|_| "{}".into()),
+    };
+    if with("save session", |db| db.save_session(&row)).is_some() {
+        tracing::debug!(key = %s.key, "session saved");
     }
 }
 
 pub fn delete(key: &str) {
-    if let Err(e) = std::fs::remove_file(dir().join(format!("{key}.json"))) {
-        tracing::warn!(key, error = %e, "session file not removed");
-    }
+    with("delete session", |db| db.delete_session(key));
 }
 
-/// Saved sessions, oldest first, with ids from `next_id` on. Parents are linked by key.
-pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
-    let Ok(rd) = std::fs::read_dir(dir()) else { return vec![] };
-    let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+/// The sidebar order, first to last.
+pub fn set_order(keys: &[String]) {
+    with("session order", |db| db.set_order(keys));
+}
+
+/// Earlier versions' JSON session files → rows (once).
+fn import_json() {
+    if with("import flag", |db| db.setting("imported_json")).flatten().is_some() {
+        return;
+    }
+    let dir = data_dir().join("sessions");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
     files.sort();
-    let mut out: Vec<(Session, Option<String>)> = vec![];
+    let mut n = 0;
     for f in files {
-        let parsed = std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
-        let v = match parsed {
+        let v = match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(file = %f.display(), error = %e, "session file unreadable; skipped");
+                tracing::warn!(file = %f.display(), error = %e, "old session file unreadable; not imported");
                 continue;
             }
         };
-        let Some(agent) = v["agent"].as_str().and_then(AgentKind::from_code) else { continue };
-        let cwd = PathBuf::from(v["cwd"].as_str().unwrap_or_default());
+        let s = |k: &str| v[k].as_str().map(str::to_string);
         let level: Level = serde_json::from_value(v["level"].clone()).unwrap_or_default();
-        let mut s = Session::new(next_id(), agent, cwd, level);
-        s.key = v["key"].as_str().unwrap_or_default().to_string();
-        s.title = v["title"].as_str().unwrap_or_default().to_string();
-        s.model = v["model"].as_str().map(str::to_string);
-        s.effort = v["effort"].as_str().map(str::to_string);
-        s.branch_name = v["branch"].as_str().map(str::to_string).or_else(|| crate::session::git_branch(&s.cwd));
-        s.archived = v["archived"].as_bool().unwrap_or(false);
-        if let Some(m) = v["perm_mode"].as_str() {
-            s.perm_mode = m.to_string();
+        let row = SessionRow {
+            key: s("key").unwrap_or_default(),
+            agent: s("agent").unwrap_or_default(),
+            cwd: s("cwd").unwrap_or_default(),
+            title: s("title").unwrap_or_default(),
+            level: Some(level.code().into()),
+            model: s("model"),
+            effort: s("effort"),
+            branch: s("branch"),
+            parent: s("parent"),
+            archived: v["archived"].as_bool().unwrap_or(false),
+            perm_mode: s("perm_mode").unwrap_or_else(|| "default".into()),
+            last_activity: v["last_activity"].as_i64().unwrap_or(0),
+            role: "chat".into(),
+            transcript: v["transcript"].to_string(),
+            ..Default::default()
+        };
+        if !row.key.is_empty() && with("import session", |db| db.save_session(&row)).is_some() {
+            n += 1;
         }
-        s.last_activity = UNIX_EPOCH + std::time::Duration::from_secs(v["last_activity"].as_u64().unwrap_or(0));
-        match serde_json::from_value::<Transcript>(v["transcript"].clone()) {
+    }
+    with("import flag", |db| db.set_setting("imported_json", "1"));
+    tracing::info!(count = n, from = %dir.display(), "old JSON sessions imported into SQLite");
+}
+
+/// Saved sessions in sidebar order, with ids from `next_id` on. Parents are linked by key.
+pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
+    import_json();
+    let rows = with("load sessions", |db| db.sessions()).unwrap_or_default();
+    let mut out: Vec<(Session, Option<String>)> = vec![];
+    for r in rows {
+        let Some(agent) = AgentKind::from_code(&r.agent) else { continue };
+        let level = r.level.as_deref().and_then(|l| Level::ALL.into_iter().find(|x| x.code() == l)).unwrap_or_default();
+        let mut s = Session::new(next_id(), agent, PathBuf::from(&r.cwd), level);
+        s.key = r.key;
+        s.title = r.title;
+        s.model = r.model;
+        s.effort = r.effort;
+        s.branch_name = r.branch.or_else(|| crate::session::git_branch(&s.cwd));
+        s.archived = r.archived;
+        s.perm_mode = r.perm_mode;
+        s.role = r.role;
+        s.card_id = r.card_id;
+        s.worktree = r.worktree.map(PathBuf::from);
+        s.acp_id = r.acp_id;
+        s.last_seq = r.last_seq.max(0) as u64;
+        s.last_activity = UNIX_EPOCH + std::time::Duration::from_secs(r.last_activity.max(0) as u64);
+        match serde_json::from_str::<Transcript>(&r.transcript) {
             Ok(mut t) => {
                 // A prompt left unanswered belonged to a process that is gone; nothing could answer it.
                 t.items.retain(|it| !matches!(it, moe_core::Item::Permission(p) if p.answer.is_none()));
@@ -82,8 +156,7 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
             }
             Err(e) => tracing::warn!(key = %s.key, error = %e, "transcript unreadable; session kept without history"),
         }
-        let parent = v["parent"].as_str().map(str::to_string);
-        out.push((s, parent));
+        out.push((s, r.parent));
     }
     let keys: Vec<(String, u64)> = out.iter().map(|(s, _)| (s.key.clone(), s.id)).collect();
     tracing::info!(count = out.len(), "sessions loaded");

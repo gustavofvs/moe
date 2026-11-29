@@ -3974,6 +3974,7 @@ dependencies = [
  "moe-acp",
  "moe-adapters",
  "moe-core",
+ "moe-db",
  "moe-i18n",
  "moe-mcp",
  "moe-plugins",

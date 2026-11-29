@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::session::{Session, git_branch, parse_models};
 use crate::settings::Settings;
 
-actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir]);
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe]);
 
 /// How much of the work the chat shows (Claude's "transcript view").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +96,14 @@ pub struct Moe {
     ticking: bool,
     pub focus: FocusHandle,
     _subs: Vec<Subscription>,
+    /// The project whose kanban board fills the main area (orchestrator mode).
+    pub board: Option<PathBuf>,
+    pub board_input: Entity<gpui_component::input::InputState>,
+    pub board_version: u64,
+    /// [moe] notes waiting for a busy coordinator, per coordinator session.
+    pub coord_queue: HashMap<u64, Vec<String>>,
+    /// A card is being merged (merges are serial).
+    pub integrating: bool,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -110,11 +118,23 @@ impl Moe {
         let lang = s.lang.as_deref().and_then(Lang::from_code).unwrap_or_else(Lang::detect);
         let i18n = I18n::new(lang);
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(i18n.t("composer-placeholder")));
-        let subs = vec![cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                this.submit(window, cx);
-            }
-        })];
+        let board_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(i18n.t("board-add")));
+        let subs = vec![
+            cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = ev {
+                    this.submit(window, cx);
+                }
+            }),
+            cx.subscribe_in(&board_input, window, |this, input, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev
+                    && let Some(project) = this.board.clone()
+                {
+                    let text = input.read(cx).value().to_string();
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.add_demand(&project, &text, cx);
+                }
+            }),
+        ];
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
         let mut me = Moe {
@@ -160,18 +180,21 @@ impl Moe {
             ticking: false,
             focus: cx.focus_handle(),
             _subs: subs,
+            board: None,
+            board_input,
+            board_version: 0,
+            coord_queue: HashMap::new(),
+            integrating: false,
         };
         me.add_project(me.cwd.clone());
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
         let mut n = me.next_id;
-        let mut saved = crate::store::load_all(|| {
+        let saved = crate::store::load_all(|| {
             n += 1;
             n - 1
         });
         me.next_id = n;
-        saved.reverse();
-        // The user's drag order; sessions it does not know (newer) stay on top, newest first.
-        saved.sort_by_key(|x| s.order.iter().position(|k| *k == x.key).map_or(-1, |i| i as i64));
+        // Already in the user's drag order, newest first among the rest.
         me.sessions = saved;
         let subs2 = cx.subscribe_in(&me.rename_input, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.finish_rename(cx),
@@ -188,6 +211,16 @@ impl Moe {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 if this.update(cx, |this, cx| this.pump_plugins(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Orchestrator rails: renew active workers' leases, expire silent ones.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                if this.update(cx, |this, cx| this.leases_tick(cx)).is_err() {
                     break;
                 }
             }
@@ -211,7 +244,6 @@ impl Moe {
             perm_mode: Some(self.new_perm_mode.clone()),
             inspector: Some(self.inspector_open),
             sidebar: Some(self.sidebar_open),
-            order: self.sessions.iter().map(|s| s.key.clone()).collect(),
         }
         .save();
     }
@@ -252,6 +284,13 @@ impl Moe {
         let id = self.nav[self.nav_pos];
         if self.sessions.iter().any(|s| s.id == id) {
             self.show(id, cx);
+        }
+    }
+
+    /// Every session to the database (before a restart).
+    pub fn save_all(&self) {
+        for s in &self.sessions {
+            self.save(s.id);
         }
     }
 
@@ -555,6 +594,7 @@ impl Moe {
 
     /// Opens a session without touching the back/forward history.
     fn show(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.board = None;
         self.current = Some(id);
         if let Some(cwd) = self.sessions.iter().find(|s| s.id == id).map(|s| s.cwd.clone()) {
             self.refresh_git(cwd, cx);
@@ -590,7 +630,7 @@ impl Moe {
         let to = self.sessions.iter().position(|s| s.id == before).unwrap_or(self.sessions.len());
         self.sessions.insert(to, s);
         tracing::info!(moved, before, "session reordered");
-        self.save_settings();
+        crate::store::set_order(&self.sessions.iter().map(|s| s.key.clone()).collect::<Vec<_>>());
         cx.notify();
     }
 
@@ -945,6 +985,9 @@ impl Moe {
     }
 
     fn turn_done(&mut self, sid: u64, r: Result<Value, moe_acp::AcpError>, cx: &mut Context<Self>) {
+        // Coordinator/worker bookkeeping once this turn is fully recorded.
+        let me = cx.entity();
+        cx.defer(move |cx| me.update(cx, |this, cx| this.orchestra_turn_end(sid, cx)));
         let Some(s) = self.session_mut(sid) else { return };
         s.running = false;
         s.last_activity = std::time::SystemTime::now();
@@ -1136,6 +1179,17 @@ impl Moe {
                 cx.notify();
                 Ok("ok".into())
             }
+            "restart_app" => {
+                tracing::info!(?from, "restart requested by an agent");
+                self.save_all();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    cx.update(|cx| crate::restart(cx));
+                })
+                .detach();
+                Ok("Moe restarts in a moment; you keep running and it reattaches.".into())
+            }
+            "board_list" | "board_add" | "board_move" | "board_decide" | "spawn_worker" | "integrate" => self.board_tool(&req.tool, a, from, cx),
             other => Err(format!("unknown tool {other}")),
         }
     }
