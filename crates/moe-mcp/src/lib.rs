@@ -215,8 +215,11 @@ mod tests {
         })
         .unwrap();
         let mut conn = None;
+        // Old agents send a numeric id, new ones the session key: both arrive as text.
         let ok = forward(&path, &mut conn, &json!({"tool": "list_sessions", "args": {}, "from": 3})).unwrap();
-        assert_eq!(ok["ok"], "from Some(3)");
+        assert_eq!(ok["ok"], "from Some(\"3\")");
+        let ok = forward(&path, &mut conn, &json!({"tool": "list_sessions", "args": {}, "from": "18c2f"})).unwrap();
+        assert_eq!(ok["ok"], "from Some(\"18c2f\")");
         let err = forward(&path, &mut conn, &json!({"tool": "x", "args": {}})).unwrap();
         assert_eq!(err["err"], "nope");
         assert!(tools().as_array().unwrap().iter().any(|t| t["name"] == "start_session"));

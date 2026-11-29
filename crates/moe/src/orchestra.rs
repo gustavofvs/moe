@@ -88,26 +88,24 @@ pub fn gates_cmd(dir: &Path) -> Option<String> {
     None
 }
 
-/// The project's cargo target dir, shared with its workers' worktrees (Rust projects only).
-pub fn shared_target(project: &Path) -> Option<PathBuf> {
-    project.join("Cargo.toml").exists().then(|| project.join("target"))
+/// Worktrees of one workspace must not share a target dir: cargo gives same-named path
+/// crates the same artifact hash, so checkouts overwrite each other's builds. Each keeps
+/// its own target and shares compiled crates through sccache when it is installed.
+fn sccache() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/sccache", "/usr/local/bin/sccache"].iter().map(PathBuf::from).find(|p| p.is_file()).or_else(|| moe_acp::which("sccache"))
 }
 
 /// Runs the gates (blocking; call off the UI thread). (passed, last lines of output)
 pub fn run_gates(dir: &Path) -> (bool, String) {
-    run_gates_in(dir, None)
-}
-
-/// `shared_target`: a Rust project's own target dir, so a worker's worktree reuses its
-/// build instead of compiling (and storing) everything again.
-pub fn run_gates_in(dir: &Path, shared_target: Option<&Path>) -> (bool, String) {
     let Some(cmd) = gates_cmd(dir) else { return (true, "no gates detected for this project (no Cargo.toml / package.json test / go.mod / mix.exs)".into()) };
     tracing::info!(dir = %dir.display(), %cmd, "gates running");
     let started = std::time::Instant::now();
     let mut command = std::process::Command::new("/bin/zsh");
     command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).stdout(std::process::Stdio::piped());
-    if let Some(t) = shared_target {
-        command.env("CARGO_TARGET_DIR", t);
+    if dir.join("Cargo.toml").exists()
+        && let Some(s) = sccache()
+    {
+        command.env("RUSTC_WRAPPER", s);
     }
     let child = command.spawn();
     let mut child = match child {
@@ -183,7 +181,11 @@ The board now:
 }
 
 fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str) -> String {
-    let cargo = shared_target(Path::new(&card.project)).map_or_else(String::new, |t| format!("\n- Run every cargo command with CARGO_TARGET_DIR={} (the project's shared build dir; never build into your worktree).", t.display()));
+    let cargo = if dir.join("Cargo.toml").exists() && let Some(s) = sccache() {
+        format!("\n- Run cargo with RUSTC_WRAPPER={} so compiled crates are shared with the other checkouts. Never point CARGO_TARGET_DIR at another checkout's target: same-named crates overwrite each other there.", s.display())
+    } else {
+        String::new()
+    };
     format!(
         "You are a Moe worker on card #{id} \"{title}\". You work only in your own git worktree {dir} on branch {branch}; do not touch other checkouts.
 
@@ -317,8 +319,7 @@ impl Moe {
         let dir = card.worktree.clone().map_or_else(|| PathBuf::from(&card.project), PathBuf::from);
         cx.spawn(async move |this, cx| {
             let d = dir.clone();
-            let shared = shared_target(Path::new(&card.project));
-            let (ok, out) = cx.background_executor().spawn(async move { run_gates_in(&d, shared.as_deref()) }).await;
+            let (ok, out) = cx.background_executor().spawn(async move { run_gates(&d) }).await;
             this.update(cx, |this, cx| this.gates_done(card.id, ok, &out, cx)).ok();
         })
         .detach();
