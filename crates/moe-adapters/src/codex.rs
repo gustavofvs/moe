@@ -388,6 +388,33 @@ impl Translate {
                 let status = if !completed { "in_progress" } else if failed { "failed" } else { "completed" };
                 self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"]}));
             }
+            // ChatGPT-backed image generation (Codex's image_generation feature): the picture
+            // lands in the chat; the step shows the prompt Codex actually used.
+            "imageGeneration" => {
+                let status = match it["status"].as_str() {
+                    _ if it["failure"].is_object() => "failed",
+                    Some("completed") => "completed",
+                    Some("failed") => "failed",
+                    _ if completed => "completed",
+                    _ => "in_progress",
+                };
+                let prompt = it["revisedPrompt"].as_str().unwrap_or_default();
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": format!("Image · {}", prompt.chars().take(80).collect::<String>()), "kind": "other", "status": status}));
+                if completed && let Some(path) = it["savedPath"].as_str() {
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            use base64::Engine as _;
+                            let mime = if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" } else if path.ends_with(".webp") { "image/webp" } else { "image/png" };
+                            tracing::info!(%path, bytes = bytes.len(), "codex generated an image");
+                            self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "image", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}}));
+                        }
+                        Err(e) => tracing::warn!(%path, error = %e, "generated image not readable"),
+                    }
+                }
+                if let Some(f) = it["failure"].as_object() {
+                    tracing::warn!(failure = ?f, "codex image generation failed");
+                }
+            }
             "webSearch" => {
                 self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": format!("Search {}", it["query"].as_str().unwrap_or_default()), "kind": "fetch", "status": if completed { "completed" } else { "in_progress" }}));
             }

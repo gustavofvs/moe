@@ -1062,11 +1062,12 @@ impl Moe {
                 eid("orch-e-i", 0),
             ))
             .child(enter(div().text_center().text_size(z(26.)).font_weight(FontWeight::SEMIBOLD).child(i.ta("orch-session", &[("name", self.project_name(&project).into())])), eid("orch-e-t", 0)))
-            .child(enter(div().flex().justify_center().child(div().max_w(z(560.)).text_center().text_color(p.muted).child(i.t("orch-empty-sub"))), eid("orch-e-s", 0)))
+            .child(enter(div().flex().justify_center().child(div().w_full().max_w(z(560.)).text_center().text_color(p.muted).child(i.t("orch-empty-sub"))), eid("orch-e-s", 0)))
             .child(enter(
                 h_flex()
                     .w_full()
                     .justify_center()
+                    .flex_wrap()
                     .id("orch-e-board")
                     .gap(z(8.))
                     .cursor_pointer()
@@ -2475,7 +2476,7 @@ impl Render for Moe {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(&p, cx))
-                    .child(v_flex().flex_1().min_w_0().h_full().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))))
+                    .child(v_flex().flex_1().min_w_0().h_full().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))))
                     .when(self.current.is_some(), |d| match self.artifact_panel(&p, cx) {
                         Some(panel) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(panel)),
                         None => match work {
