@@ -133,6 +133,13 @@ fn load_fonts(cx: &mut App) {
 }
 
 fn main() -> Result<()> {
+    // Opened from the Dock, Moe gets a minimal PATH: every child (git and the gpg it signs with,
+    // cargo in gates, agents) needs the user's login-shell one.
+    // SAFETY: first thing in main, before any thread exists, so nothing reads the env concurrently.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("PATH", moe_acp::search_path());
+    }
     color_eyre::install()?;
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
