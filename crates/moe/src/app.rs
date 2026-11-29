@@ -1324,8 +1324,9 @@ impl Moe {
         }
         let (sock, from) = (moe_acp::hold::sock_path(&s.key), s.last_seq);
         tracing::info!(sid, key = %s.key, from, "reattaching to held agent");
-        // Unfinished when saved (no turn end yet): the agent may still be working.
-        s.running = !matches!(s.t.items.last(), None | Some(Item::TurnEnd { .. } | Item::Error { .. } | Item::Orchestrator { .. }));
+        // A prompt unanswered when saved: its end comes in the replay. Output saved after a turn
+        // end (the agent woke on its own) is not a turn Moe sent, and nothing would ever end it.
+        s.running = s.t.awaiting_turn_end();
         if s.running {
             s.turn_started = Some(Instant::now());
         }

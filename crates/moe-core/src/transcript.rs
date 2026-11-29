@@ -686,6 +686,14 @@ impl Transcript {
         stop
     }
 
+    /// A prompt still waits for its turn end: the last user message comes after the last
+    /// turn end (or error). Output after a turn end without a new prompt is the agent working
+    /// on its own (a background task woke it), not a turn Moe could ever see end.
+    pub fn awaiting_turn_end(&self) -> bool {
+        let ended = self.items.iter().rposition(|i| matches!(i, Item::TurnEnd { .. } | Item::Error { .. }));
+        self.items.iter().rposition(|i| matches!(i, Item::User { .. })) > ended
+    }
+
     fn turn_start(&self) -> usize {
         self.items.iter().rposition(|i| matches!(i, Item::User { .. })).unwrap_or(0)
     }
@@ -777,6 +785,24 @@ mod tests {
         assert_eq!(one_line("\n  \ncd /x; cargo test\n"), "cd /x; cargo test");
         assert_eq!(one_line("cd /x; cargo test"), "cd /x; cargo test");
         assert_eq!(one_line(""), "");
+    }
+
+    #[test]
+    fn a_turn_is_awaited_only_while_a_prompt_has_no_end() {
+        let mut t = Transcript::default();
+        assert!(!t.awaiting_turn_end(), "empty");
+        t.push_user("oi".into(), vec![]);
+        t.apply(&up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "..."}})));
+        assert!(t.awaiting_turn_end(), "prompt sent, no end yet");
+        t.end_turn(&json!({"stopReason": "end_turn"}), 1);
+        assert!(!t.awaiting_turn_end());
+        // The agent works on after its turn ended (a background task woke it): not a turn of Moe's.
+        t.apply(&up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done in background"}})));
+        assert!(!t.awaiting_turn_end(), "output after a turn end with no new prompt");
+        t.push_user("again".into(), vec![]);
+        assert!(t.awaiting_turn_end());
+        t.items.push(Item::Error { text: "agent exited".into() });
+        assert!(!t.awaiting_turn_end(), "an error ends the turn too");
     }
 
     #[test]
