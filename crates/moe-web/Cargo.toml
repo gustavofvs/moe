@@ -1,0 +1,15 @@
+[package]
+name = "moe-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+wry = "0.53"
+raw-window-handle = "0.6"
+
+[lints]
+workspace = true
