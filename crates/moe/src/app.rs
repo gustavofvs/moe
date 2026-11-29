@@ -89,6 +89,9 @@ pub struct Moe {
     /// git changes per folder: (added, removed, files).
     pub git_changes: HashMap<PathBuf, (u64, u64, usize)>,
     pub scroll: ScrollHandle,
+    /// The chat follows new output. Scrolling up drops it (so a running turn never pulls the
+    /// user back down); reaching the bottom again, sending or switching session brings it back.
+    pub follow: bool,
     /// Expanded cards: (session id, item index).
     pub open: HashSet<(u64, usize)>,
     pub plugins: moe_plugins::Host,
@@ -184,6 +187,7 @@ impl Moe {
             artifact_open: None,
             git_changes: HashMap::new(),
             scroll: ScrollHandle::new(),
+            follow: true,
             open: HashSet::new(),
             plugins,
             plugin_overrides: s.plugins.clone(),
@@ -821,6 +825,7 @@ impl Moe {
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
             self.plugins.emit(wit::Event::Focus(wit_session(s)));
         }
+        self.follow = true;
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -1028,6 +1033,7 @@ impl Moe {
             blocks.insert(0, json!({"type": "text", "text": sent}));
         }
         s.t.push_user(text, images);
+        self.follow = true;
         self.scroll.scroll_to_bottom();
         self.send_blocks(sid, blocks, cx);
     }
@@ -1329,7 +1335,7 @@ impl Moe {
     }
 
     fn on_event(&mut self, sid: u64, ev: Event, cx: &mut Context<Self>) {
-        let at_bottom = self.at_bottom();
+        let at_bottom = self.follow;
         let Some(s) = self.session_mut(sid) else { return };
         if s.replaying && !matches!(ev, Event::Loaded | Event::Exited(_)) {
             return;
@@ -1440,7 +1446,9 @@ impl Moe {
             s.rounds += 1;
             self.send_blocks(sid, vec![json!({"type": "text", "text": p})], cx);
         }
-        self.scroll.scroll_to_bottom();
+        if self.follow {
+            self.scroll.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -1469,7 +1477,15 @@ impl Moe {
     fn at_bottom(&self) -> bool {
         let max = self.scroll.max_offset().y;
         let off = -self.scroll.offset().y;
-        off >= max - gpui::px(48.)
+        off >= max - gpui::px(1.)
+    }
+
+    /// The user's own scroll on the chat: up stops following; the tick resumes it at the bottom.
+    pub fn chat_scrolled(&mut self, dy: gpui::Pixels) {
+        if dy > gpui::px(0.) && self.follow {
+            tracing::debug!("chat: user scrolled up; not following");
+            self.follow = false;
+        }
     }
 
     /// 30 fps while something animates from state (typewriter, elapsed clock).
@@ -1483,7 +1499,11 @@ impl Moe {
                 cx.background_executor().timer(Duration::from_millis(33)).await;
                 let more = this
                     .update(cx, |this, cx| {
-                        let follow = this.at_bottom();
+                        // Back at the very bottom by the user's own scroll: follow again.
+                        if !this.follow && this.at_bottom() {
+                            this.follow = true;
+                        }
+                        let follow = this.follow;
                         let mut more = false;
                         for s in &mut this.sessions {
                             more |= s.tick_reveal() | s.running | s.connecting;

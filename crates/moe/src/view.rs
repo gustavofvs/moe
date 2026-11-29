@@ -1277,7 +1277,15 @@ impl Moe {
                 eid("working", sid),
             ));
         }
-        div().id("chat").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(col).into_any_element()
+        div()
+            .id("chat")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| this.chat_scrolled(e.delta.pixel_delta(gpui::px(16.)).y)))
+            .child(col)
+            .into_any_element()
     }
 
     fn thumb(&self, image: &Img, max: f32, p: &Pal) -> AnyElement {
