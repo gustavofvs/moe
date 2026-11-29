@@ -153,7 +153,21 @@ impl Moe {
             h_flex()
                 .gap(z(4.))
                 .min_w_0()
-                .child(div().min_w_0().truncate().text_size(z(15.)).text_color(p.text).child(title))
+                .child(
+                    div()
+                        .id("tb-title")
+                        .min_w_0()
+                        .truncate()
+                        .text_size(z(15.))
+                        .text_color(p.text)
+                        .child(title)
+                        // Double-click renames, like Claude.
+                        .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                this.start_rename(window, cx);
+                            }
+                        })),
+                )
                 .when(has_session, |d| {
                     d.child(Button::new("session-menu").ghost().xsmall().icon(Icon::empty().path(bx!("chevron-down"))).dropdown_menu(move |menu, window, cx| {
                         let e = entity.clone();
@@ -589,7 +603,7 @@ impl Moe {
                 list = list.child(self.branch_row(hash(&format!("{}{b}", dir.display())), &b, main, last, dir.clone(), p, cx));
                 for s in in_group {
                     list = list.child(self.session_row(s, 26., p, cx));
-                    for child in self.sessions.iter().filter(|c| c.parent == Some(s.id)) {
+                    for child in self.sessions.iter().filter(|c| c.parent == Some(s.id) && c.role != "side") {
                         list = list.child(self.session_row(child, 44., p, cx));
                     }
                 }
@@ -723,6 +737,7 @@ impl Moe {
             .bg(p.content)
             .border_l_1()
             .border_color(p.line)
+            .child(div().mx(z(-16.)).child(self.panel_header(&p, cx)))
             .child(label_row(i.t("env")))
             .child(row(bx!("laptop"), i.t("this-computer")))
             .child(row(bx!("folder"), format!("{} · {parent}", s.folder())))
@@ -2414,11 +2429,12 @@ fn diff_view(df: &Diff, path: String, p: &Pal) -> impl IntoElement {
 }
 
 impl Render for Moe {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Pal::of(cx);
         for im in self.attachments.clone() {
             self.texture(&im);
         }
+        let work = if self.current.is_some() && self.board.is_none() && self.artifact_open.is_none() { self.work_panel(&p, window, cx) } else { self.work_panel(&p, window, cx).and(None) };
         let board = self.board.clone();
         let chat = match &board {
             Some(project) => self.board_view(project, &p, cx),
@@ -2441,6 +2457,9 @@ impl Render for Moe {
             .on_action(cx.listener(|this, _: &CopyLast, _, cx| this.copy_last(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go(true, cx)))
+            .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| this.show_panel(crate::panels::RightPanel::Terminal, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowBrowser, window, cx| this.show_panel(crate::panels::RightPanel::Browser, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowSide, window, cx| this.show_panel(crate::panels::RightPanel::Side, window, cx)))
             .on_action(cx.listener(|this, _: &OpenBoard, _, cx| {
                 let project = this.cur().map_or_else(|| this.cwd.clone(), |s| s.card_id.and_then(|c| crate::store::with("card", |db| db.card(c))).map_or_else(|| s.cwd.clone(), |c| PathBuf::from(c.project)));
                 this.open_board(project, cx);
@@ -2459,7 +2478,10 @@ impl Render for Moe {
                     .child(v_flex().flex_1().min_w_0().h_full().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))))
                     .when(self.current.is_some(), |d| match self.artifact_panel(&p, cx) {
                         Some(panel) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(panel)),
-                        None => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(self.inspector(&p, cx))),
+                        None => match work {
+                            Some(w) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(w)),
+                            None => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(self.inspector(&p, cx))),
+                        },
                     }),
             )
             .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(&p, cx)))

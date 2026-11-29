@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::session::{Session, git_branch, parse_models};
 use crate::settings::Settings;
 
-actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe]);
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide]);
 
 /// How much of the work the chat shows (Claude's "transcript view").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,9 @@ pub struct Moe {
     pub integrating: bool,
     /// The composer starts with "/": the command list is showing.
     pub slash_open: bool,
+    /// Which panel the right column shows, and the panels' own state.
+    pub right_panel: crate::panels::RightPanel,
+    pub panels: crate::panels::Panels,
     /// Each project's icon file (discovered like Orca, remote ones cached on disk).
     pub project_icons: HashMap<PathBuf, Option<PathBuf>>,
     /// The user's display names and icons for projects (Editar projeto).
@@ -138,6 +141,7 @@ impl Moe {
                 _ => {}
             }),
         ];
+        let side_placeholder = i18n.t("side-placeholder");
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
         let mut me = Moe {
@@ -188,6 +192,8 @@ impl Moe {
             coord_queue: HashMap::new(),
             integrating: false,
             slash_open: false,
+            right_panel: crate::panels::RightPanel::Overview,
+            panels: crate::panels::Panels::new(window, cx, side_placeholder),
             project_icons: HashMap::new(),
             project_names: s.names.clone(),
             custom_icons: s.icons.clone(),
@@ -226,6 +232,18 @@ impl Moe {
             }
         })
         .detach();
+        // Side chat and browser address bar: Enter sends / loads.
+        let (side_in, web_in) = (me.panels.side_input.clone(), me.panels.web_url.clone());
+        me._subs.push(cx.subscribe_in(&side_in, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                this.side_send(window, cx);
+            }
+        }));
+        me._subs.push(cx.subscribe_in(&web_in, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.web_go(cx);
+            }
+        }));
         // Orchestrator rails: renew active workers' leases, expire silent ones.
         cx.spawn(async move |this, cx| {
             loop {
@@ -519,6 +537,12 @@ impl Moe {
     }
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        // ⌥⌘I / the panel button: the overview, or close whatever panel is open.
+        if self.inspector_open && self.right_panel != crate::panels::RightPanel::Overview {
+            self.right_panel = crate::panels::RightPanel::Overview;
+            cx.notify();
+            return;
+        }
         self.inspector_open = !self.inspector_open;
         self.inspector_anim += 1;
         self.save_settings();

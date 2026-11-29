@@ -9,6 +9,7 @@ mod app;
 mod assets;
 mod board_view;
 mod orchestra;
+mod panels;
 mod session;
 mod settings;
 mod settings_window;
@@ -79,6 +80,9 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
         m(i.t("m-view"), vec![
             MenuItem::action(i.t("sidebar"), ToggleSidebar),
             MenuItem::action(i.t("overview"), ToggleInspector),
+            MenuItem::action(i.t("panel-terminal"), ShowTerminal),
+            MenuItem::action(i.t("panel-browser"), ShowBrowser),
+            MenuItem::action(i.t("panel-side"), ShowSide),
             MenuItem::action(i.t("m-focus"), FocusComposer),
             MenuItem::separator(),
             MenuItem::action(i.t("m-lang"), ToggleLang),
@@ -170,6 +174,9 @@ fn main() -> Result<()> {
             KeyBinding::new("alt-cmd-i", ToggleInspector, None),
             KeyBinding::new("cmd-[", GoBack, None),
             KeyBinding::new("cmd-b", OpenBoard, None),
+            KeyBinding::new("cmd-j", ShowTerminal, None),
+            KeyBinding::new("shift-cmd-b", ShowBrowser, None),
+            KeyBinding::new("cmd-;", ShowSide, None),
             KeyBinding::new("cmd-m", Minimize, None),
             KeyBinding::new("cmd-]", GoForward, None),
             KeyBinding::new("cmd-q", Quit, None),
