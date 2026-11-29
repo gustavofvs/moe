@@ -25,7 +25,8 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui-component = "0.11.0"
+# syntect: code blocks get syntax highlighting (many languages, one feature).
+gpui-component = { version = "0.11.0", features = ["syntect"] }
 # font-kit is the macOS text system; without it GPUI draws no text at all.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "runtime_shaders"] }
 gpui-kit-assets = "0.11.0"

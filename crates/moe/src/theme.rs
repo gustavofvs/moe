@@ -92,6 +92,8 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         t.font_size = z(15.);
         t.radius = z(8.);
         t.radius_lg = z(14.);
+        // Code blocks follow light/dark (syntect highlighting).
+        t.highlight_theme = if p.dark { gpui_component::highlighter::HighlightTheme::default_dark() } else { gpui_component::highlighter::HighlightTheme::default_light() };
         let k = &mut t.colors;
         k.background = gpui::transparent_black();
         k.foreground = p.text;
