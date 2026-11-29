@@ -42,6 +42,17 @@ pub fn set_wip_limit(project: &Path, n: i64) {
     tracing::info!(project = %project.display(), n, "worker limit set");
     store::with("wip limit", |db| db.set_setting(&format!("wip:{}", project_key(project)), &n.to_string()));
 }
+/// A per-project orchestrator choice: "orch_agent", "worker_agent" or "worker_model".
+pub fn project_pick(project: &Path, what: &str) -> Option<String> {
+    store::with("project pick", |db| db.setting(&format!("{what}:{}", project_key(project)))).flatten().filter(|v| !v.is_empty())
+}
+
+/// Sets (or, with None, clears back to the default) a per-project orchestrator choice.
+pub fn set_project_pick(project: &Path, what: &str, value: Option<&str>) {
+    tracing::info!(project = %project.display(), what, ?value, "orchestrator choice set");
+    store::with("project pick", |db| db.set_setting(&format!("{what}:{}", project_key(project)), value.unwrap_or("")));
+}
+
 pub const LEASE: Duration = Duration::from_secs(30 * 60);
 /// An idle agent (no turn running) is stopped after this; its session resumes it later.
 pub const AGENT_TTL: Duration = Duration::from_secs(30 * 60);
@@ -286,7 +297,9 @@ impl Moe {
     fn spawn_coordinator(&mut self, project: PathBuf, request: Option<&str>, cx: &mut Context<Self>) -> u64 {
         let (current, board) = (self.current, self.board.clone());
         let board_now = cards_json(&Self::board_cards(&project), &self.sessions);
-        let id = self.create_session(self.agent, project.clone(), None, cx);
+        // The project's main agent, if the user picked one.
+        let agent = project_pick(&project, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
+        let id = self.create_session(agent, project.clone(), None, cx);
         let name = project.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let title = self.i18n.ta("orch-session", &[("name", name.into())]);
         if let Some(s) = self.session_mut(id) {
@@ -531,13 +544,19 @@ impl Moe {
                 }
                 let base = base_branch(&project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
                 let (dir, branch) = ensure_worktree(&project, id, &base)?;
-                let agent = a["agent"].as_str().and_then(AgentKind::from_code).or(caller.map(|c| c.agent)).unwrap_or(self.agent);
+                // The user's pick for workers wins over the orchestrator's.
+                let picked = project_pick(&project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
+                let agent = picked.or_else(|| a["agent"].as_str().and_then(AgentKind::from_code)).or(caller.map(|c| c.agent)).unwrap_or(self.agent);
+                let model = project_pick(&project, "worker_model").filter(|_| picked.is_some_and(|p| p == agent));
                 let sid = self.create_session(agent, dir.clone(), from, cx);
                 let skey = self.session_mut(sid).map(|s| s.key.clone()).unwrap_or_default();
                 let epoch = store::with("lease", |db| db.lease(id, &skey, Some(&branch), Some(&dir.display().to_string()), LEASE)).ok_or("could not lease the card")?;
                 if let Some(s) = self.session_mut(sid) {
                     s.role = "worker".into();
                     s.level = moe_core::Level::Off;
+                    if model.is_some() {
+                        s.model = model;
+                    }
                     s.card_id = Some(id);
                     s.worktree = Some(dir.clone());
                     s.title = format!("#{id} {}", card.title);

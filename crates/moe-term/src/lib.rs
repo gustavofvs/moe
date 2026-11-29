@@ -209,6 +209,22 @@ impl Term {
     }
 }
 
+impl Term {
+    /// The last `n` lines of scrollback plus screen, as text, trailing blank lines dropped.
+    pub fn tail(&self, n: usize) -> String {
+        let term = self.term.lock();
+        let g = term.grid();
+        let top = -(g.history_size() as i32);
+        let mut lines: Vec<String> = (top..g.screen_lines() as i32)
+            .map(|l| (0..g.columns()).map(|c| convert(&g[Point::new(Line(l), Column(c))]).ch).collect::<String>().trim_end().to_owned())
+            .collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
+}
+
 impl Drop for Term {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
@@ -304,6 +320,14 @@ mod tests {
         assert_eq!(g.rows[0][0].fg, indexed(1));
         assert_eq!(g.rows[0][1].fg, Rgb { r: 1, g: 2, b: 3 });
         assert_eq!(g.rows[0][0].bg, None);
+    }
+
+    #[test]
+    fn tail_reads_past_the_screen() {
+        let t = run("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo line$i; done");
+        let tail = t.tail(3);
+        assert_eq!(tail, "line13\nline14\nline15", "{tail:?}");
+        assert!(t.tail(1000).starts_with("line1\n"), "the 10-row screen scrolled; history keeps the start");
     }
 
     #[test]

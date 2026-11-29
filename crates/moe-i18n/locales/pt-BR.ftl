@@ -290,3 +290,7 @@ activity-panel = Painel de atividades
 changes-none = Nenhuma alteração em relação ao último commit.
 tasks-none = Nenhuma tarefa em segundo plano nesta sessão.
 term-exited = [o shell terminou: tecle algo para abrir outro]
+orch-agent = Agente principal
+orch-agent-next = Vale na próxima vez que o orquestrador ligar
+orch-workers = Workers
+model-default = Escolha do orquestrador

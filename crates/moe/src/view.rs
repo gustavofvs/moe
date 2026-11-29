@@ -10,6 +10,7 @@ use gpui::{
     ease_out_quint, img, prelude::*, pulsating_between, relative, svg,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use moe_acp::AgentKind;
 use gpui_component::input::{self, Textarea};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::shimmer::ShimmerText;
@@ -226,10 +227,9 @@ impl Moe {
         };
         let (back, fwd) = (self.can_go(true), self.can_go(false));
         let side_on = self.current.is_some_and(|s| self.layout_of(s).side_open());
-        // Over the sidebar the bar is clear (the sidebar's blur shows); over the chat it is a
-        // near-opaque veil the transcript scrolls under (GPUI has no backdrop blur).
-        let veil = p.content.opacity(0.92);
-        TitleBar::new().h(z(BAR_H)).pl(z(74.)).when(!open, |d| d.bg(veil).border_b_1().border_color(p.line)).child(
+        // Clear all the way across: the window's blur shows through it, as through the sidebar.
+        // Nothing scrolls under it (GPUI has no backdrop blur, so the content starts below).
+        TitleBar::new().h(z(BAR_H)).pl(z(74.)).when(!open, |d| d.border_b_1().border_color(p.line)).child(
             h_flex()
                 .w_full()
                 .h_full()
@@ -247,7 +247,7 @@ impl Moe {
                         .min_w_0()
                         .h_full()
                         .pr(z(8.))
-                        .when(open, |d| d.bg(veil).border_b_1().border_color(p.line))
+                        .when(open, |d| d.border_b_1().border_color(p.line))
                         .child(div().flex_1().min_w_0().pl(z(14.)).child(title_el))
                         .when(self.current.is_some(), |d| {
                     d.child(
@@ -502,6 +502,13 @@ impl Moe {
                             let (entity, proj) = (cx.entity(), proj.clone());
                             let limit = crate::orchestra::wip_limit(&proj);
                             let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"), i.t("orch-base"));
+                            let tr2 = (i.t("orch-agent"), i.t("orch-workers"), i.t("model-default"), i.t("orch-agent-next"));
+                            let orch_agent = crate::orchestra::project_pick(&proj, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
+                            let worker_agent = crate::orchestra::project_pick(&proj, "worker_agent").and_then(|c| AgentKind::from_code(&c));
+                            let worker_model = crate::orchestra::project_pick(&proj, "worker_model");
+                            // Models: what a live session of that agent reported, else the built-in list.
+                            let models_of = |a: AgentKind| self.sessions.iter().find(|s| s.agent == a && !s.models.is_empty()).map_or_else(|| crate::session::default_models(a), |s| s.models.clone());
+                            let worker_models = worker_agent.map(models_of).unwrap_or_default();
                             let base = crate::orchestra::base_branch(&proj);
                             let running = coord.is_some();
                             move |menu, window, cx| {
@@ -528,12 +535,56 @@ impl Moe {
                                     }
                                     m.max_h(z(420.)).scrollable(true)
                                 });
+                                // The project's main agent (applies when the orchestrator next starts).
+                                let (e7, p7, tr7) = (entity.clone(), proj.clone(), tr2.3.clone());
+                                let asub = PopupMenu::build(window, cx, move |mut m, _, _| {
+                                    for a in AgentKind::ALL {
+                                        let (e, p) = (e7.clone(), p7.clone());
+                                        m = m.item(PopupMenuItem::new(a.name()).checked(a == orch_agent).on_click(move |_, _, cx| {
+                                            crate::orchestra::set_project_pick(&p, "orch_agent", Some(a.code()));
+                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                        }));
+                                    }
+                                    m.separator().item(PopupMenuItem::new(tr7.clone()).disabled(true))
+                                });
+                                // Workers: agent (or the orchestrator's choice) and that agent's model.
+                                let (e8, p8, def8, models8, wm8) = (entity.clone(), proj.clone(), tr2.2.clone(), worker_models.clone(), worker_model.clone());
+                                let wsub = PopupMenu::build(window, cx, move |mut m, _, _| {
+                                    let (e, p) = (e8.clone(), p8.clone());
+                                    m = m.item(PopupMenuItem::new(def8.clone()).checked(worker_agent.is_none()).on_click(move |_, _, cx| {
+                                        crate::orchestra::set_project_pick(&p, "worker_agent", None);
+                                        crate::orchestra::set_project_pick(&p, "worker_model", None);
+                                        e.update(cx, |m, cx| m.board_changed(cx));
+                                    }));
+                                    for a in AgentKind::ALL {
+                                        let (e, p) = (e8.clone(), p8.clone());
+                                        m = m.item(PopupMenuItem::new(a.name()).checked(worker_agent == Some(a)).on_click(move |_, _, cx| {
+                                            crate::orchestra::set_project_pick(&p, "worker_agent", Some(a.code()));
+                                            crate::orchestra::set_project_pick(&p, "worker_model", None);
+                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                        }));
+                                    }
+                                    if !models8.is_empty() {
+                                        m = m.separator();
+                                        for md in &models8 {
+                                            let (e, p, id) = (e8.clone(), p8.clone(), md.id.clone());
+                                            let on = wm8.as_deref() == Some(md.id.as_str());
+                                            m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
+                                                crate::orchestra::set_project_pick(&p, "worker_model", if on { None } else { Some(&id) });
+                                                e.update(cx, |m, cx| m.board_changed(cx));
+                                            }));
+                                        }
+                                    }
+                                    m
+                                });
                                 menu.item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
                                     .item(PopupMenuItem::new(tr.1.clone()).disabled(!running).on_click(move |_, _, cx| {
                                         e2.update(cx, |m, cx| {
                                             m.start_orchestrator(p2.clone(), cx);
                                         });
                                     }))
+                                    .item(PopupMenuItem::submenu(tr2.0.clone(), asub))
+                                    .item(PopupMenuItem::submenu(tr2.1.clone(), wsub))
                                     .item(PopupMenuItem::submenu(tr.0.clone(), sub))
                                     .item(PopupMenuItem::submenu(tr.4.clone(), bsub))
                                     .separator()
@@ -715,7 +766,7 @@ impl Moe {
             }
         }
         let (add, rem) = files.iter().fold((0, 0), |acc, f| (acc.0 + f.1, acc.1 + f.2));
-        let children: Vec<&Session> = self.sessions.iter().filter(|c| c.parent == Some(s.id)).collect();
+        let children: Vec<&Session> = self.sessions.iter().filter(|c| c.parent == Some(s.id) && c.role != "side").collect();
         let panels: Vec<((String, String), moe_plugins::wit_ui::Panel)> = self.plugins.shared.lock().unwrap().panels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let cost = u.cost.as_ref().map(|(a, c)| if c == "USD" { format!("{}{a:.2}", '$') } else { format!("{a:.2} {c}") });
         let home = std::env::var("HOME").unwrap_or_default();
@@ -1166,7 +1217,7 @@ impl Moe {
         }
         let s = self.sessions.iter().find(|s| s.id == sid).expect("checked above");
         // Claude: 15 px between turns, 10 px inside one.
-        let mut col = v_flex().w_full().max_w(z(COLUMN + 2. * GUTTER)).mx_auto().px(z(GUTTER)).pt(z(20. + BAR_H)).pb(z(12.)).gap(z(10.));
+        let mut col = v_flex().w_full().max_w(z(COLUMN + 2. * GUTTER)).mx_auto().px(z(GUTTER)).pt(z(20.)).pb(z(12.)).gap(z(10.));
         // Claude Code groups a run of actions into one "Worked for …" row.
         let is_step = |it: &Item| matches!(it, Item::Tool(_)) || matches!(it, Item::Permission(p) if p.answer.is_some());
         let mut idx = 0;
@@ -1345,6 +1396,7 @@ impl Moe {
             Item::Tool(t) => self.tool(s, idx, t, &p, cx),
             Item::Plan(steps) => self.plan(k, steps, &p),
             Item::Permission(perm) => self.permission(sid, idx, perm, &p, cx),
+            Item::Orchestrator { decision: Decision::Done, .. } => div().into_any_element(),
             Item::Orchestrator { decision, sent } => {
                 let color = match decision {
                     Decision::Done => p.green,
@@ -2440,8 +2492,8 @@ impl Render for Moe {
         // The chat column is the session's main tile; panes open beside it (crate::tiles).
         let chat_col = v_flex().size_full().min_w_0().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))).into_any_element();
         let main_area = match (self.current, &board) {
-            (Some(sid), None) => div().flex_1().min_w_0().h_full().child(self.tiles_view(sid, chat_col, &p, window, cx)).into_any_element(),
-            _ => div().flex_1().min_w_0().h_full().child(chat_col).into_any_element(),
+            (Some(sid), None) => div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(self.tiles_view(sid, chat_col, &p, window, cx)).into_any_element(),
+            _ => div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(chat_col).into_any_element(),
         };
         let booting = self.booting;
         v_flex()
@@ -2473,8 +2525,8 @@ impl Render for Moe {
             .on_action(cx.listener(|_, _: &Zoom, window, _| window.zoom_window()))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go(false, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.composer.update(cx, |s, cx| s.focus(window, cx))))
-            // The bar floats over the content: the chat scrolls under it, the side panels start
-            // below it, and the sidebar runs up under it (no root fill, so its blur shows).
+            // The bar floats over the top strip: the chat and panes start below it, and the
+            // sidebar runs up under it (no root fill, so the window's blur shows).
             .child(
                 h_flex()
                     .flex_1()
@@ -2482,8 +2534,8 @@ impl Render for Moe {
                     .child(self.sidebar(&p, cx))
                     .child(main_area)
                     .when(self.current.is_some(), |d| match self.artifact_panel(&p, cx) {
-                        Some(panel) => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(panel)),
-                        None => d.child(div().h_full().pt(z(BAR_H)).bg(p.content).child(self.inspector(&p, cx))),
+                        Some(panel) => d.child(div().h_full().pt(z(BAR_H)).child(div().h_full().bg(p.content).child(panel))),
+                        None => d.child(div().h_full().pt(z(BAR_H)).child(div().h_full().bg(p.content).child(self.inspector(&p, cx)))),
                     }),
             )
             .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(&p, cx)))

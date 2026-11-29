@@ -138,7 +138,7 @@ impl Moe {
         }
         v_flex()
             .size_full()
-            .pt(z(44. + 16.))
+            .pt(z(16.))
             .px(z(24.))
             .pb(z(20.))
             .gap(z(12.))

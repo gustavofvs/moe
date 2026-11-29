@@ -1372,7 +1372,10 @@ impl Moe {
         let ev = wit::Event::TurnEnd(wit::TurnEnd { session: wit_session(s), decision: kind, detail });
         self.plugins.emit(ev);
         let Some(s) = self.session_mut(sid) else { return };
-        s.t.items.push(Item::Orchestrator { decision, sent: prompt.is_some() });
+        // "Done" adds nothing the agent's own last message doesn't already say.
+        if decision != Decision::Done {
+            s.t.items.push(Item::Orchestrator { decision, sent: prompt.is_some() });
+        }
         if let Some(p) = prompt {
             s.rounds += 1;
             self.send_blocks(sid, vec![json!({"type": "text", "text": p})], cx);
@@ -1434,6 +1437,32 @@ impl Moe {
         }
         cx.spawn(async move |this, cx| {
             while let Some(call) = rx.next().await {
+                // read_terminal can wait for new output: it waits on its own, so other calls go on.
+                let wait = if call.req.tool == "read_terminal" { call.req.args["wait_for_output_ms"].as_u64().unwrap_or(0).min(30_000) } else { 0 };
+                if wait > 0 {
+                    cx.spawn({
+                        let this = this.clone();
+                        async move |cx| {
+                            let tab = call.req.args["tab_id"].as_str().map(str::to_string);
+                            let probe = |cx: &mut gpui::AsyncApp| this.update(cx, |this, _| this.term_probe(this.caller(&call.req), tab.as_deref())).ok().flatten();
+                            let before = probe(cx);
+                            let until = std::time::Instant::now() + Duration::from_millis(wait);
+                            let mut waited = true;
+                            while std::time::Instant::now() < until {
+                                cx.background_executor().timer(Duration::from_millis(100)).await;
+                                if probe(cx) != before {
+                                    waited = false;
+                                    break;
+                                }
+                            }
+                            let r = this.update(cx, |this, cx| this.handle_mcp(&call.req, cx)).unwrap_or_else(|_| Err("moe is closing".into()));
+                            let r = r.map(|t| if waited { format!("[waited {wait}ms: no new output]\n\n{t}") } else { t });
+                            let _ = call.reply.send(r);
+                        }
+                    })
+                    .detach();
+                    continue;
+                }
                 let r = this.update(cx, |this, cx| this.handle_mcp(&call.req, cx));
                 let _ = call.reply.send(r.unwrap_or_else(|_| Err("moe is closing".into())));
             }
@@ -1448,6 +1477,12 @@ impl Moe {
             "parent": s.parent.map(|p| p.to_string()), "plan": plan, "last_message": s.t.last_agent_text(),
             "turns": s.t.usage.turns, "tokens": s.t.usage.tokens,
         })
+    }
+
+    /// The session that made an MCP call (by key, or the numeric id older agents send).
+    pub fn caller(&self, req: &moe_mcp::Request) -> Option<u64> {
+        let v = req.from.as_deref()?;
+        self.sessions.iter().find(|s| s.key == v).map(|s| s.id).or_else(|| v.parse().ok())
     }
 
     fn handle_mcp(&mut self, req: &moe_mcp::Request, cx: &mut Context<Self>) -> Result<String, String> {
@@ -1541,6 +1576,7 @@ impl Moe {
                 Ok("Moe restarts in a moment; you keep running and it reattaches.".into())
             }
             "board_list" | "board_add" | "board_move" | "board_decide" | "spawn_worker" | "integrate" | "set_base_branch" | "adr" => self.board_tool(&req.tool, a, from, cx),
+            "run_in_terminal" | "read_terminal" | "open_terminal_tab" | "list_terminal_tabs" | "stop_terminal_tab" => self.terminal_tool(&req.tool, a, from, cx),
             other => Err(format!("unknown tool {other}")),
         }
     }

@@ -290,3 +290,7 @@ activity-panel = Activity panel
 changes-none = No changes since the last commit.
 tasks-none = No background tasks in this session.
 term-exited = [the shell ended: press any key for a new one]
+orch-agent = Main agent
+orch-agent-next = Applies the next time the orchestrator starts
+orch-workers = Workers
+model-default = Orchestrator's choice

@@ -1,9 +1,10 @@
 #!/bin/bash
 # Builds dist/Moe.app with the Liquid Glass icon (assets/Moe.icon).
-# PROFILE=debug ./bundle.sh packages the existing debug build (fast); the default is a release build.
+# Debug build by default (fast); PROFILE=release ./bundle.sh for an optimized one.
 set -e
 cd "$(dirname "$0")"
-PROFILE="${PROFILE:-release}"
+# Debug while Moe is under development; PROFILE=release for an optimized build.
+PROFILE="${PROFILE:-debug}"
 if [ "$PROFILE" = release ]; then cargo build --release -p moe; else cargo build -p moe; fi
 # Built-in plugins (TypeScript → wasm); rebuilt only when missing.
 [ -f assets/plugins/backboard.wasm ] || ./scripts/build-plugins.sh
@@ -39,7 +40,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 </dict></plist>
 EOF
-codesign --force --sign - --timestamp=none "$APP"
+# A stable identity keeps macOS privacy grants (TCC) and keychain access across rebuilds;
+# ad-hoc signatures change every build, so macOS asks again each time.
+SIGN_ID="${MOE_SIGN_ID:-675445212DA2B4E3C4A1AD973619C8DDB64476E3}"
+if security find-identity -v -p codesigning | grep -q "$SIGN_ID"; then
+  codesign --force --sign "$SIGN_ID" --timestamp=none "$APP"
+else
+  codesign --force --sign - --timestamp=none "$APP"
+fi
 # Make Finder and the Dock pick up the icon of a rebuilt bundle at the same path.
 touch "$APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" || true
