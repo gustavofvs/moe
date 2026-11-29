@@ -9,6 +9,8 @@ license.workspace = true
 # Wasm components against wit/moe-plugin.wit, sandboxed by wasmtime.
 wasmtime = { version = "49", default-features = false, features = ["component-model", "cranelift", "runtime", "std", "parallel-compilation", "cache"] }
 wasmtime-wasi = { version = "49", default-features = false, features = ["p2"] }
+moe-db.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

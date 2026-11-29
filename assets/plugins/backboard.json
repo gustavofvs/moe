@@ -1,10 +1,12 @@
 {
   "name": "backboard",
-  "version": "0.2.0",
-  "description": "Keeps Backboard in step with your sessions: gives agents the board's MCP, opens a task per session, closes it when the orchestrator verifies, and shows what is \"now\".",
+  "version": "0.3.0",
+  "description": "Syncs Moe's kanban with Backboard: a card becomes a task (lane → status, max 3 now), inbox/now tasks of your projects become cards. Plain chats never create tasks. Gives agents the board's MCP and shows what is \"now\".",
   "every": 5,
   "permissions": [
     "ui",
+    "board",
+    "read:~/git/acme",
     "read:/Applications/Backboard.app",
     "read:~/Applications/Backboard.app",
     "read:~/git/personal/backboard/dist",

@@ -14,6 +14,7 @@
 //! | \`read-text\`, \`exists\` | \`read:<path prefix>\` |
 //! | \`open\` | \`open:<path prefix>\` |
 //! | \`register-mcp\`, \`call-mcp\` | \`mcp:<command prefix>\` |
+//! | \`board.*\` and the \`card-moved\` event | \`board\` |
 
 mod mcp;
 
@@ -45,6 +46,19 @@ pub enum PluginError {
     Manifest(#[from] serde_json::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Why a `board` call failed; plugins see its text.
+#[derive(Debug, thiserror::Error)]
+enum BoardError {
+    #[error("{0}")]
+    Db(#[from] moe_db::DbError),
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("card {0} not found")]
+    NoCard(i64),
+    #[error("card {card} already has external id {external}")]
+    Linked { card: i64, external: String },
 }
 
 pub type Result<T, E = PluginError> = std::result::Result<T, E>;
@@ -138,6 +152,9 @@ struct State {
     shared: Arc<Mutex<Shared>>,
     wasi: WasiCtx,
     table: ResourceTable,
+    /// Moe's database, opened on the first `board` call.
+    db_path: PathBuf,
+    db: Option<moe_db::Db>,
 }
 
 impl WasiView for State {
@@ -166,6 +183,32 @@ impl State {
         format!("permission denied: {call} needs \"{needs}\" in plugin.json")
     }
 
+    /// The kanban database, for plugins with the `board` permission.
+    fn board_db(&mut self, call: &str) -> std::result::Result<&moe_db::Db, String> {
+        if !self.has("board") {
+            return Err(self.deny(call, "board"));
+        }
+        if self.db.is_none() {
+            let db = moe_db::Db::open(&self.db_path).map_err(|e| {
+                tracing::error!(plugin = %self.name, error = %e, "board: cannot open the database");
+                format!("board: {e}")
+            })?;
+            self.db = Some(db);
+        }
+        Ok(self.db.as_ref().expect("opened above"))
+    }
+
+    /// Runs a board call, logging why it failed.
+    fn board<T>(&mut self, call: &str, f: impl FnOnce(&moe_db::Db, &Path) -> std::result::Result<T, BoardError>) -> std::result::Result<T, String> {
+        let name = self.name.clone();
+        let path = self.db_path.clone();
+        let db = self.board_db(call)?;
+        f(db, &path).map_err(|e| {
+            tracing::warn!(plugin = %name, call, error = %e, "board call failed");
+            e.to_string()
+        })
+    }
+
     fn ui(&self, call: &str, f: impl FnOnce(&mut Shared)) -> std::result::Result<(), String> {
         if !self.has("ui") {
             return Err(self.deny(call, "ui"));
@@ -177,7 +220,65 @@ impl State {
     }
 }
 
-use bindings::moe::plugin::{app, fs, log, mcp as mcp_if, types, ui};
+use bindings::moe::plugin::{app, board as board_if, fs, log, mcp as mcp_if, types, ui};
+
+fn wit_card(c: moe_db::Card) -> board_if::Card {
+    board_if::Card { id: c.id, project: c.project, title: c.title, spec: c.spec, lane: c.lane, urgent: c.urgent, branch: c.branch, external_id: c.external_id, note: c.note }
+}
+
+impl board_if::Host for State {
+    fn list_cards(&mut self, project: Option<String>) -> std::result::Result<Vec<board_if::Card>, String> {
+        self.board("board.list", |db, _| Ok(db.cards(project.as_deref())?.into_iter().map(wit_card).collect()))
+    }
+
+    fn upsert(&mut self, c: board_if::NewCard) -> std::result::Result<i64, String> {
+        let name = self.name.clone();
+        self.board("board.upsert", |db, _| {
+            let id = db.upsert_external(&moe_db::NewCard {
+                project: c.project,
+                title: c.title,
+                spec: c.spec,
+                lane: c.lane,
+                urgent: c.urgent,
+                external_id: c.external_id,
+                note: c.note,
+                budget_tokens: None,
+            })?;
+            tracing::info!(plugin = %name, id, "plugin upserted a card");
+            Ok(id)
+        })
+    }
+
+    fn link(&mut self, id: i64, external_id: String) -> std::result::Result<(), String> {
+        let name = self.name.clone();
+        self.board("board.link", |db, path| {
+            let card = db.card(id).map_err(|e| match e {
+                moe_db::DbError::NoCard(n) => BoardError::NoCard(n),
+                e => e.into(),
+            })?;
+            if let Some(external) = card.external_id {
+                return Err(BoardError::Linked { card: id, external });
+            }
+            // shortcut: moe-db has no setter for external_id, so this one write uses its own
+            // connection; move it into moe-db (`Db::link_external`) when that crate is open.
+            let conn = rusqlite::Connection::open(path)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.execute("UPDATE cards SET external_id = ?2 WHERE id = ?1 AND external_id IS NULL", rusqlite::params![id, external_id])?;
+            db.log(id, "note", &format!("linked to {external_id}"))?;
+            tracing::info!(plugin = %name, id, external_id, "plugin linked a card");
+            Ok(())
+        })
+    }
+
+    fn move_to(&mut self, id: i64, lane: String, note: Option<String>) -> std::result::Result<board_if::Card, String> {
+        let name = self.name.clone();
+        self.board("board.move-to", |db, _| {
+            let card = db.move_card(id, &lane, None, note.as_deref())?;
+            tracing::info!(plugin = %name, id, lane, "plugin moved a card");
+            Ok(wit_card(card))
+        })
+    }
+}
 
 impl types::Host for State {}
 
@@ -315,7 +416,7 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
     bindings::Plugin::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s)?;
     // Empty WASI: nothing inherited, no preopens, no network.
     let wasi = WasiCtxBuilder::new().allow_tcp(false).allow_udp(false).allow_ip_name_lookup(false).build();
-    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new() };
+    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None };
     let mut store = Store::new(engine, state);
     store.set_epoch_deadline(EPOCH_BUDGET);
     let plugin = bindings::Plugin::instantiate(&mut store, &component, &linker)?;
@@ -326,6 +427,10 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
 const EPOCH_BUDGET: u64 = 300;
 
 fn dispatch(l: &mut Live, event: &wit::Event) {
+    // Card events carry board data: only plugins that may read the board see them.
+    if matches!(event, wit::Event::CardMoved(_)) && !l.store.data().has("board") {
+        return;
+    }
     l.store.set_epoch_deadline(EPOCH_BUDGET);
     if let Err(e) = l.plugin.moe_plugin_handler().call_on_event(&mut l.store, event) {
         tracing::error!(plugin = %l.m.name, error = %e, "plugin event failed");
@@ -437,6 +542,21 @@ impl Host {
         let _ = self.tx.send(Msg::Emit { event, only: None });
     }
 
+    /// A card changed lane (`from` is the lane it left; `card` holds the new one): tells the
+    /// plugins with the `board` permission. The app calls it after every `move_card`.
+    pub fn card_moved(&self, card: &moe_db::Card, from: &str) {
+        tracing::debug!(id = card.id, from, to = %card.lane, "card moved: telling plugins");
+        let event = wit::Event::CardMoved(wit::CardMoved {
+            id: card.id,
+            project: card.project.clone(),
+            title: card.title.clone(),
+            from_lane: from.into(),
+            to_lane: card.lane.clone(),
+            external_id: card.external_id.clone(),
+        });
+        let _ = self.tx.send(Msg::Emit { event, only: None });
+    }
+
     /// A click on something a plugin drew.
     pub fn action(&self, plugin: &str, action: String, session: Option<wit::Session>) {
         let _ = self.tx.send(Msg::Emit { event: wit::Event::Action(wit::ActionEvent { action, session }), only: Some(plugin.into()) });
@@ -521,7 +641,7 @@ mod tests {
     use super::*;
 
     fn state(perms: &[&str]) -> State {
-        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new() }
+        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None }
     }
 
     #[test]
@@ -538,6 +658,29 @@ mod tests {
         let band = wit_ui::Band { chips: vec![], buttons: vec![], metrics: vec![wit_ui::Metric { label: "a".into(), value: "1".into(), sub: None }], notice: None };
         assert!(ui::Host::set_band(&mut u, "b".into(), Some(band)).is_ok());
         assert_eq!(u.shared.lock().unwrap().bands.len(), 1);
+    }
+
+    #[test]
+    fn board_calls_need_the_permission_and_round_trip() {
+        let mut denied = state(&["ui"]);
+        assert!(board_if::Host::list_cards(&mut denied, None).unwrap_err().contains("board"));
+        let path = std::env::temp_dir().join(format!("moe-plugins-board-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = state(&["board"]);
+        s.db_path = path.clone();
+        let new = |ext: Option<&str>| board_if::NewCard { project: "p".into(), title: "t".into(), spec: String::new(), lane: None, urgent: true, external_id: ext.map(Into::into), note: None };
+        let a = board_if::Host::upsert(&mut s, new(None)).unwrap();
+        board_if::Host::link(&mut s, a, "backboard:1".into()).unwrap();
+        assert!(board_if::Host::link(&mut s, a, "backboard:2".into()).is_err());
+        assert_eq!(board_if::Host::upsert(&mut s, new(Some("backboard:1"))).unwrap(), a, "same external id updates in place");
+        let moved = board_if::Host::move_to(&mut s, a, "needs_you".into(), Some("why".into())).unwrap();
+        assert_eq!((moved.lane.as_str(), moved.external_id.as_deref()), ("needs_you", Some("backboard:1")));
+        assert!(board_if::Host::move_to(&mut s, a, "nope".into(), None).is_err());
+        assert_eq!(board_if::Host::list_cards(&mut s, Some("p".into())).unwrap().len(), 1);
+        assert!(board_if::Host::list_cards(&mut s, Some("other".into())).unwrap().is_empty());
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
     }
 
     #[test]
