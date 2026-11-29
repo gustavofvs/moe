@@ -235,3 +235,7 @@ worker-starting = starting
 worker-working = working
 worker-working-for = working for { $m } min
 worker-idle = stopped
+proj-branch = Switch branch
+proj-remove = Remove from list
+branch-switched = Now on { $branch }
+orchestrator = Orchestrator

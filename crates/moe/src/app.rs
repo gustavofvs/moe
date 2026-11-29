@@ -537,6 +537,7 @@ impl Moe {
     pub fn new_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.cwd = dir;
         self.current = None;
+        self.board = None;
         self.composer.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -563,6 +564,36 @@ impl Moe {
         self.cwd = p;
         self.save_settings();
         self.new_session(window, cx);
+    }
+
+    /// Checks out `branch` in the project's main checkout (refused by git when local
+    /// changes would be lost; the error shows in a notification).
+    pub fn switch_branch(&mut self, project: PathBuf, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::WindowExt as _;
+        let out = std::process::Command::new("git").arg("-C").arg(&project).args(["switch", &branch]).output();
+        match out {
+            Ok(o) if o.status.success() => {
+                tracing::info!(project = %project.display(), %branch, "branch switched");
+                window.push_notification(self.i18n.ta("branch-switched", &[("branch", branch.into())]), cx);
+                self.refresh_git(project.clone(), cx);
+                self.discover_worktrees(project, cx);
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                tracing::warn!(project = %project.display(), %branch, %err, "branch switch refused");
+                window.push_notification(gpui_component::notification::Notification::error(err), cx);
+            }
+            Err(e) => tracing::error!(error = %e, "git not runnable"),
+        }
+        cx.notify();
+    }
+
+    /// Takes the project out of the sidebar (its folder and sessions stay on disk).
+    pub fn remove_project(&mut self, project: &std::path::Path, cx: &mut Context<Self>) {
+        self.projects.retain(|p| p != project);
+        self.save_settings();
+        tracing::info!(project = %project.display(), "project removed from the sidebar");
+        cx.notify();
     }
 
     pub fn toggle_project(&mut self, p: PathBuf, cx: &mut Context<Self>) {
@@ -608,6 +639,7 @@ impl Moe {
 
     pub fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.current = None;
+        self.board = None;
         self.composer.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -1479,6 +1511,15 @@ fn resolve_icon(project: &std::path::Path) -> Option<PathBuf> {
             ok.then_some(file)
         }
     }
+}
+
+/// Local branches of a repo, current first.
+pub fn local_branches(dir: &std::path::Path) -> Vec<(String, bool)> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["branch", "--format=%(HEAD)%(refname:short)", "--sort=-committerdate"]).output();
+    let Ok(o) = out else { return vec![] };
+    let mut v: Vec<(String, bool)> = String::from_utf8_lossy(&o.stdout).lines().map(|l| (l.trim_start_matches(['*', ' ']).to_string(), l.starts_with('*'))).filter(|(b, _)| !b.is_empty()).collect();
+    v.sort_by_key(|(_, cur)| !cur);
+    v
 }
 
 fn git_changes(dir: &std::path::Path) -> Option<(u64, u64, usize)> {

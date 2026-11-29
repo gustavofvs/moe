@@ -112,6 +112,7 @@ impl Moe {
                     .id(SharedString::from(format!("lane-{lane}")))
                     .flex_1()
                     .min_w(z(118.))
+                    .overflow_hidden()
                     .max_h_full()
                     .rounded(z(12.))
                     .bg(p.fill.opacity(0.6))
@@ -130,9 +131,10 @@ impl Moe {
                             .text_size(z(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.muted)
-                            .when_some(accent, |d, a| d.child(div().size(z(7.)).rounded_full().bg(a)))
-                            .child(i.t(&format!("lane-{lane}")))
-                            .child(div().text_color(p.subtle).font_weight(FontWeight::NORMAL).child(in_lane.len().to_string())),
+                            .min_w_0()
+                            .when_some(accent, |d, a| d.child(div().flex_none().size(z(7.)).rounded_full().bg(a)))
+                            .child(div().min_w_0().truncate().child(i.t(&format!("lane-{lane}"))))
+                            .child(div().flex_none().text_color(p.subtle).font_weight(FontWeight::NORMAL).child(in_lane.len().to_string())),
                     )
                     .child(list),
             );

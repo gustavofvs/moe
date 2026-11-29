@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{self, Textarea};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::TextView;
 use gpui_component::menu::ContextMenuExt as _;
@@ -412,10 +412,69 @@ impl Moe {
                                 this.select_project(pa.clone(), window, cx);
                             })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pb.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pb.clone(), cx)))
+                    .context_menu({
+                        let (entity, proj) = (cx.entity(), proj.clone());
+                        let tr = (i.t("proj-branch"), i.t("finder"), i.t("proj-remove"), i.t("m-board"));
+                        move |menu, window, cx| {
+                            // Branches are read when the menu opens, so the list is current.
+                            let branches = crate::app::local_branches(&proj);
+                            let (e1, p1) = (entity.clone(), proj.clone());
+                            let sub = PopupMenu::build(window, cx, move |mut m, _, _| {
+                                for (b, current) in &branches {
+                                    let (e, p, b) = (e1.clone(), p1.clone(), b.clone());
+                                    m = m.item(PopupMenuItem::new(b.clone()).checked(*current).on_click(move |_, window, cx| {
+                                        let (p, b) = (p.clone(), b.clone());
+                                        e.update(cx, |m, cx| m.switch_branch(p, b, window, cx));
+                                    }));
+                                }
+                                m.max_h(z(420.)).scrollable(true)
+                            });
+                            let (e2, p2, e3, p3, e4, p4) = (entity.clone(), proj.clone(), entity.clone(), proj.clone(), entity.clone(), proj.clone());
+                            menu.item(PopupMenuItem::submenu(tr.0.clone(), sub))
+                                .item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
+                                .item(PopupMenuItem::new(tr.1.clone()).on_click(move |_, _, _| {
+                                    let _ = std::process::Command::new("open").arg(&p2).spawn();
+                                    let _ = &e2;
+                                }))
+                                .separator()
+                                .item(PopupMenuItem::new(tr.2.clone()).on_click(move |_, _, cx| e3.update(cx, |m, cx| m.remove_project(&p3, cx))))
+                        }
+                    }),
             );
             if folded {
                 continue;
+            }
+            // The orchestrator is the project's main agent: its own row under the project,
+            // outside any branch, with its workers beneath it.
+            {
+                let coord = self.coordinator(proj).and_then(|c| self.sessions.iter().find(|s| s.id == c));
+                let busy = coord.is_some_and(|c| c.running || c.connecting);
+                let on = self.board.as_deref() == Some(proj.as_path()) || coord.is_some_and(|c| self.current == Some(c.id));
+                let pc = proj.clone();
+                list = list.child(
+                    h_flex()
+                        .id(eid("orch-row", n as u64))
+                        .w_full()
+                        .h(z(ROW_H))
+                        .pl(z(10.))
+                        .pr(z(8.))
+                        .gap(z(8.))
+                        .rounded(z(8.))
+                        .cursor_pointer()
+                        .text_size(z(14.))
+                        .when(on, |d| d.bg(p.sel))
+                        .when(!on, |d| d.hover(move |st| st.bg(p.hover)))
+                        .child(if busy { glyph_n("orch-row-glyph", n as u64, p.acc).into_any_element() } else { icon(bx!("sitemap"), 15., if coord.is_some() { p.muted } else { p.subtle }).into_any_element() })
+                        .child(div().flex_1().min_w_0().truncate().text_color(if coord.is_some() { p.text } else { p.muted }).child(i.t("orchestrator")))
+                        .when_some(coord.map(|c| c.last_activity), |d, t| d.child(div().text_size(z(12.)).text_color(p.subtle).child(ago(t))))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_board(pc.clone(), cx))),
+                );
+                if let Some(c) = coord {
+                    for w in self.sessions.iter().filter(|w| w.parent == Some(c.id) && !w.archived) {
+                        list = list.child(self.session_row(w, 26., p, cx));
+                    }
+                }
             }
             // Worktrees nobody opened a session in yet stay folded, like Claude's "Hiding N worktrees".
             let wts = self.worktrees.get(proj).cloned().unwrap_or_default();
@@ -450,7 +509,7 @@ impl Moe {
             }
             // Sessions grouped by (folder, branch): the main checkout first, then worktrees.
             let mut groups: Vec<(PathBuf, String, bool)> = vec![];
-            for s in self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && (&s.cwd == proj || wts.iter().any(|w| w.path == s.cwd))) {
+            for s in self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.role == "chat" && (&s.cwd == proj || wts.iter().any(|w| w.path == s.cwd))) {
                 let b = s.branch_name.clone().unwrap_or_else(|| "—".into());
                 if !groups.iter().any(|(d, gb, _)| d == &s.cwd && gb == &b) {
                     groups.push((s.cwd.clone(), b, &s.cwd == proj));
@@ -458,7 +517,7 @@ impl Moe {
             }
             groups.sort_by_key(|g| !g.2);
             for (dir, b, main) in groups {
-                let in_group: Vec<&Session> = self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.cwd == dir && s.branch_name.clone().unwrap_or_else(|| "—".into()) == b).collect();
+                let in_group: Vec<&Session> = self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.role == "chat" && s.cwd == dir && s.branch_name.clone().unwrap_or_else(|| "—".into()) == b).collect();
                 let last = in_group.iter().map(|s| s.last_activity).max();
                 list = list.child(self.branch_row(hash(&format!("{}{b}", dir.display())), &b, main, last, dir.clone(), p, cx));
                 for s in in_group {
@@ -1861,6 +1920,10 @@ fn row_box() -> gpui::Div {
 }
 
 /// Claude Code's working glyph: ·✢✳✶✻✽ and back, 120 ms a frame.
+fn glyph_n(id: &'static str, n: u64, color: Hsla) -> impl IntoElement {
+    thinking_glyph(eid(id, n), color)
+}
+
 pub(crate) fn glyph(id: &'static str, color: Hsla) -> impl IntoElement {
     thinking_glyph(ElementId::Name(id.into()), color)
 }
