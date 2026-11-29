@@ -44,7 +44,15 @@ impl Settings {
             Value::Null
         });
         let s = |k: &str| v[k].as_str().map(str::to_string);
-        let projects = v["projects"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+        let mut projects: Vec<PathBuf> = v["projects"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+        // Workers' worktrees that older versions saved as projects by mistake.
+        projects.retain(|p| {
+            let worker = crate::orchestra::is_worker_worktree(p);
+            if worker {
+                tracing::info!(project = %p.display(), "worker worktree dropped from the projects");
+            }
+            !worker
+        });
         let map = |k: &str| -> BTreeMap<String, String> { v[k].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default() };
         let plugins = v["plugins"].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_bool().map(|b| (k.clone(), b))).collect()).unwrap_or_default();
         Settings {
