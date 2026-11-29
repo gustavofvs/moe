@@ -1,0 +1,368 @@
+//! Detached agent holder ("dtach for ACP"): one `moe hold` process per agent session owns the
+//! agent, journals its stdout with sequence numbers and replays to whichever Moe attaches over
+//! a Unix socket, so Moe can restart without killing the agent.
+//!
+//! Wire format, one JSON object per line. Client to holder: `{"moe_hold":"attach","from":N}`
+//! first, then raw lines for the agent's stdin (or `{"moe_hold":"kill"}`). Holder to client:
+//! `{"seq":N,"line":"<agent line>"}` and finally `{"exit":"<stderr tail>"}`.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::{AcpError, AgentKind, Result, start_child, tail_collector};
+
+const JOURNAL_CAP: usize = 64 << 20;
+/// How long a holder whose agent exited waits for a Moe to collect the exit notice.
+const GRACE: Duration = Duration::from_secs(600);
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+pub fn run_dir() -> PathBuf {
+    home().join("Library/Application Support/Moe/run")
+}
+
+pub fn sock_path(key: &str) -> PathBuf {
+    run_dir().join(format!("{key}.sock"))
+}
+
+fn alive_at(sock: &Path) -> bool {
+    UnixStream::connect(sock).is_ok()
+}
+
+/// A holder answers on that session's socket.
+pub fn alive(key: &str) -> bool {
+    alive_at(&sock_path(key))
+}
+
+fn check_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.contains(['/', '\0']) {
+        return Err(AcpError::Hold(format!("bad key {key:?}")));
+    }
+    Ok(())
+}
+
+/// Starts `<current_exe> hold ...` fully detached and waits until its socket answers.
+pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
+    check_key(key)?;
+    let sock = sock_path(key);
+    if alive_at(&sock) {
+        tracing::info!(key, "holder already running");
+        return Ok(sock);
+    }
+    let (program, args) = kind.command();
+    let logs = home().join("Library/Logs/Moe");
+    std::fs::create_dir_all(&logs)?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join(format!("hold-{key}.log")))?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["hold", "--key", key, "--cwd"])
+        .arg(cwd)
+        .arg("--")
+        .arg(program)
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    tracing::info!(key, pid = child.id(), "holder started");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if alive_at(&sock) {
+            std::thread::spawn(move || drop(child.wait())); // reap it when it ends, without ever killing it
+            return Ok(sock);
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(AcpError::Hold(format!("holder exited early ({status}); see hold-{key}.log")));
+        }
+        if Instant::now() > deadline {
+            return Err(AcpError::Hold(format!("holder socket did not come up; see hold-{key}.log")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `moe hold --key K --cwd DIR -- PROGRAM ARGS...`
+pub fn run_cli(args: &[String]) -> Result<()> {
+    let usage = || AcpError::Hold("usage: moe hold --key K --cwd DIR -- PROGRAM [ARGS...]".into());
+    let (mut key, mut cwd, mut it) = (None, None, args.iter());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--key" => key = it.next(),
+            "--cwd" => cwd = it.next(),
+            "--" => {
+                let rest: Vec<String> = it.cloned().collect();
+                let (program, args) = rest.split_first().ok_or_else(usage)?;
+                return serve(key.ok_or_else(usage)?, Path::new(cwd.ok_or_else(usage)?), program, args);
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Err(usage())
+}
+
+/// Agent lines by sequence number, oldest dropped past a byte cap.
+struct Journal {
+    lines: VecDeque<(u64, String)>,
+    bytes: usize,
+    cap: usize,
+    last: u64,
+}
+
+impl Journal {
+    fn new(cap: usize) -> Self {
+        Journal { lines: VecDeque::new(), bytes: 0, cap, last: 0 }
+    }
+
+    fn push(&mut self, line: String) -> u64 {
+        self.last += 1;
+        self.bytes += line.len();
+        self.lines.push_back((self.last, line));
+        while self.bytes > self.cap && self.lines.len() > 1 {
+            if let Some((_, old)) = self.lines.pop_front() {
+                self.bytes -= old.len();
+            }
+        }
+        self.last
+    }
+
+    fn since(&self, seq: u64) -> impl Iterator<Item = &(u64, String)> {
+        self.lines.iter().filter(move |(s, _)| *s > seq)
+    }
+}
+
+fn frame(seq: u64, line: &str) -> String {
+    json!({"seq": seq, "line": line}).to_string()
+}
+
+fn exit_frame(tail: &str) -> String {
+    json!({"exit": tail}).to_string()
+}
+
+struct State {
+    journal: Journal,
+    client: Option<(u64, UnixStream)>,
+    generation: u64,
+    exit: Option<(String, Instant)>,
+    delivered: bool,
+}
+
+impl State {
+    /// Writes to the attached client; one that cannot keep up is dropped (the journal still has it).
+    fn send(&mut self, text: &str) -> bool {
+        let Some((_, c)) = &mut self.client else { return false };
+        if writeln!(c, "{text}").is_ok() {
+            return true;
+        }
+        tracing::warn!("client write failed; detaching it");
+        self.client = None;
+        false
+    }
+}
+
+/// Body of `moe hold`: runs until the agent exits and the exit was delivered (or the grace passed).
+pub fn serve(key: &str, cwd: &Path, program: &str, args: &[String]) -> Result<()> {
+    check_key(key)?;
+    let dir = run_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    serve_at(&sock_path(key), cwd, program, args, GRACE)
+}
+
+fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Duration) -> Result<()> {
+    if alive_at(sock) {
+        return Err(AcpError::Hold(format!("{} already has a holder", sock.display())));
+    }
+    let mut child = start_child(program, args, cwd)?;
+    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or(AcpError::Pipe("stdin"))?));
+    let stdout = child.stdout.take().ok_or(AcpError::Pipe("stdout"))?;
+    let tail = tail_collector(child.stderr.take().ok_or(AcpError::Pipe("stderr"))?);
+    let child = Arc::new(Mutex::new(child));
+    let _ = std::fs::remove_file(sock); // stale socket of a dead holder
+    let listener = UnixListener::bind(sock)?;
+    listener.set_nonblocking(true)?;
+    tracing::info!(sock = %sock.display(), "holder listening");
+
+    let state = Arc::new(Mutex::new(State { journal: Journal::new(JOURNAL_CAP), client: None, generation: 0, exit: None, delivered: false }));
+    {
+        let (state, child) = (state.clone(), child.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let mut st = state.lock().unwrap();
+                let seq = st.journal.push(line.clone());
+                st.send(&frame(seq, &line));
+            }
+            let status = loop {
+                if let Some(s) = child.lock().unwrap().try_wait().ok().flatten() {
+                    break Some(s);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let tail = tail.lock().unwrap().trim().to_string();
+            tracing::info!(?status, "agent exited");
+            let mut st = state.lock().unwrap();
+            st.exit = Some((tail.clone(), Instant::now()));
+            st.delivered = st.send(&exit_frame(&tail));
+        });
+    }
+
+    loop {
+        match listener.accept() {
+            Ok((conn, _)) => {
+                let _ = conn.set_nonblocking(false);
+                let (state, stdin, child) = (state.clone(), stdin.clone(), child.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = handle(conn, &state, &stdin, &child) {
+                        tracing::debug!(error = %e, "client connection ended");
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => tracing::warn!(error = %e, "accept failed"),
+        }
+        let st = state.lock().unwrap();
+        if st.exit.as_ref().is_some_and(|(_, at)| st.delivered || at.elapsed() > grace) {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(sock);
+    tracing::info!("holder done");
+    Ok(())
+}
+
+fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(conn.try_clone()?);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let hello: Value = serde_json::from_str(first.trim()).unwrap_or_default();
+    if hello["moe_hold"] != "attach" {
+        return Ok(()); // a liveness probe, or noise
+    }
+    let from = hello["from"].as_u64().unwrap_or(0);
+    let mut live = conn.try_clone()?;
+    live.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mine = {
+        let mut guard = state.lock().unwrap();
+        let st = &mut *guard;
+        if let Some((_, old)) = st.client.take() {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
+        st.generation += 1;
+        let mut ok = true;
+        for (seq, line) in st.journal.since(from) {
+            if writeln!(live, "{}", frame(*seq, line)).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        tracing::info!(from, last = st.journal.last, "client attached");
+        if let (true, Some((tail, _))) = (ok, &st.exit) {
+            st.delivered = writeln!(live, "{}", exit_frame(tail)).is_ok();
+        }
+        if ok {
+            st.client = Some((st.generation, live));
+        }
+        st.generation
+    };
+    for line in reader.lines() {
+        let line = line?;
+        if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["moe_hold"] == "kill") {
+            tracing::info!("kill requested");
+            let _ = child.lock().unwrap().kill();
+            continue;
+        }
+        let mut w = stdin.lock().unwrap();
+        writeln!(w, "{line}")?;
+        w.flush()?;
+    }
+    let mut st = state.lock().unwrap();
+    if st.client.as_ref().is_some_and(|(g, _)| *g == mine) {
+        st.client = None;
+        tracing::info!("client detached; the agent keeps running");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Client, Event};
+    use futures::channel::mpsc::UnboundedReceiver;
+
+    #[test]
+    fn journal_replays_from_a_seq_and_drops_the_oldest() {
+        let mut j = Journal::new(10);
+        for l in ["aaaa", "bbbb", "cccc"] {
+            j.push(l.into());
+        }
+        assert_eq!(j.since(0).map(|(s, _)| *s).collect::<Vec<_>>(), [2, 3], "oldest dropped past the cap");
+        assert_eq!(j.since(2).map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["cccc"]);
+        assert_eq!(j.since(3).count(), 0);
+    }
+
+    fn next(rx: &mut UnboundedReceiver<Event>) -> Event {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            match rx.try_recv() {
+                Ok(e) => return e,
+                Err(futures::channel::mpsc::TryRecvError::Empty) => {}
+                Err(e) => panic!("channel closed: {e:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no event in 10s");
+    }
+
+    /// A fake agent behind a real socket: replay from a seq, an orphan response, the exit notice.
+    #[test]
+    fn holder_replays_and_survives_a_client() {
+        let dir = std::env::temp_dir().join(format!("moe-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agent.sh");
+        std::fs::write(
+            &script,
+            r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":2}}'
+read l
+echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
+        )
+        .unwrap();
+        let sock = dir.join("h.sock");
+        let server = {
+            let (sock, dir, script) = (sock.clone(), dir.clone(), script.display().to_string());
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &[script], Duration::from_secs(5)).unwrap())
+        };
+        while !alive_at(&sock) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (c1, mut rx1) = Client::attach(&sock, 0).unwrap();
+        for n in 1..=2 {
+            assert!(matches!(next(&mut rx1), Event::Update(v) if v["n"] == n));
+        }
+        while c1.seq() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(c1); // Moe goes away; the agent keeps running
+
+        let (c2, mut rx2) = Client::attach(&sock, 1).unwrap();
+        assert!(matches!(next(&mut rx2), Event::Update(v) if v["n"] == 2), "only lines after seq 1 are replayed");
+        let _ = c2.request("ping", json!({}));
+        assert!(matches!(next(&mut rx2), Event::Orphan(v) if v["id"] == 99));
+        assert!(matches!(next(&mut rx2), Event::Exited(_)));
+        server.join().unwrap();
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

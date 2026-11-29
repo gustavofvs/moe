@@ -909,6 +909,7 @@ impl Moe {
         match ev {
             Event::Loaded => s.replaying = false,
             Event::Update(params) => s.t.apply(&params),
+            Event::Orphan(_) => {} // integrator: handle the result of a turn that ended while Moe was away
             Event::Permission { id, params } => {
                 s.t.push_permission(id.clone(), &params);
                 let last = s.t.items.len() - 1;

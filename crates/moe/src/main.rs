@@ -110,7 +110,11 @@ fn main() -> Result<()> {
             let kind = args.get(2).ok_or_else(|| eyre!("usage: moe acp <claude|codex>"))?;
             return moe_adapters::serve(kind).wrap_err_with(|| format!("{kind} adapter failed"));
         }
-        Some(other) if !other.starts_with('-') => return Err(eyre!("unknown subcommand {other} (expected mcp or acp)")),
+        Some("hold") => {
+            init_tracing(true);
+            return moe_acp::hold::run_cli(&args[2..]).wrap_err("agent holder failed");
+        }
+        Some(other) if !other.starts_with('-') => return Err(eyre!("unknown subcommand {other} (expected mcp, acp or hold)")),
         _ => {}
     }
     init_tracing(true);
