@@ -33,7 +33,8 @@ export const addedId = (out: string): number | undefined => {
 /** "<repo>:moe/card-N": the branch of a Moe worker (Session.branch, a task's branch). */
 export const isWorkerBranch = (branch: string | null | undefined): boolean => /:moe\/card-\d+$/.test(branch ?? "");
 
-const normTitle = (t: string): string => fitTitle(t).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+// Combining marks by range: the plugin's JS engine has no \p{M} regex escapes (the build fails).
+const normTitle = (t: string): string => fitTitle(t).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
 export interface BackboardTask {
   id: number;
