@@ -18,7 +18,7 @@ npm run install-plugin            # copies it to ~/Library/Application Support/M
 ```
 
 ```ts
-import { definePlugin, ui, mcp, fs, app, log } from "@moe/plugin-sdk";
+import { definePlugin, ui, mcp, exec, fs, app, log } from "@moe/plugin-sdk";
 
 export default definePlugin({
   load() { log.info("hello"); },
@@ -38,6 +38,7 @@ Every call that leaves the sandbox needs a permission in `plugin.json`:
 | `app.open` | `open:<path prefix>` |
 | `fs.readText`, `fs.readJson`, `fs.exists` | `read:<path prefix>` |
 | `mcp.register`, `mcp.call` | `mcp:<command prefix>` |
+| `exec.run` | `exec:<command prefix>` (an exact path, e.g. `exec:~/.cargo/bin/deploy`; no shell) |
 | `board.list`, `board.upsert`, `board.link`, `board.move`, `cardMoved` event | `board` |
 
 A denied call throws `MoeError` with the permission it needs. The contract underneath is

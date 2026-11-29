@@ -2,11 +2,12 @@
  * @moe/plugin-sdk — write Moe plugins in TypeScript.
  *
  * A plugin is a sandboxed WebAssembly component (wit/moe-plugin.wit). This SDK wraps the
- * raw WIT imports in small namespaces (`ui`, `fs`, `mcp`, `app`, `board`, `log`), turns their
+ * raw WIT imports in small namespaces (`ui`, `fs`, `mcp`, `exec`, `app`, `board`, `log`), turns their
  * `result<_, string>` errors into `MoeError`, and routes events to named handlers.
  */
 import * as rawApp from "moe:plugin/app@0.1.0";
 import * as rawBoard from "moe:plugin/board@0.1.0";
+import * as rawExec from "moe:plugin/exec@0.1.0";
 import * as rawFs from "moe:plugin/fs@0.1.0";
 import * as rawLog from "moe:plugin/log@0.1.0";
 import * as rawMcp from "moe:plugin/mcp@0.1.0";
@@ -22,6 +23,7 @@ export type Band = Partial<rawUi.Band>;
 export type Panel = rawUi.Panel;
 export type PanelItem = rawUi.Item;
 export type Color = rawUi.Color;
+export type ExecOutput = rawExec.Output;
 export type McpServer = Omit<rawMcp.Server, "env"> & { env?: Record<string, string> };
 
 /** A host call was refused (missing permission) or failed. `message` says which. */
@@ -107,6 +109,12 @@ export const mcp = {
   call(command: string, args: string[], tool: string, input: Record<string, unknown> = {}): string {
     return wrap(`mcp.call ${tool}`, () => rawMcp.call(command, args, tool, JSON.stringify(input)));
   },
+};
+
+/** Runs a program, no shell. Needs "exec:<command prefix>" (an exact path, "~/" expanded). */
+export const exec = {
+  /** Runs `command` with `args` as argv in `cwd` (default: home); killed after 120 s, 1 MB per stream. Throws only when it could not run. */
+  run: (command: string, args: string[] = [], cwd?: string): ExecOutput => wrap(`exec.run ${command}`, () => rawExec.run(command, args, cwd)),
 };
 
 /** Moe's kanban. Needs "board". */
