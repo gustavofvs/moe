@@ -1541,7 +1541,7 @@ impl Moe {
         // Claude: live → the current step, shimmering; settled → a summary of what was done
         // ("Ran 4 commands, read icon.png, Used backboard"). Time only past a minute.
         let label: AnyElement = if live {
-            let current = tools.last().map(|t| one_line(&t.title.replace(&base, ""))).unwrap_or_default();
+            let current = tools.last().map(|t| tool_text(i, t, &base)).unwrap_or_default();
             let secs = s.turn_started.map_or(0, |t| t.elapsed().as_secs());
             h_flex()
                 .gap(z(6.))
@@ -1558,7 +1558,7 @@ impl Moe {
                     let verb = i.t(if t.kind == "read" { "verb-read" } else { "verb-edited" });
                     h_flex().gap(z(5.)).min_w_0().child(div().text_color(p.subtle).child(verb)).child(div().min_w_0().truncate().text_color(p.text).child(file)).into_any_element()
                 }
-                _ => div().min_w_0().truncate().child(one_line(&t.title.replace(&base, ""))).into_any_element(),
+                _ => div().min_w_0().truncate().child(tool_text(i, t, &base)).into_any_element(),
             }
         } else {
             let mut text = steps_summary(i, &tools, &base);
@@ -1610,6 +1610,8 @@ impl Moe {
         let (rem, add) = t.diffs.iter().map(Diff::stats).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         // Claude says "finished" only for commands.
         let suffix = match t.status {
+            // An MCP row already says it ("Failed to use …").
+            _ if t.server.is_some() => String::new(),
             ToolStatus::Done if t.kind == "execute" => i.t("tool-done"),
             ToolStatus::Failed => i.t("tool-failed"),
             _ => String::new(),
@@ -1624,7 +1626,7 @@ impl Moe {
             .text_color(p.muted)
             .hover(move |st| st.text_color(p.text))
             .child(status)
-            .child(div().min_w_0().truncate().child(format!("{} {suffix}", one_line(&rel(&t.title)))))
+            .child(div().min_w_0().truncate().child(format!("{} {suffix}", tool_text(i, t, &base))))
             .when(add + rem > 0, |d| {
                 d.child(h_flex().gap(z(4.)).text_size(z(12.)).font_family(mono.clone()).child(div().text_color(p.green).child(format!("+{add}"))).child(div().text_color(p.red).child(format!("−{rem}"))))
             })
@@ -2492,6 +2494,20 @@ fn context_ring(pct: f32, p: &Pal) -> AnyElement {
 }
 
 /// "Ran 2 commands, read calc.py, Used backboard" for a settled group of steps.
+/// A tool's one-line text; an MCP call reads like Claude's: "Used backboard: list tasks".
+fn tool_text(i: &moe_i18n::I18n, t: &Tool, base: &str) -> String {
+    let title = one_line(&t.title.replace(base, ""));
+    if t.server.is_none() {
+        return title;
+    }
+    let key = match t.status {
+        ToolStatus::Done => "mcp-used",
+        ToolStatus::Failed => "mcp-failed",
+        ToolStatus::Pending | ToolStatus::Running => "mcp-using",
+    };
+    i.ta(key, &[("label", title.into())])
+}
+
 fn steps_summary(i: &moe_i18n::I18n, tools: &[&Tool], base: &str) -> String {
     let name = |t: &Tool| {
         let s = t.title.replace(base, "");
@@ -2520,12 +2536,12 @@ fn steps_summary(i: &moe_i18n::I18n, tools: &[&Tool], base: &str) -> String {
     if tools.iter().any(|t| t.title.contains("ToolSearch")) {
         parts.push(i.t("sum-tools"));
     }
-    let mut servers: Vec<String> = tools.iter().filter_map(|t| t.title.split_once(" · ").map(|(s, _)| s.to_string())).collect();
+    let mut servers: Vec<String> = tools.iter().filter_map(|t| t.server.clone()).collect();
     servers.dedup();
     for s in servers {
         parts.push(i.ta("sum-used", &[("name", s.into())]));
     }
-    let other = tools.iter().filter(|t| t.kind == "other" && !t.title.contains(" · ") && !t.title.contains("ToolSearch")).count();
+    let other = tools.iter().filter(|t| t.kind == "other" && t.server.is_none() && !t.title.contains("ToolSearch")).count();
     if other > 0 {
         parts.push(i.ta("sum-other", &[("n", other.into())]));
     }

@@ -301,7 +301,13 @@ pub(crate) fn tool_kind(name: &str) -> &'static str {
     }
 }
 
-pub(crate) fn tool_title(name: &str, input: &Value) -> String {
+/// `mcp__<server>__<tool>` → (server, tool); the server may hold single underscores.
+pub(crate) fn mcp_parts(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("mcp__")?.rsplit_once("__").filter(|(s, t)| !s.is_empty() && !t.is_empty())
+}
+
+/// `display` is the CLI's `tool_use_meta[].display_name` for the call, when it sent one.
+pub(crate) fn tool_title(name: &str, input: &Value, display: Option<&str>) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or_default();
     match name {
         "Bash" => input["description"].as_str().map_or_else(|| s("command").to_string(), str::to_string),
@@ -312,7 +318,7 @@ pub(crate) fn tool_title(name: &str, input: &Value) -> String {
         "Task" | "Agent" => format!("Agent: {}", s("description")),
         // Code Mode: one JavaScript script per call; its description says what it does.
         "REPL" => input["description"].as_str().map_or_else(|| "Script".to_string(), str::to_string),
-        n if n.starts_with("mcp__") => n.trim_start_matches("mcp__").replace("__", " · "),
+        n if let Some((server, tool)) = mcp_parts(n) => crate::mcp_label(server, tool, display),
         n => n.to_string(),
     }
 }
@@ -326,6 +332,24 @@ pub(crate) fn edit_content(name: &str, input: &Value) -> Vec<Value> {
         "MultiEdit" => input["edits"].as_array().map(|a| a.iter().map(|e| json!({"type": "diff", "path": path, "oldText": e["old_string"], "newText": e["new_string"]})).collect()).unwrap_or_default(),
         _ => vec![],
     }
+}
+
+/// ACP `tool_call` for the `tool_use` block `b` of the assistant message `v`. MCP calls carry their
+/// server in `_meta.moe.server` and the CLI's display name (`tool_use_meta`) in the title.
+fn tool_call(v: &Value, b: &Value) -> Value {
+    let name = b["name"].as_str().unwrap_or_default();
+    let input = &b["input"];
+    let display = v["tool_use_meta"].as_array().and_then(|a| a.iter().find(|m| m["id"] == b["id"])).and_then(|m| m["display_name"].as_str());
+    // A Code Mode script shows as its code, like a command.
+    let raw = if name == "REPL" { json!({"command": input["code"], "description": input["description"]}) } else { input.clone() };
+    let mut call = json!({
+        "sessionUpdate": "tool_call", "toolCallId": b["id"], "title": tool_title(name, input, display), "kind": tool_kind(name),
+        "status": "in_progress", "rawInput": raw, "content": edit_content(name, input),
+    });
+    if let Some((server, _)) = mcp_parts(name) {
+        call["_meta"] = json!({"moe": {"server": server.replace('_', " ")}});
+    }
+    call
 }
 
 /// Tool result content (string or blocks) → ACP tool content.
@@ -401,12 +425,7 @@ impl Translate {
                                 self.up(json!({"sessionUpdate": "plan", "entries": entries}));
                                 continue;
                             }
-                            // A Code Mode script shows as its code, like a command.
-                            let raw = if name == "REPL" { json!({"command": input["code"], "description": input["description"]}) } else { input.clone() };
-                            self.up(json!({
-                                "sessionUpdate": "tool_call", "toolCallId": b["id"], "title": tool_title(name, input), "kind": tool_kind(name),
-                                "status": "in_progress", "rawInput": raw, "content": edit_content(name, input),
-                            }));
+                            self.up(tool_call(v, b));
                         }
                         _ => {}
                     }
@@ -524,7 +543,7 @@ impl Translate {
             write_line(&me.stdin, &json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": allow}}));
             return;
         }
-        let mut tool_call = json!({"toolCallId": req["tool_use_id"].as_str().unwrap_or(&name), "title": tool_title(&name, &input), "kind": tool_kind(&name), "rawInput": input});
+        let mut tool_call = json!({"toolCallId": req["tool_use_id"].as_str().unwrap_or(&name), "title": tool_title(&name, &input, None), "kind": tool_kind(&name), "rawInput": input});
         let options = if ask {
             tool_call["_meta"] = json!({"moe": {"questions": input["questions"]}});
             json!([{"optionId": "allow", "name": "Answer", "kind": "allow_once"}, {"optionId": "reject", "name": "Skip", "kind": "reject_once"}])
@@ -597,13 +616,28 @@ mod tests {
     }
 
     #[test]
+    fn mcp_calls_read_tool_use_meta() {
+        let v = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp__backboard__list_tasks", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "mcp__acme-pack__get_order", "input": {}},
+        ]}, "tool_use_meta": [{"id": "t2", "display_name": "Fetch an order"}, {"id": "t1", "display_name": "List tasks"}]});
+        let c = v["message"]["content"].as_array().unwrap();
+        let (a, b) = (tool_call(&v, &c[0]), tool_call(&v, &c[1]));
+        assert_eq!((a["title"].as_str(), a["_meta"]["moe"]["server"].as_str()), (Some("backboard: list tasks"), Some("backboard")));
+        assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-pack: Fetch an order"), Some("acme-pack")));
+        let plain = tool_call(&json!({}), &json!({"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/a"}}));
+        assert_eq!((plain["title"].as_str(), plain.get("_meta")), (Some("Read /a"), None));
+    }
+
+    #[test]
     fn maps_tools() {
         assert_eq!(tool_kind("Bash"), "execute");
         assert_eq!(pretty_model("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(pretty_model("sonnet[1m]"), "Sonnet (1M)");
         assert_eq!(pretty_model("opus"), "Opus");
-        assert_eq!(tool_title("Bash", &json!({"command": "ls", "description": "List"})), "List");
-        assert_eq!(tool_title("mcp__backboard__add_task", &json!({})), "backboard · add_task");
+        assert_eq!(tool_title("Bash", &json!({"command": "ls", "description": "List"}), None), "List");
+        assert_eq!(tool_title("mcp__backboard__add_task", &json!({}), None), "backboard: add task");
+        assert_eq!(tool_title("mcp__claude_ai_Linear__list_issues", &json!({}), Some("Find issues")), "claude ai Linear: Find issues");
         assert_eq!(edit_content("Edit", &json!({"file_path": "a", "old_string": "x", "new_string": "y"}))[0]["newText"], "y");
         let c = result_content(&json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]));
         assert_eq!(c[0]["content"]["mimeType"], "image/png");
