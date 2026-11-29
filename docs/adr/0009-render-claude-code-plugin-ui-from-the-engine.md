@@ -14,3 +14,7 @@ Moe asks the CLI's plugin engine for the AbovePrompt tree with the desktop's con
 ## Consequences
 
 Any Claude Code plugin band works without per-plugin code; the protocol is undocumented and may change with the CLI.
+
+## Amendment (card #13)
+
+One per-plugin exception, copied from Claude Desktop: the band keeps the "you-should-know" plugin's main buttons in view and moves its dimmed ones into a ⋯ menu, as Desktop's `keepsButtonsInView` does (crates/moe/src/view.rs `ui_note`). Any other per-plugin rule needs its own ADR.
