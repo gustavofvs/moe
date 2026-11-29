@@ -20,7 +20,12 @@ use serde_json::{Value, json};
 use crate::session::{Session, git_branch, parse_models};
 use crate::settings::Settings;
 
-actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea]);
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit]);
+
+/// Picks option N (0-based) of the question card on screen; N = option count is "Other".
+#[derive(Clone, gpui::Action, PartialEq, Eq)]
+#[action(namespace = moe, no_json)]
+pub struct AskPick(pub usize);
 
 /// How much of the work the chat shows (Claude's "transcript view").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +84,12 @@ pub struct Moe {
     /// Session whose title is being edited, and its input.
     pub renaming: Option<u64>,
     pub rename_input: Entity<gpui_component::input::InputState>,
-    /// `AskUserQuestion`'s "other answer" field (one question card waits at a time).
+    /// `AskUserQuestion`'s "Other" field (one question card waits at a time); its text lives per question in the item.
     pub ask_other: Entity<gpui_component::input::InputState>,
+    /// The question card's focus, for its keys (1-9, ↑/↓, Enter, ⌘Enter).
+    pub ask_focus: FocusHandle,
+    /// Session whose new question card takes focus on the next render, if the composer is empty.
+    pub ask_autofocus: Option<u64>,
     /// `caffeinate` keeping the Mac awake while sessions run.
     pub keep_awake: Option<std::process::Child>,
     pub show_archived: bool,
@@ -148,7 +157,7 @@ impl Moe {
             }),
         ];
         let side_placeholder = i18n.t("side-placeholder");
-        let ask_placeholder = i18n.t("ask-other");
+        let ask_placeholder = i18n.t("ask-other-placeholder");
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
         let mut me = Moe {
@@ -182,6 +191,8 @@ impl Moe {
             renaming: None,
             rename_input: cx.new(|cx| gpui_component::input::InputState::new(window, cx)),
             ask_other: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(ask_placeholder)),
+            ask_focus: cx.focus_handle(),
+            ask_autofocus: None,
             keep_awake: None,
             show_archived: false,
             artifact_open: None,
@@ -228,16 +239,19 @@ impl Moe {
             _ => {}
         });
         me._subs.push(subs2);
-        let subs3 = cx.subscribe_in(&me.ask_other, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::PressEnter { .. } => {
-                let pending = this.cur().and_then(|s| s.t.items.iter().rposition(|it| matches!(it, Item::Permission(p) if p.answer.is_none() && !p.questions.is_empty())).map(|i| (s.id, i)));
-                if let Some((sid, idx)) = pending {
-                    this.submit_answers(sid, idx, window, cx);
+        let subs3 = cx.subscribe_in(&me.ask_other, window, |this, input, ev: &InputEvent, window, cx| {
+            let Some((sid, idx)) = this.pending_ask() else { return };
+            match ev {
+                InputEvent::PressEnter { .. } => this.ask(sid, idx, window, cx, moe_core::Permission::next),
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.ask(sid, idx, window, cx, |p| {
+                        p.set_other(p.page, &text);
+                        false
+                    });
                 }
+                _ => {}
             }
-            // The Answer button depends on the typed text.
-            InputEvent::Change => cx.notify(),
-            _ => {}
         });
         me._subs.push(subs3);
         for p in me.projects.clone() {
@@ -1134,30 +1148,66 @@ impl Moe {
         cx.notify();
     }
 
-    /// Picks option `o` of question `q` on `AskUserQuestion` item `idx`.
-    pub fn pick_answer(&mut self, sid: u64, idx: usize, q: usize, o: usize, cx: &mut Context<Self>) {
-        if let Some(s) = self.session_mut(sid)
-            && let Some(Item::Permission(p)) = s.t.items.get_mut(idx)
-            && p.answer.is_none()
-        {
-            p.pick(q, o);
+    /// The current session's open `AskUserQuestion` item.
+    pub fn pending_ask(&self) -> Option<(u64, usize)> {
+        self.cur().and_then(|s| s.t.items.iter().rposition(|it| matches!(it, Item::Permission(p) if p.answer.is_none() && !p.questions.is_empty())).map(|i| (s.id, i)))
+    }
+
+    /// Changes open `AskUserQuestion` item `idx` with `f`; sends the answers when `f` says so.
+    /// A page change loads that question's own "Other" text into the field.
+    pub fn ask(&mut self, sid: u64, idx: usize, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut moe_core::Permission) -> bool) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let Some(Item::Permission(p)) = s.t.items.get_mut(idx).filter(|it| matches!(it, Item::Permission(p) if p.answer.is_none())) else { return };
+        let page = p.page;
+        let send = f(p);
+        let other = (p.page != page).then(|| p.other_of(p.page).to_string());
+        if let Some(text) = other {
+            self.ask_other.update(cx, |st, cx| st.set_value(text, window, cx));
+        }
+        if send {
+            self.submit_answers(sid, idx, window, cx);
         }
         cx.notify();
     }
 
-    /// Sends `AskUserQuestion` item `idx`'s answers (the picks, or the "other" text) back to the agent.
+    /// [`Self::ask`] from a button: the card keeps the keyboard afterwards.
+    pub fn ask_focused(&mut self, sid: u64, idx: usize, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut moe_core::Permission) -> bool) {
+        self.ask(sid, idx, window, cx, f);
+        window.focus(&self.ask_focus, cx);
+    }
+
+    /// Picks option `o` of the question on screen; "Other" takes the keyboard to its field.
+    pub fn pick_answer(&mut self, sid: u64, idx: usize, o: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut other = false;
+        self.ask(sid, idx, window, cx, |p| {
+            other = p.questions.get(p.page).is_some_and(|x| x.options.len() == o) && !(p.questions[p.page].multi && p.is_picked(p.page, o));
+            p.pick(p.page, o);
+            false
+        });
+        if other {
+            self.ask_other.update(cx, |st, cx| st.focus(window, cx));
+        } else {
+            window.focus(&self.ask_focus, cx);
+        }
+    }
+
+    /// Sends `AskUserQuestion` item `idx`'s answers back to the agent once every question has one.
     pub fn submit_answers(&mut self, sid: u64, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let other = self.ask_other.read(cx).value().to_string();
+        let skipped = self.i18n.t("ask-skipped");
         let Some(s) = self.session_mut(sid) else { return };
         let client = s.client.clone();
         let Some(Item::Permission(p)) = s.t.items.get_mut(idx) else { return };
-        let Some(answers) = p.answers(&other).filter(|_| p.answer.is_none()) else { return };
+        let Some(answers) = p.answers().filter(|_| p.answer.is_none()) else { return };
         tracing::info!(sid, questions = answers.len(), "questions answered");
-        p.answer = Some(answers.values().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" · "));
+        p.answer = Some(answers.values().filter_map(|v| v.as_str()).map(|a| if a == moe_core::NO_PREFERENCE { skipped.as_str() } else { a }).collect::<Vec<_>>().join(" · "));
         if let Some(c) = client {
             c.respond(p.rpc_id.clone(), moe_acp::permission_answered(&serde_json::Value::Object(answers)));
         }
         self.ask_other.update(cx, |st, cx| st.set_value("", window, cx));
+        // The card turns into a line; the keyboard goes back to the composer.
+        if self.ask_focus.contains_focused(window, cx) {
+            self.composer.update(cx, |st, cx| st.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -1336,6 +1386,12 @@ impl Moe {
 
     fn on_event(&mut self, sid: u64, ev: Event, cx: &mut Context<Self>) {
         let at_bottom = self.follow;
+        // A question card takes the keyboard when it shows (see `render`).
+        if let Event::Permission { params, .. } = &ev
+            && params["toolCall"]["_meta"]["moe"]["questions"].is_array()
+        {
+            self.ask_autofocus = Some(sid);
+        }
         let Some(s) = self.session_mut(sid) else { return };
         if s.replaying && !matches!(ev, Event::Loaded | Event::Exited(_)) {
             return;

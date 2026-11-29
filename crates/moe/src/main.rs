@@ -199,6 +199,10 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("alt-cmd-h", HideOthers, None),
         ]);
+        // The question card's keys, as in Claude Desktop; never while typing in its "Other" field.
+        let ask = Some("AskCard && !Input");
+        cx.bind_keys(["1", "2", "3", "4", "5", "6", "7", "8", "9"].into_iter().enumerate().map(|(n, k)| KeyBinding::new(k, AskPick(n), ask)));
+        cx.bind_keys([KeyBinding::new("up", AskUp, ask), KeyBinding::new("down", AskDown, ask), KeyBinding::new("enter", AskEnter, ask), KeyBinding::new("cmd-enter", AskSubmit, ask)]);
         let lang = settings::Settings::load().lang.as_deref().and_then(moe_i18n::Lang::from_code).unwrap_or_else(moe_i18n::Lang::detect);
         cx.set_menus(menus(&I18n::new(lang)));
         cx.on_action(|_: &Quit, cx| cx.quit());
