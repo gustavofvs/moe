@@ -151,8 +151,11 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
         s.last_activity = UNIX_EPOCH + std::time::Duration::from_secs(r.last_activity.max(0) as u64);
         match serde_json::from_str::<Transcript>(&r.transcript) {
             Ok(mut t) => {
-                // A prompt left unanswered belonged to a process that is gone; nothing could answer it.
-                t.items.retain(|it| !matches!(it, moe_core::Item::Permission(p) if p.answer.is_none()));
+                // An unanswered prompt can still be answered when its agent lives on under its
+                // holder; otherwise its process is gone and nothing could answer it.
+                if !moe_acp::hold::alive(&s.key) {
+                    t.items.retain(|it| !matches!(it, moe_core::Item::Permission(p) if p.answer.is_none()));
+                }
                 s.t = t;
             }
             Err(e) => tracing::warn!(key = %s.key, error = %e, "transcript unreadable; session kept without history"),
