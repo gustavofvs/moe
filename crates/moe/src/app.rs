@@ -970,14 +970,20 @@ impl Moe {
             return;
         }
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
-        // Busy: queue it, like Claude Code; it goes out when the turn ends.
+        // Busy: like Claude Desktop, the message joins the running turn (steer, ADR 0012); agy
+        // can't steer, so it queues and goes out when the turn ends.
         if text != "/clear"
             && let Some(id) = self.current
             && let Some(s) = self.session_mut(id)
             && s.running
         {
+            let steers = s.agent != AgentKind::Agy;
             let images = std::mem::take(&mut self.attachments);
-            if let Some(s) = self.session_mut(id) {
+            // shortcut: a steer carries text only; a message with images queues. Send its blocks if that matters.
+            if steers && images.is_empty() {
+                tracing::info!(sid = id, "message steered into the running turn");
+                self.steer(id, text, None, cx);
+            } else if let Some(s) = self.session_mut(id) {
                 s.queued.push((text, images));
                 tracing::info!(sid = id, queued = s.queued.len(), "message queued");
             }
@@ -1549,26 +1555,31 @@ impl Moe {
         }
     }
 
-    /// Delivers `text` into session `sid`'s running turn (`_moe/steer`), shown as a note once
-    /// the agent has it. A refusal (the turn ended meanwhile) makes it the next queued message.
-    fn steer(&mut self, sid: u64, text: String, cx: &mut Context<Self>) {
+    /// Delivers `text` into session `sid`'s running turn (`_moe/steer`). It shows in the
+    /// conversation right away (a user message, or a note for `system: "note"`); a refusal
+    /// (the turn ended meanwhile) takes it back out and makes it the next queued message.
+    fn steer(&mut self, sid: u64, text: String, system: Option<&str>, cx: &mut Context<Self>) {
         let Some(s) = self.session_mut(sid) else { return };
         let (Some(client), Some(acp)) = (s.client.clone(), s.acp_id.clone()) else {
             s.queued.insert(0, (text, vec![]));
             return;
         };
+        let at = s.t.items.len();
+        s.t.items.push(Item::User { text: text.clone(), images: vec![], at: moe_db::now() as u64, system: system.map(str::to_string) });
+        self.follow = true;
+        self.scroll.scroll_to_bottom();
         let rx = client.steer(&acp, &[json!({"type": "text", "text": text})]);
         cx.spawn(async move |this, cx| {
             let reply = moe_acp::flat(rx.await);
             this.update(cx, |this, cx| {
                 let Some(s) = this.session_mut(sid) else { return };
-                match reply {
-                    Ok(_) => s.t.items.push(Item::User { text, images: vec![], at: moe_db::now() as u64, system: Some("note".into()) }),
-                    Err(err) => {
-                        tracing::warn!(sid, error = %err, "steer refused; the message waits for the next turn");
-                        s.queued.insert(0, (text, vec![]));
-                        this.send_queued(sid, cx);
+                if let Err(err) = reply {
+                    tracing::warn!(sid, error = %err, "steer refused; the message waits for the next turn");
+                    if matches!(s.t.items.get(at), Some(Item::User { text: t, .. }) if *t == text) {
+                        s.t.items.remove(at);
                     }
+                    s.queued.insert(0, (text, vec![]));
+                    this.send_queued(sid, cx);
                 }
                 cx.notify();
             })
@@ -1727,7 +1738,7 @@ impl Moe {
                 tracing::info!(sid = id, priority, ?how, "send_message");
                 match how {
                     Delivery::Send => self.send_system(id, text, "note", cx),
-                    Delivery::Steer => self.steer(id, text, cx),
+                    Delivery::Steer => self.steer(id, text, Some("note"), cx),
                     Delivery::Queue | Delivery::Interrupt => {
                         let s = self.session_mut(id).ok_or("no such session")?;
                         if how == Delivery::Queue {
