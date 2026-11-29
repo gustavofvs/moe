@@ -135,13 +135,7 @@ impl Backend for Codex {
         }
         *self.done.lock().unwrap() = Some(done);
         *self.cancelled.lock().unwrap() = false;
-        let input: Vec<Value> = blocks
-            .iter()
-            .filter_map(|b| match b["type"].as_str() {
-                Some("image") => Some(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})),
-                _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t, "text_elements": []})),
-            })
-            .collect();
+        let input = user_input(blocks);
         let thread = self.thread.lock().unwrap().clone();
         // The reply only carries the new turn id (turn/started sets it too); completion comes as turn/completed.
         let c = self.choice.lock().unwrap().clone();
@@ -167,6 +161,17 @@ impl Backend for Codex {
         );
     }
 
+    fn steer(&self, blocks: &[Value], reply: Done) {
+        let turn = self.turn.lock().unwrap().clone();
+        let (true, Some(turn)) = (self.done.lock().unwrap().is_some(), turn) else {
+            return reply(Err("no turn running".into()));
+        };
+        let thread = self.thread.lock().unwrap().clone();
+        tracing::info!(%turn, "codex turn/steer");
+        // A turn that already ended answers with an error; the client then queues the message.
+        self.request("turn/steer", steer_params(&thread, &turn, blocks), reply);
+    }
+
     fn cancel(&self) {
         *self.cancelled.lock().unwrap() = true;
         let (thread, turn) = (self.thread.lock().unwrap().clone(), self.turn.lock().unwrap().clone());
@@ -175,6 +180,22 @@ impl Backend for Codex {
             self.request("turn/interrupt", json!({"threadId": thread, "turnId": turn}), Box::new(|_| {}));
         }
     }
+}
+
+/// ACP prompt blocks → app-server `UserInput`s.
+fn user_input(blocks: &[Value]) -> Vec<Value> {
+    blocks
+        .iter()
+        .filter_map(|b| match b["type"].as_str() {
+            Some("image") => Some(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})),
+            _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t, "text_elements": []})),
+        })
+        .collect()
+}
+
+/// `TurnSteerParams` (codex 0.172 `app-server generate-ts`): fails unless `turn` is the active turn.
+fn steer_params(thread: &str, turn: &str, blocks: &[Value]) -> Value {
+    json!({"threadId": thread, "input": user_input(blocks), "expectedTurnId": turn})
 }
 
 impl Drop for Codex {
@@ -426,6 +447,12 @@ impl Translate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_targets_the_active_turn() {
+        let p = steer_params("th", "t-7", &[json!({"type": "text", "text": "also"})]);
+        assert_eq!(p, json!({"threadId": "th", "input": [{"type": "text", "text": "also", "text_elements": []}], "expectedTurnId": "t-7"}));
+    }
 
     #[test]
     fn thread_config_disables_hooks_and_maps_mcp() {
