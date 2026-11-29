@@ -2173,9 +2173,9 @@ impl Moe {
                 let d = if props["wrap"] == "truncate-end" {
                     h_flex().min_w_0().truncate().children(kids(self, n, cx))
                 } else if all_str {
-                    div().min_w_0().child(ui_text(node))
+                    div().child(ui_text(node))
                 } else {
-                    div().flex().flex_wrap().items_baseline().min_w_0().children(kids(self, n, cx))
+                    div().flex().flex_wrap().items_baseline().children(kids(self, n, cx))
                 };
                 d.when_some(color, Styled::text_color).when(props["bold"] == true, |d| d.font_weight(FontWeight::SEMIBOLD)).into_any_element()
             }
