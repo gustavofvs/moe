@@ -255,6 +255,44 @@ pub fn block_text(b: &Value) -> Option<String> {
     }
 }
 
+/// "server: tool" for an MCP call, as Claude Desktop labels it: the server's own title for the tool
+/// when it says more than the wire name, else the wire name made readable (`list_tasks` → "list tasks").
+pub(crate) fn mcp_label(server: &str, tool: &str, display: Option<&str>) -> String {
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let display = display.map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty() && squash(d) != squash(tool));
+    let name = display.unwrap_or_else(|| humanize(tool));
+    let prefix = format!("{}: ", server.split('_').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    // A title that already starts with the server does not repeat it.
+    let name = match name.get(prefix.len()..) {
+        Some(rest) if !rest.is_empty() && name[..prefix.len()].eq_ignore_ascii_case(&prefix) => rest.to_string(),
+        _ => name,
+    };
+    prefix + &name
+}
+
+/// Desktop's humanizer: split on `_ . - : space` (or camelCase when there are none), lower-case
+/// every word but those with inner capitals ("GitHub").
+fn humanize(tool: &str) -> String {
+    let seps = ['_', '.', '-', ':', ' '];
+    let t = if tool.chars().any(char::is_lowercase) { tool.to_string() } else { tool.to_lowercase() };
+    let t = if t.contains(seps) {
+        t
+    } else {
+        let mut out = String::new();
+        let mut prev_low = false;
+        for c in t.chars() {
+            if c.is_uppercase() && prev_low {
+                out.push(' ');
+            }
+            prev_low = c.is_lowercase() || c.is_ascii_digit();
+            out.push(c);
+        }
+        out
+    };
+    let words: Vec<String> = t.split(seps).filter(|w| !w.is_empty()).map(|w| if w.chars().skip(1).any(char::is_uppercase) { w.to_string() } else { w.to_lowercase() }).collect();
+    if words.is_empty() { tool.to_string() } else { words.join(" ") }
+}
+
 /// Reads JSON lines from a child's stdout until it closes.
 pub(crate) fn read_lines(r: impl std::io::Read + Send + 'static, mut f: impl FnMut(Value) + Send + 'static, on_end: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
@@ -279,5 +317,20 @@ mod tests {
         let e = mcp_entries(&v);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0], ("backboard".into(), "/bin/bb".into(), vec!["mcp".into()], vec![("A".into(), "1".into())]));
+    }
+
+    #[test]
+    fn mcp_labels() {
+        assert_eq!(mcp_label("backboard", "list_tasks", None), "backboard: list tasks");
+        assert_eq!(mcp_label("acme-pack", "get_order_by_id", None), "acme-pack: get order by id");
+        assert_eq!(mcp_label("claude_ai_Linear", "list_issues", None), "claude ai Linear: list issues");
+        assert_eq!(mcp_label("gh", "search_GitHub_repos", None), "gh: search GitHub repos");
+        assert_eq!(mcp_label("x", "getIssue", None), "x: get issue");
+        assert_eq!(mcp_label("x", "LIST_ALL", None), "x: list all");
+        // The server's title wins only when it says more than the wire name.
+        assert_eq!(mcp_label("backboard", "list_tasks", Some("List tasks")), "backboard: list tasks");
+        assert_eq!(mcp_label("backboard", "add_task", Some("Add a  task\n")), "backboard: Add a task");
+        assert_eq!(mcp_label("backboard", "add_task", Some("Backboard: Create task")), "backboard: Create task");
+        assert_eq!(mcp_label("backboard", "add_task", Some("  ")), "backboard: add task");
     }
 }

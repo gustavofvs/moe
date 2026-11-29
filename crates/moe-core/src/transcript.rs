@@ -113,6 +113,9 @@ pub struct Tool {
     pub output: String,
     pub diffs: Vec<Diff>,
     pub images: Vec<Img>,
+    /// The MCP server that ran the call (Moe's `_meta.moe.server`), shown as "Used <title>".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 impl Tool {
@@ -534,6 +537,7 @@ impl Transcript {
                     output: String::new(),
                     diffs: vec![],
                     images: vec![],
+                    server: None,
                 };
                 fill_tool(&mut tool, u);
                 // Some adapters re-send tool_call for an id they already announced.
@@ -724,6 +728,9 @@ impl Transcript {
 }
 
 fn fill_tool(t: &mut Tool, u: &Value) {
+    if let Some(s) = u["_meta"]["moe"]["server"].as_str() {
+        t.server = Some(s.to_string());
+    }
     if let Some(content) = u["content"].as_array() {
         let mut out = String::new();
         let mut diffs = vec![];
@@ -792,6 +799,11 @@ mod tests {
         assert_eq!(t.last_agent_text(), Some("Vou instalar"));
         let tool = t.tools().next().unwrap();
         assert_eq!((tool.status, tool.command.as_deref(), tool.output.as_str()), (ToolStatus::Done, Some("bun add pdf-lib"), "installed pdf-lib@1.17.1"));
+        assert_eq!(tool.server, None);
+        // An MCP call keeps its server through updates that do not repeat it.
+        t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "2", "title": "backboard: list tasks", "kind": "other", "status": "in_progress", "_meta": {"moe": {"server": "backboard"}}})));
+        t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "2", "status": "completed"})));
+        assert_eq!(t.tools().nth(1).unwrap().server.as_deref(), Some("backboard"));
     }
 
     #[test]

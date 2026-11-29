@@ -404,10 +404,11 @@ impl Translate {
                 self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": format!("Edit {title}"), "kind": "edit", "status": status, "content": [{"type": "content", "content": {"type": "text", "text": text}}]}));
             }
             "mcpToolCall" | "dynamicToolCall" => {
-                let title = format!("{} · {}", it["server"].as_str().or(it["namespace"].as_str()).unwrap_or("tool"), it["tool"].as_str().unwrap_or_default());
+                let server = it["server"].as_str().or(it["namespace"].as_str()).unwrap_or("tool");
+                let title = crate::mcp_label(server, it["tool"].as_str().unwrap_or_default(), None);
                 let failed = it["error"].is_object() || it["success"] == false;
                 let status = if !completed { "in_progress" } else if failed { "failed" } else { "completed" };
-                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"]}));
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"], "_meta": {"moe": {"server": server.replace('_', " ")}}}));
             }
             // ChatGPT-backed image generation (Codex's image_generation feature): the picture
             // lands in the chat; the step shows the prompt Codex actually used.
