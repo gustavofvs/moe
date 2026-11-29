@@ -13,6 +13,20 @@ use crate::{Acp, AdapterError, Backend, Choice, Done, Result, permission_options
 struct Turn {
     done: Option<Done>,
     cancelled: bool,
+    /// Steers written but not yet echoed (`--replay-user-messages`): one still pending at
+    /// `result` reached the CLI after the turn ended and runs as a turn of its own.
+    steers: HashSet<String>,
+}
+
+impl Turn {
+    /// At `result`: whether the prompt waits for a late steer's own turn. A cancelled one
+    /// never does: Stop drops the CLI's queued steers (`cancel_queued`), so no turn would come.
+    fn waits_for_steer(&mut self) -> bool {
+        if self.cancelled {
+            self.steers.clear();
+        }
+        !self.steers.is_empty()
+    }
 }
 
 pub struct Claude {
@@ -41,6 +55,35 @@ fn ask_status(w: &Mutex<ChildStdin>) {
     let n = next_id();
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-mcp-{n}"), "request": {"subtype": "mcp_status"}}));
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-ctx-{n}"), "request": {"subtype": "get_context_usage"}}));
+}
+
+/// A random v4-shaped uuid, for the steer's echo (no uuid crate for one id).
+fn uuid4() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(next_id());
+        h.finish()
+    };
+    let (a, b) = (half(), half());
+    format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", a >> 32, (a >> 16) & 0xffff, a & 0xfff, ((b >> 48) & 0x3fff) | 0x8000, b & 0xffff_ffff_ffff)
+}
+
+/// ACP prompt blocks → Claude message content.
+fn content(blocks: &[Value]) -> Vec<Value> {
+    blocks
+        .iter()
+        .filter_map(|b| match b["type"].as_str() {
+            Some("image") => Some(json!({"type": "image", "source": {"type": "base64", "media_type": b["mimeType"], "data": b["data"]}})),
+            _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t})),
+        })
+        .collect()
+}
+
+/// A user message that joins the running turn: Claude Desktop's steer, a plain `stream-json`
+/// user message with `priority: "next"` (no `control_request` exists for it).
+fn steer_line(uuid: &str, blocks: &[Value]) -> Value {
+    json!({"type": "user", "uuid": uuid, "priority": "next", "parent_tool_use_id": null, "message": {"role": "user", "content": content(blocks)}})
 }
 
 fn next_id() -> u64 {
@@ -79,6 +122,8 @@ impl Claude {
             "stdio",
             // Lets a later set_permission_mode bypassPermissions through (Claude Desktop passes it too).
             "--allow-dangerously-skip-permissions",
+            // Echoes each user message (with our uuid) when the CLI takes it in: how a steer is known to have joined.
+            "--replay-user-messages",
         ]);
         if !servers.is_empty() {
             cmd.args(["--mcp-config", &json!({"mcpServers": servers}).to_string()]);
@@ -103,7 +148,7 @@ impl Claude {
         tracing::info!(bin = %bin.display(), cwd = %cwd.display(), mcp = servers.len(), "claude started");
         let stdin = child.stdin.take().ok_or(AdapterError::Backend("claude has no stdin".into()))?;
         let stdout = child.stdout.take().ok_or(AdapterError::Backend("claude has no stdout".into()))?;
-        let me = Arc::new(Claude { mode: Mutex::new(choice.permission_mode.clone()), model: Mutex::new(choice.model.clone()), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false })) });
+        let me = Arc::new(Claude { mode: Mutex::new(choice.permission_mode.clone()), model: Mutex::new(choice.model.clone()), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false, steers: HashSet::new() })) });
 
         let weak = Arc::downgrade(&me);
         let turn_end = me.turn.clone();
@@ -152,14 +197,22 @@ impl Backend for Claude {
             t.done = Some(done);
             t.cancelled = false;
         }
-        let content: Vec<Value> = blocks
-            .iter()
-            .filter_map(|b| match b["type"].as_str() {
-                Some("image") => Some(json!({"type": "image", "source": {"type": "base64", "media_type": b["mimeType"], "data": b["data"]}})),
-                _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t})),
-            })
-            .collect();
-        write_line(&self.stdin, &json!({"type": "user", "message": {"role": "user", "content": content}}));
+        write_line(&self.stdin, &json!({"type": "user", "message": {"role": "user", "content": content(blocks)}}));
+    }
+
+    fn steer(&self, blocks: &[Value], reply: Done) {
+        let mut t = self.turn.lock().unwrap();
+        if t.done.is_none() {
+            drop(t);
+            return reply(Err("no turn running".into()));
+        }
+        let uuid = uuid4();
+        tracing::info!(%uuid, "claude steer");
+        t.steers.insert(uuid.clone());
+        // Written under the turn lock so `result` can't slip between the check and the write.
+        write_line(&self.stdin, &steer_line(&uuid, blocks));
+        drop(t);
+        reply(Ok(json!({"uuid": uuid})));
     }
 
     fn models(&self) -> Value {
@@ -184,9 +237,14 @@ impl Backend for Claude {
     }
 
     fn cancel(&self) {
-        self.turn.lock().unwrap().cancelled = true;
+        {
+            let mut t = self.turn.lock().unwrap();
+            t.cancelled = true;
+            t.steers.clear();
+        }
         tracing::info!("interrupting claude");
-        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", std::process::id()), "request": {"subtype": "interrupt"}}));
+        // cancel_queued: unread steers go too, so no turn starts after the Stop (older CLIs ignore it).
+        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", std::process::id()), "request": {"subtype": "interrupt", "cancel_queued": true}}));
     }
 }
 
@@ -355,6 +413,11 @@ impl Translate {
                 }
             }
             "user" => {
+                if let Some(u) = v["uuid"].as_str()
+                    && me.turn.lock().unwrap().steers.remove(u)
+                {
+                    tracing::info!(uuid = u, "claude took the steer in");
+                }
                 for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
                     let failed = b["is_error"].as_bool().unwrap_or(false);
                     let mut u = json!({"sessionUpdate": "tool_call_update", "toolCallId": b["tool_use_id"], "status": if failed { "failed" } else { "completed" }});
@@ -391,7 +454,10 @@ impl Translate {
                 if v["is_error"] == true && stop == "end_turn" && let Some(msg) = v["result"].as_str() {
                     self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n**Error:** {msg}")}}));
                 }
-                if let Some(done) = t.done.take() {
+                if t.waits_for_steer() {
+                    // The CLI runs the late steer next; the prompt ends with that turn.
+                    tracing::info!(pending = t.steers.len(), "turn ended before a steer was read; waiting for its turn");
+                } else if let Some(done) = t.done.take() {
                     done(Ok(json!({"stopReason": stop, "usage": {"inputTokens": input, "outputTokens": output, "totalTokens": input + output}})));
                 }
                 ask_ui(&me.stdin);
@@ -504,6 +570,30 @@ mod tests {
         let r = ask_answer(&input, &json!({"Q?": "yes"}));
         assert_eq!((r["behavior"].as_str(), r["updatedInput"]["answers"]["Q?"].as_str(), r["updatedInput"]["questions"][0]["question"].as_str()), (Some("allow"), Some("yes"), Some("Q?")));
         assert_eq!(ask_answer(&input, &Value::Null)["behavior"], "deny");
+    }
+
+    #[test]
+    fn steer_is_a_next_priority_user_message() {
+        let l = steer_line("u-1", &[json!({"type": "text", "text": "also this"}), json!({"type": "image", "mimeType": "image/png", "data": "AA=="})]);
+        assert_eq!(
+            l,
+            json!({"type": "user", "uuid": "u-1", "priority": "next", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+                {"type": "text", "text": "also this"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+            ]}})
+        );
+        let u = uuid4();
+        assert_eq!((u.len(), u.as_bytes()[14], u.split('-').count()), (36, b'4', 5));
+        assert_ne!(u, uuid4());
+    }
+
+    #[test]
+    fn a_cancelled_turn_does_not_wait_for_steers() {
+        let mut t = Turn { done: None, cancelled: false, steers: HashSet::from(["u-1".to_string()]) };
+        assert!(t.waits_for_steer(), "a late steer runs as the next turn");
+        t.cancelled = true;
+        assert!(!t.waits_for_steer());
+        assert!(t.steers.is_empty());
     }
 
     #[test]

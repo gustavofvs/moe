@@ -1516,7 +1516,40 @@ impl Moe {
         }
         let (text, images) = s.queued.remove(0);
         tracing::info!(sid, left = s.queued.len(), "queued message sent");
-        self.send_user(sid, text, images, cx);
+        // send_message's queued messages show as notes when delivered, like Moe's other notes.
+        if text.starts_with("[moe] ") && images.is_empty() {
+            self.send_system(sid, text, "note", cx);
+        } else {
+            self.send_user(sid, text, images, cx);
+        }
+    }
+
+    /// Delivers `text` into session `sid`'s running turn (`_moe/steer`), shown as a note once
+    /// the agent has it. A refusal (the turn ended meanwhile) makes it the next queued message.
+    fn steer(&mut self, sid: u64, text: String, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let (Some(client), Some(acp)) = (s.client.clone(), s.acp_id.clone()) else {
+            s.queued.insert(0, (text, vec![]));
+            return;
+        };
+        let rx = client.steer(&acp, &[json!({"type": "text", "text": text})]);
+        cx.spawn(async move |this, cx| {
+            let reply = moe_acp::flat(rx.await);
+            this.update(cx, |this, cx| {
+                let Some(s) = this.session_mut(sid) else { return };
+                match reply {
+                    Ok(_) => s.t.items.push(Item::User { text, images: vec![], at: moe_db::now() as u64, system: Some("note".into()) }),
+                    Err(err) => {
+                        tracing::warn!(sid, error = %err, "steer refused; the message waits for the next turn");
+                        s.queued.insert(0, (text, vec![]));
+                        this.send_queued(sid, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Drops queued message `n` of the current session.
@@ -1659,13 +1692,37 @@ impl Moe {
             }
             "send_message" => {
                 let id = target("session_id")?;
-                let msg = a["message"].as_str().ok_or("message is required")?.to_string();
+                let msg = a["message"].as_str().ok_or("message is required")?;
+                let priority = a["priority"].as_str().unwrap_or("next");
                 let s = self.sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
-                if s.running {
-                    return Err("that session is busy; try again when its turn ends".into());
+                // agy speaks plain ACP: no _moe/steer, so "next" waits for the turn's end.
+                let how = delivery(s.running, priority, s.agent != AgentKind::Agy)?;
+                let sender = from.and_then(|f| self.sessions.iter().find(|s| s.id == f)).map_or_else(|| "another session".to_string(), |f| format!("session {} ({})", f.id, f.display_title()));
+                let text = format!("[moe] Message from {sender}:\n{msg}");
+                tracing::info!(sid = id, priority, ?how, "send_message");
+                match how {
+                    Delivery::Send => self.send_system(id, text, "note", cx),
+                    Delivery::Steer => self.steer(id, text, cx),
+                    Delivery::Queue | Delivery::Interrupt => {
+                        let s = self.session_mut(id).ok_or("no such session")?;
+                        if how == Delivery::Queue {
+                            s.queued.push((text, vec![]));
+                        } else {
+                            // Ahead of the queue: turn_done's send_queued runs it once the cancel lands.
+                            s.queued.insert(0, (text, vec![]));
+                            if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
+                                c.cancel(a);
+                            }
+                        }
+                        cx.notify();
+                    }
                 }
-                self.send_user(id, msg, vec![], cx);
-                Ok(format!("sent to session {id}"))
+                Ok(match how {
+                    Delivery::Send => format!("sent: session {id} starts a turn with it"),
+                    Delivery::Steer => format!("steered: session {id} reads it in its current turn"),
+                    Delivery::Queue => format!("queued: session {id} reads it when its turn ends"),
+                    Delivery::Interrupt => format!("interrupted: session {id}'s turn was stopped; it reads this next"),
+                })
             }
             "spawn_task" | "start_session" => {
                 let prompt = a["prompt"].as_str().ok_or("prompt is required")?.to_string();
@@ -1944,9 +2001,50 @@ fn parse_worktrees(text: &str, project: &std::path::Path) -> Vec<Worktree> {
     v
 }
 
+/// How `send_message` delivers to a session.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Delivery {
+    /// Idle: a turn of its own.
+    Send,
+    /// Joins the running turn.
+    Steer,
+    /// Waits in `Session::queued` for the turn's end.
+    Queue,
+    /// Stops the running turn and goes first in the queue.
+    Interrupt,
+}
+
+/// `send_message`'s choice by the target's state and the caller's `priority` (Claude Code's
+/// `now`/`next`/`later`); `steers` is whether the agent can join a running turn.
+fn delivery(running: bool, priority: &str, steers: bool) -> Result<Delivery, String> {
+    Ok(match priority {
+        "now" | "next" | "later" if !running => Delivery::Send,
+        "now" => Delivery::Interrupt,
+        "next" if steers => Delivery::Steer,
+        "next" | "later" => Delivery::Queue,
+        p => return Err(format!("priority must be now, next or later, not {p:?}")),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_message_steers_queues_or_starts_a_turn() {
+        use Delivery::*;
+        for p in ["now", "next", "later"] {
+            assert_eq!(delivery(false, p, true), Ok(Send), "idle, {p}");
+            assert_eq!(delivery(false, p, false), Ok(Send), "idle agy, {p}");
+        }
+        assert_eq!(delivery(true, "next", true), Ok(Steer));
+        assert_eq!(delivery(true, "next", false), Ok(Queue));
+        assert_eq!(delivery(true, "later", true), Ok(Queue));
+        assert_eq!(delivery(true, "now", true), Ok(Interrupt));
+        assert_eq!(delivery(true, "now", false), Ok(Interrupt));
+        assert!(delivery(true, "soon", true).is_err());
+        assert!(delivery(false, "soon", true).is_err());
+    }
 
     #[test]
     fn worktrees_skip_the_main_checkout() {

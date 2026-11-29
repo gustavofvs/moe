@@ -44,6 +44,11 @@ pub trait Backend: Send + Sync {
     fn models(&self) -> Value;
     /// A press on a plugin UI button (Claude Code mods' `press` handle).
     fn ui_press(&self, _plugin: &str, _handle: u64) {}
+    /// A user message that joins the running turn (Moe's `_moe/steer`); `reply` gets an
+    /// error when there is no turn to join or the agent can't steer, and the client queues it.
+    fn steer(&self, _blocks: &[Value], reply: Done) {
+        reply(Err("this agent can't steer a running turn".into()));
+    }
 }
 
 /// Model and effort picked in Moe's composer.
@@ -199,6 +204,18 @@ pub fn serve(kind: &str) -> Result<()> {
                         let acp2 = acp.clone();
                         let blocks = p["prompt"].as_array().cloned().unwrap_or_default();
                         b.prompt(&blocks, &Choice::from_meta(p), Box::new(move |r| acp2.reply(&id, r)));
+                    }
+                    None => acp.reply(&id, Err(format!("unknown session {sid}"))),
+                }
+            }
+            // Moe extension: a message for the turn in progress.
+            ("_moe/steer", Some(id)) => {
+                let sid = p["sessionId"].as_str().unwrap_or_default();
+                match sessions.get(sid) {
+                    Some(b) => {
+                        let acp2 = acp.clone();
+                        let blocks = p["prompt"].as_array().cloned().unwrap_or_default();
+                        b.steer(&blocks, Box::new(move |r| acp2.reply(&id, r)));
                     }
                     None => acp.reply(&id, Err(format!("unknown session {sid}"))),
                 }
