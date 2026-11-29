@@ -1462,6 +1462,7 @@ impl Moe {
             }
             Event::Exited(tail) => {
                 tracing::warn!(sid, "agent process exited");
+                s.t.agent_exited();
                 if s.running || s.connecting || !tail.is_empty() && s.client.is_some() {
                     let last = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
                     s.t.items.push(Item::Error { text: format!("agent exited. {last}") });
@@ -1633,7 +1634,7 @@ impl Moe {
                         let follow = this.follow;
                         let mut more = false;
                         for s in &mut this.sessions {
-                            more |= s.tick_reveal() | s.running | s.connecting;
+                            more |= s.tick_reveal() | s.running | s.connecting | s.t.awake.is_some();
                         }
                         if follow {
                             this.scroll.scroll_to_bottom();
