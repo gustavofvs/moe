@@ -59,6 +59,13 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n { s.chars().take(n - 1).collect::<String>() + "…" } else { s.to_string() }
 }
 
+/// Whether a call to `server`/`name` is drawn as a Moe card (the one definition grouping and drawing share).
+pub fn is_card(server: Option<&str>, name: Option<&str>) -> bool {
+    let (Some("moe"), Some(name)) = (server, name) else { return false };
+    let look = Lookup { card_title: &|_| None, session_card: &|_| None };
+    card(name, &Value::Null, "", State::Done, &look).is_some()
+}
+
 /// The card for a call to Moe's MCP tool `name`; None for any tool Moe does not draw.
 pub fn card(name: &str, input: &Value, output: &str, state: State, look: &Lookup) -> Option<MoeCard> {
     let text = |k: &str| input[k].as_str().map(str::trim).filter(|s| !s.is_empty());
