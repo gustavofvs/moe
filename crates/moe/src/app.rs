@@ -134,6 +134,8 @@ pub struct Moe {
     pub integrating: bool,
     /// The composer starts with "/": the command list is showing.
     pub slash_open: bool,
+    /// The highlighted row of that list.
+    pub slash_sel: usize,
     /// Each session's tile layout (chat + panes), and the side column's last size.
     pub layouts: HashMap<u64, crate::tiles::Layout>,
     pub pane_flex: f32,
@@ -174,12 +176,13 @@ impl Moe {
                 InputEvent::Change => {
                     let val = input.read(cx).value();
                     let empty = val.trim().is_empty();
-                    let slash = val.starts_with('/');
+                    let slash = crate::slash::trigger(&val).is_some();
                     let empty_changed = empty != this.composer_empty;
                     this.composer_empty = empty;
                     let slash_changed = slash || this.slash_open;
                     if slash_changed {
                         this.slash_open = slash;
+                        this.slash_sel = 0;
                     }
                     if empty_changed || slash_changed {
                         cx.notify();
@@ -254,6 +257,7 @@ impl Moe {
             coord_queue: HashMap::new(),
             integrating: false,
             slash_open: false,
+            slash_sel: 0,
             layouts: HashMap::new(),
             pane_flex: crate::store::with("pane flex", |db| db.setting("pane_flex")).flatten().and_then(|v| v.parse().ok()).unwrap_or(0.8),
             panels: crate::panels::Panels::new(window, cx, side_placeholder),

@@ -503,6 +503,56 @@ pub struct Usage {
     pub agent_secs: u64,
 }
 
+/// A slash command or skill the agent advertises (ACP `available_commands_update`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "CmdRepr")]
+pub struct Cmd {
+    pub name: String,
+    pub description: String,
+    /// What the command takes ("[args]"); empty: it runs without an argument.
+    pub hint: String,
+}
+
+/// Saved transcripts hold commands as plain names; accept both shapes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CmdRepr {
+    Name(String),
+    Full { name: String, #[serde(default)] description: String, #[serde(default)] hint: String },
+}
+
+impl From<CmdRepr> for Cmd {
+    fn from(r: CmdRepr) -> Self {
+        match r {
+            CmdRepr::Name(name) => Cmd { name, ..Cmd::default() },
+            CmdRepr::Full { name, description, hint } => Cmd { name, description, hint },
+        }
+    }
+}
+
+/// The agent's new list; a name sent without a description keeps the one already known
+/// (Claude's init lists bare names, its `initialize` reply carries the descriptions).
+fn merge_commands(old: &[Cmd], update: &Value) -> Vec<Cmd> {
+    let mut out: Vec<Cmd> = vec![];
+    for c in update.as_array().into_iter().flatten() {
+        let Some(name) = c["name"].as_str() else { continue };
+        let text = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+        let mut cmd = Cmd { name: name.to_string(), description: text("description"), hint: c["input"]["hint"].as_str().map_or_else(|| text("argumentHint"), str::to_string) };
+        if cmd.description.is_empty()
+            && let Some(o) = old.iter().find(|o| o.name == cmd.name)
+        {
+            cmd.description = o.description.clone();
+            if cmd.hint.is_empty() {
+                cmd.hint = o.hint.clone();
+            }
+        }
+        if !out.iter().any(|o| o.name == cmd.name) {
+            out.push(cmd);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Transcript {
     pub items: Vec<Item>,
@@ -510,7 +560,7 @@ pub struct Transcript {
     /// Title the agent gave the session, if any.
     pub title: Option<String>,
     /// Slash commands the agent advertises.
-    pub commands: Vec<String>,
+    pub commands: Vec<Cmd>,
     /// Token to resume the agent's own session later (Claude session id, Codex thread id).
     #[serde(default)]
     pub resume: Option<String>,
@@ -815,7 +865,7 @@ impl Transcript {
                 }
             }
             "available_commands_update" => {
-                self.commands = u["availableCommands"].as_array().map(|a| a.iter().filter_map(|c| c["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+                self.commands = merge_commands(&self.commands, &u["availableCommands"]);
             }
             // Moe's own adapters only (Claude's compact_boundary).
             "compaction" => {
@@ -1023,6 +1073,18 @@ fn fill_tool(t: &mut Tool, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn commands_keep_descriptions_across_updates_and_old_saves_load() {
+        let rich = json!([{"name": "review", "description": "Review a PR", "argumentHint": "[pr]"}]);
+        let first = merge_commands(&[], &rich);
+        assert_eq!(first, [Cmd { name: "review".into(), description: "Review a PR".into(), hint: "[pr]".into() }]);
+        // Claude's init lists bare names afterwards: the descriptions stay.
+        assert_eq!(merge_commands(&first, &json!([{"name": "review", "description": ""}, {"name": "init"}])).iter().map(|c| c.description.as_str()).collect::<Vec<_>>(), ["Review a PR", ""]);
+        let old: Vec<Cmd> = serde_json::from_str(r#"["clear", {"name": "x", "description": "d"}]"#).unwrap();
+        assert_eq!(old[0].name, "clear");
+        assert_eq!(old[1].description, "d");
+    }
+
     use super::*;
 
     fn up(u: Value) -> Value {
