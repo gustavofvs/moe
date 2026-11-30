@@ -2,8 +2,6 @@
 
 Moe is a macOS desktop app, written in Rust with GPUI, that runs coding agents such as Claude Code and Codex over the Agent Client Protocol (ACP). An orchestrator splits work into cards on a kanban board, workers run each card in its own git worktree, and sandboxed WebAssembly plugins extend the app.
 
-<!-- screenshot -->
-
 ## Requirements
 
 - macOS on Apple Silicon
