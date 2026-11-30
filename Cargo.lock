@@ -4635,7 +4635,6 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -4645,7 +4644,6 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]

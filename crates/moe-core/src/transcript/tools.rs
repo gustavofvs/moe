@@ -31,8 +31,9 @@ impl Diff {
     pub fn stats(&self) -> (usize, usize) {
         let old: Vec<&str> = self.old.as_deref().unwrap_or("").lines().collect();
         let new: Vec<&str> = self.new.lines().collect();
-        let removed = old.iter().filter(|l| !new.contains(l)).count();
-        let added = new.iter().filter(|l| !old.contains(l)).count();
+        let (old_set, new_set): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (old.iter().copied().collect(), new.iter().copied().collect());
+        let removed = old.iter().filter(|l| !new_set.contains(*l)).count();
+        let added = new.iter().filter(|l| !old_set.contains(*l)).count();
         (removed, added)
     }
 }

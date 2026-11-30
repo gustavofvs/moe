@@ -55,6 +55,9 @@ pub struct Panels {
     /// Alterações: (when read, files with +/−), and the file whose diff is open.
     pub changes: Option<(Instant, Vec<(String, u64, u64)>)>,
     pub change_open: Option<String>,
+    /// `git diff HEAD -- file` of the open file, fetched in the background: (file, text).
+    change_diff: Option<(String, String)>,
+    changes_busy: bool,
     changes_scope: Option<(u64, std::path::PathBuf)>,
     last_save: Option<Instant>,
     /// Tarefas: background tasks expanded to their summary, and "Concluído" folded.
@@ -84,6 +87,8 @@ impl Panels {
             side_input: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder(placeholder)),
             changes: None,
             change_open: None,
+            change_diff: None,
+            changes_busy: false,
             changes_scope: None,
             last_save: None,
             tasks_open: HashSet::new(),

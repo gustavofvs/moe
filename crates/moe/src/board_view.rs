@@ -124,11 +124,12 @@ impl Moe {
         let p = *p;
         let i = &self.i18n;
         let mono = cx.theme().mono_font_family.clone();
-        let cards = Self::board_cards(project);
+        let cards = self.project_cards(project);
         let name = self.project_name(project);
         let icon_file = self.project_icon_file(project);
         let wip = cards.iter().filter(|c| c.in_wip()).count();
-        let wip_max = crate::orchestra::wip_limit(project);
+        let prefs = self.board_prefs(project);
+        let wip_max = prefs.wip_max;
         let waiting = cards.iter().filter(|c| c.in_wip() && c.lane == "needs_you").count();
         let coord = self.coordinator(project).and_then(|c| self.sessions.iter().find(|s| s.id == c));
         let (coord_id, coord_busy) = (coord.map(|c| c.id), coord.is_some_and(|c| c.running || c.connecting));
@@ -169,14 +170,8 @@ impl Moe {
                 .find(|s| s.agent == a && !s.models.is_empty())
                 .map_or_else(|| crate::session::default_models(a), |s| s.models.clone())
         };
-        let orch_agent = crate::orchestra::effective_pick(project, "orch_agent")
-            .and_then(|c| AgentKind::from_code(&c))
-            .unwrap_or(self.agent);
-        let orch_model = if crate::orchestra::project_pick(project, "orch_agent").is_some() {
-            crate::orchestra::project_pick(project, "orch_model")
-        } else {
-            crate::orchestra::effective_pick(project, "orch_model")
-        };
+        let orch_agent = prefs.orch_agent.as_deref().and_then(AgentKind::from_code).unwrap_or(self.agent);
+        let orch_model = prefs.orch_model.clone();
         let orch_models = models_of(orch_agent);
         let orch_model_name = orch_model
             .as_deref()
@@ -187,13 +182,8 @@ impl Moe {
             None => orch_agent.name().to_string(),
         };
 
-        let worker_agent = crate::orchestra::effective_pick(project, "worker_agent")
-            .and_then(|c| AgentKind::from_code(&c));
-        let worker_model = if crate::orchestra::project_pick(project, "worker_agent").is_some() {
-            crate::orchestra::project_pick(project, "worker_model")
-        } else {
-            crate::orchestra::effective_pick(project, "worker_model")
-        };
+        let worker_agent = prefs.worker_agent.as_deref().and_then(AgentKind::from_code);
+        let worker_model = prefs.worker_model.clone();
         let worker_models = worker_agent.map(models_of).unwrap_or_default();
         let worker_model_name = worker_model
             .as_deref()

@@ -32,20 +32,7 @@ impl Moe {
         let row = |ic: &'static str, text: String| h_flex().h(z(ROW_H)).gap(z(9.)).text_size(z(13.5)).child(icon(ic, 15., p.muted)).child(div().min_w_0().truncate().child(text));
         let (_, ctx_size, ctx_pct) = session_context_usage(s);
         // Review: every diff of the session, per file.
-        let mut files: Vec<(String, usize, usize)> = vec![];
-        for t in s.t.tools() {
-            for d in &t.diffs {
-                let (r, a) = d.stats();
-                let path = d.path.replace(&format!("{}/", s.cwd.display()), "");
-                match files.iter_mut().find(|f| f.0 == path) {
-                    Some(f) => {
-                        f.1 += a;
-                        f.2 += r;
-                    }
-                    None => files.push((path, a, r)),
-                }
-            }
-        }
+        let files = self.review(s);
         let (add, rem) = files.iter().fold((0, 0), |acc, f| (acc.0 + f.1, acc.1 + f.2));
         let children: Vec<&Session> = self.sessions.iter().filter(|c| c.parent == Some(s.id) && c.role != "side").collect();
         let panels: Vec<((String, String), moe_plugins::wit_ui::Panel)> = self.plugins.shared.lock().unwrap().panels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();

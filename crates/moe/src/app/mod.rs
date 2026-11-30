@@ -123,7 +123,12 @@ pub struct Moe {
     plugin_approved: BTreeMap<String, Vec<String>>,
     plugin_version: u64,
     pub(crate) toasts: crate::toast::Toasts,
-    textures: HashMap<usize, Arc<gpui::Image>>,
+    /// Texture per image address. The `Arc<[u8]>` is kept so the address can't be reused while cached.
+    textures: HashMap<usize, (Arc<[u8]>, Arc<gpui::Image>)>,
+    /// Per-project orchestrator settings read from SQLite; see `cache::BoardPrefs`.
+    board_prefs: std::cell::RefCell<HashMap<PathBuf, (u64, Instant, cache::BoardPrefs)>>,
+    /// Inspector "Review" totals per session, keyed by a cheap transcript fingerprint.
+    review_cache: std::cell::RefCell<HashMap<u64, (cache::ReviewKey, std::rc::Rc<Vec<(String, usize, usize)>>)>>,
     segments_cache: HashMap<(u64, usize), (usize, Arc<Vec<moe_core::Segment>>)>,
     composer_empty: bool,
     notify_scheduled: bool,
@@ -264,6 +269,8 @@ impl Moe {
             plugin_version: 0,
             toasts: crate::toast::Toasts::default(),
             textures: HashMap::new(),
+            review_cache: std::cell::RefCell::default(),
+            board_prefs: std::cell::RefCell::default(),
             segments_cache: HashMap::new(),
             composer_empty: true,
             notify_scheduled: false,
