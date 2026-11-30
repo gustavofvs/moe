@@ -189,10 +189,11 @@ impl Moe {
         let active_plugin_view = self.current.and_then(|s| self.layout_of(s)).and_then(|l| {
             l.shows(crate::tiles::Pane::Plugin).then(|| l.plugin_view.clone()).flatten()
         });
-        let plugin_buttons: Vec<(String, String, String, &'static str, Option<Hsla>, bool)> = {
+        let (plugin_buttons, pending_busy): (Vec<(String, String, String, &'static str, Option<Hsla>, bool, bool)>, bool) = {
             let sh = self.plugins.shared.lock().unwrap();
             let first_key = sh.views.keys().next().cloned();
-            sh.views
+            let btns: Vec<_> = sh
+                .views
                 .iter()
                 .map(|((pl, id), v)| {
                     let is_on = active_plugin_view.as_ref().is_some_and(|k| k.0 == *pl && k.1 == *id)
@@ -200,9 +201,12 @@ impl Moe {
                             && self.current.and_then(|s| self.layout_of(s)).is_some_and(|l| l.shows(crate::tiles::Pane::Plugin))
                             && first_key.as_ref().is_some_and(|k| k.0 == *pl && k.1 == *id));
                     let dot = v.badge.as_ref().map(|b| color_of(&p, b.color));
-                    (pl.clone(), id.clone(), v.title.clone(), crate::panels::plugin_icon_path(v.icon.as_deref()), dot, is_on)
+                    let busy = sh.busy.contains(pl);
+                    (pl.clone(), id.clone(), v.title.clone(), crate::panels::plugin_icon_path(v.icon.as_deref()), dot, is_on, busy)
                 })
-                .collect()
+                .collect();
+            let pending = sh.busy.iter().any(|pl| !sh.views.keys().any(|(vp, _)| vp == pl));
+            (btns, pending)
         };
         let cur_sid = self.current;
         TitleBar::new().h(z(BAR_H)).pl(z(82.)).bg(p.chrome).border_b_1().border_color(p.line).child(
@@ -219,10 +223,26 @@ impl Moe {
                         .child(div().flex_1().min_w_0().child(title_el))
                         .when(has_session, |d| d.child(
                             h_flex().flex_none().gap(z(2.))
-                                .children(plugin_buttons.into_iter().map(|(pl, id, label, ic, dot, on)| {
+                                .children(plugin_buttons.into_iter().map(|(pl, id, label, ic, dot, on, busy)| {
                                     let btn_id = SharedString::from(format!("tb-pl-{pl}-{id}"));
-                                    let mut btn = cds_icon_btn(btn_id, ic, IC_MD, on, true, label, p).relative();
-                                    if let Some(dot_c) = dot {
+                                    let mut btn = if busy {
+                                        div()
+                                            .id(btn_id)
+                                            .size(z(28.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(z(6.))
+                                            .cursor_pointer()
+                                            .when(on, |d| d.bg(p.fill))
+                                            .hover(move |st| st.bg(p.hover))
+                                            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx))
+                                            .child(crate::spinner::ispinner(SharedString::from(format!("tb-pl-sp-{pl}-{id}")), IC_MD, if on { p.text } else { p.muted }))
+                                            .relative()
+                                    } else {
+                                        cds_icon_btn(btn_id, ic, IC_MD, on, true, label, p).relative()
+                                    };
+                                    if !busy && let Some(dot_c) = dot {
                                         btn = btn.child(
                                             div()
                                                 .absolute()
@@ -239,6 +259,20 @@ impl Moe {
                                         }
                                     }))
                                 }))
+                                .when(pending_busy, |d| {
+                                    let tip = i.t("panel-plugin-loading");
+                                    d.child(
+                                        div()
+                                            .id("tb-pl-loading")
+                                            .size(z(28.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(z(6.))
+                                            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                                            .child(crate::spinner::ispinner("tb-pl-loading-sp", IC_SM, p.muted)),
+                                    )
+                                })
                                 .child(tool("tb-activity", ph!("list-checks"), iopen, true, format!("{} (⌥⌘I)", i.t("activity-panel"))).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))))
                                 .child(tool("tb-panes", ph!("columns"), side_on, true, i.t(if side_on { "panel-hide" } else { "panel-show" })).on_click(cx.listener(|this, _, window, cx| this.toggle_side_area(window, cx)))),
                         )),

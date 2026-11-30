@@ -248,6 +248,7 @@ impl Moe {
                 (pl.clone(), id.clone(), v.title.clone(), on)
             })
             .collect();
+        let busy_plugins = self.plugins.busy_plugins();
         let header_left: AnyElement = if pane == Pane::Plugin && !plugin_views.is_empty() {
             let active_key = active_pv.as_ref().map(|(k, _)| k);
             if plugin_views.len() > 1 {
@@ -258,7 +259,14 @@ impl Moe {
                     .overflow_hidden()
                     .children(plugin_views.iter().enumerate().map(|(idx, ((pl, id), v))| {
                         let is_active = active_key.is_some_and(|k| k.0 == *pl && k.1 == *id);
+                        let is_busy = busy_plugins.contains(pl);
                         let (pl_c, id_c) = (pl.clone(), id.clone());
+                        let ic_color = if is_active { p.text } else { p.muted };
+                        let leading: AnyElement = if is_busy {
+                            crate::spinner::ispinner(SharedString::from(format!("pv-tab-sp-{idx}-{pl}-{id}")), crate::view::IC_SM, ic_color).into_any_element()
+                        } else {
+                            crate::view::icon(plugin_icon_path(v.icon.as_deref()), crate::view::IC_SM, ic_color).into_any_element()
+                        };
                         h_flex()
                             .id(SharedString::from(format!("pv-tab-{idx}-{pl}-{id}")))
                             .h(z(24.))
@@ -269,7 +277,7 @@ impl Moe {
                             .text_size(z(12.5))
                             .when(is_active, |d| d.bg(p.fill).text_color(p.text).font_weight(FontWeight::MEDIUM))
                             .when(!is_active, |d| d.text_color(p.muted).hover(move |st| st.bg(p.hover).text_color(p.text)))
-                            .child(crate::view::icon(plugin_icon_path(v.icon.as_deref()), crate::view::IC_SM, if is_active { p.text } else { p.muted }))
+                            .child(leading)
                             .child(div().max_w(z(130.)).truncate().child(v.title.clone()))
                             .when_some(v.badge.as_ref(), |d, b| {
                                 d.child(div().size(z(5.5)).flex_none().rounded_full().bg(crate::view::color_of(&p, b.color)))
@@ -277,7 +285,13 @@ impl Moe {
                             .on_click(cx.listener(move |this, _, _, cx| this.show_plugin_view(sid, pl_c.clone(), id_c.clone(), cx)))
                     }))
                     .into_any_element()
-            } else if let Some((_, v)) = &active_pv {
+            } else if let Some(((pl, id), v)) = &active_pv {
+                let is_busy = busy_plugins.contains(pl);
+                let leading: AnyElement = if is_busy {
+                    crate::spinner::ispinner(SharedString::from(format!("pv-hdr-sp-{pl}-{id}")), crate::view::IC_SM, p.text).into_any_element()
+                } else {
+                    crate::view::icon(header_icon, crate::view::IC_SM, p.text).into_any_element()
+                };
                 h_flex()
                     .flex_1()
                     .min_w_0()
@@ -293,7 +307,7 @@ impl Moe {
                             .text_color(p.text)
                             .text_size(z(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(crate::view::icon(header_icon, crate::view::IC_SM, p.text))
+                            .child(leading)
                             .child(div().min_w_0().truncate().child(v.title.clone())),
                     )
                     .when_some(v.badge.as_ref(), |d, b| d.child(plugin_badge(b, &p)))
