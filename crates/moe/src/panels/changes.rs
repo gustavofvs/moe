@@ -36,6 +36,7 @@ impl Moe {
             self.panels.changes_scope = Some(scope);
             self.panels.changes = None;
             self.panels.change_open = None;
+            self.panels.comment_edit = None;
         }
         let open = self.panels.change_open.clone();
         // git runs in the background (never in render): on the 3 s staleness check, and when the open file changes.
@@ -133,12 +134,14 @@ impl Moe {
             let gid = SharedString::from(format!("chg-line-{i}"));
             let mut row = h_flex().id(gid.clone()).group(gid.clone()).items_start().gap(z(4.)).child(
                 div().w(z(18.)).flex_none().when(l.commentable(), |d| {
-                    let (file, l) = (file.to_string(), l.clone());
+                    let (file, l, tip) = (file.to_string(), l.clone(), self.i18n.t("changes-comment"));
                     let existing = self.panels.comments.get(&sid).and_then(|v| v.iter().find(|c| c.at(&file, &l)).cloned());
                     d.child(
-                        div().id(SharedString::from(format!("chg-add-{i}"))).invisible().group_hover(gid.clone(), gpui::Styled::visible).cursor_pointer().text_color(p.acc).child("+").on_click(cx.listener(move |this, _, window, cx| {
+                        div().id(SharedString::from(format!("chg-add-{i}"))).invisible().group_hover(gid.clone(), gpui::Styled::visible).cursor_pointer().text_color(p.acc).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child("+").on_click(cx.listener(move |this, _, window, cx| {
                             let c = existing.clone().unwrap_or_else(|| diff::Comment { file: file.clone(), kind: l.kind, no: l.no, line: l.text.clone(), body: String::new() });
+                            let ph = this.i18n.t("changes-comment-placeholder");
                             this.panels.comment_input.update(cx, |s, cx| {
+                                s.set_placeholder(ph, window, cx);
                                 s.set_value(c.body.clone(), window, cx);
                                 s.focus(window, cx);
                             });
@@ -148,7 +151,7 @@ impl Moe {
                     )
                 }),
             );
-            row = row.child(div().flex_1().min_w_0().text_color(color).whitespace_nowrap().child(if l.text.is_empty() { " ".to_string() } else { l.text.clone() }));
+            row = row.child(div().flex_1().min_w_0().text_color(color).child(if l.text.is_empty() { " ".to_string() } else { l.text.clone() }));
             col = col.child(row);
             if !l.commentable() {
                 continue;
