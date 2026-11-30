@@ -438,6 +438,7 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         use std::io::Read;
         let (a, mut b) = UnixStream::pair().unwrap();
         a.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
+        let _still_open = a.try_clone().unwrap(); // like handle's reader: dropping the state's copy alone doesn't close it
         let mut st = State { journal: Journal::new(10), client: Some((1, a)), generation: 1, exit: None, delivered: false, last_activity: Instant::now() };
         b.set_read_timeout(Some(Duration::from_secs(2))).unwrap(); // macOS refuses it once the pair is shut down
         assert!(!st.send(&"x".repeat(16 << 20)), "nobody reads: the write times out");
