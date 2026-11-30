@@ -3,6 +3,7 @@
 
 pub mod artifact;
 pub mod icon;
+pub mod migrate;
 pub mod orchestrator;
 pub mod permrules;
 pub mod transcript;

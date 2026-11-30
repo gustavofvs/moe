@@ -222,6 +222,21 @@ impl Moe {
                     .child(div().flex_1().h(z(1.)).bg(p.line))
                     .into_any_element()
             }
+            Item::Migrated { from, to } => h_flex()
+                .gap(z(10.))
+                .py(z(4.))
+                .child(div().flex_1().h(z(1.)).bg(p.line))
+                .child(
+                    h_flex()
+                        .gap(z(6.))
+                        .items_center()
+                        .text_size(z(12.5))
+                        .text_color(p.subtle)
+                        .child(icon(ph!("arrows-left-right"), 12., p.subtle))
+                        .child(self.i18n.ta("migrated-divider", &[("from", from.clone().into()), ("to", to.clone().into())])),
+                )
+                .child(div().flex_1().h(z(1.)).bg(p.line))
+                .into_any_element(),
             Item::Chapter { title } => h_flex()
                 .gap(z(10.))
                 .py(z(4.))

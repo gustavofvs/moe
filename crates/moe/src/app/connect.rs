@@ -349,8 +349,13 @@ impl Moe {
         let resp = match r {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!(sid, error = %e, "prompt failed");
-                s.t.items.push(Item::Error { text: e.to_string() });
+                let msg = e.to_string();
+                let agent = s.agent;
+                tracing::error!(sid, error = %msg, "prompt failed");
+                s.t.items.push(Item::Error { text: msg.clone() });
+                if moe_core::migrate::is_rate_limit_error(&msg) {
+                    self.suggest_quota_migration(agent, cx);
+                }
                 cx.notify();
                 return;
             }

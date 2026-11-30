@@ -20,6 +20,7 @@ use crate::settings::Settings;
 mod cache;
 mod connect;
 mod mcp;
+mod migrate;
 mod perm;
 mod plugins;
 mod projects;

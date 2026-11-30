@@ -100,8 +100,10 @@ impl Moe {
             .on_drop(cx.listener(move |this, d: &DragSession, _, cx| this.move_session(d.id, id, cx)))
             .context_menu({
                 let entity = cx.entity();
-                let tr = [self.i18n.t("m-rename"), self.i18n.t("m-fork"), self.i18n.t("m-share"), self.i18n.t(if s.archived { "m-unarchive" } else { "m-archive" }), self.i18n.t("m-delete")];
-                move |menu, _, _| {
+                let tr = [self.i18n.t("m-rename"), self.i18n.t("m-fork"), self.i18n.t("m-share"), self.i18n.t(if s.archived { "m-unarchive" } else { "m-archive" }), self.i18n.t("m-delete"), self.i18n.t("m-migrate")];
+                let migrate_opts: Vec<(AgentKind, Vec<crate::session::ModelOpt>)> = AgentKind::ALL.into_iter().map(|a| (a, self.models_for(a))).collect();
+                let (cur_agent, cur_model) = (s.agent, s.model.clone());
+                move |menu, window, cx| {
                     if let Some(ids) = &bulk_ids {
                         let n = ids.len();
                         let (e1, ids1) = (entity.clone(), ids.clone());
@@ -125,9 +127,27 @@ impl Moe {
                             });
                         }
                     };
+                    let (em, mopts, cm) = (entity.clone(), migrate_opts.clone(), cur_model.clone());
+                    let msub = PopupMenu::build(window, cx, move |mut m, _, _| {
+                        for (idx, (a, models)) in mopts.iter().enumerate() {
+                            if idx > 0 {
+                                m = m.separator();
+                            }
+                            m = m.label(a.name());
+                            for md in models {
+                                let (e, a, mid) = (em.clone(), *a, md.id.clone());
+                                let on = a == cur_agent && cm.as_deref() == Some(md.id.as_str());
+                                m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).disabled(on).on_click(move |_, _, cx| {
+                                    e.update(cx, |me, cx| me.migrate_session(id, a, Some(mid.clone()), cx));
+                                }));
+                            }
+                        }
+                        m.max_h(z(420.)).scrollable(true)
+                    });
                     menu.item(PopupMenuItem::new(tr[0].clone()).on_click(act(crate::app::Moe::start_rename)))
                         .item(PopupMenuItem::new(tr[1].clone()).on_click(act(|m, _, cx| m.fork(cx))))
                         .item(PopupMenuItem::new(tr[2].clone()).on_click(act(|m, _, cx| m.share(cx))))
+                        .item(PopupMenuItem::submenu(tr[5].clone(), msub))
                         .separator()
                         .item(PopupMenuItem::new(tr[3].clone()).on_click(act(|m, _, cx| m.archive(cx))))
                         .item(PopupMenuItem::new(tr[4].clone()).on_click(act(|m, _, cx| m.delete_current(cx))))
@@ -354,6 +374,8 @@ impl Moe {
                             let limit = prefs.wip_max;
                             let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"), i.t("orch-base"));
                             let tr2 = (i.t("orch-agent"), i.t("orch-workers"), i.t("orch-workers-auto"), i.t("orch-agent-next"));
+                            let tr_mig = (i.t("m-migrate"), i.t("m-migrate-orch"), i.t("m-migrate-workers"), i.t("m-migrate-all"));
+                            let mig_models: Vec<(AgentKind, Vec<crate::session::ModelOpt>)> = AgentKind::ALL.into_iter().map(|a| (a, self.models_for(a))).collect();
                             let orch_agent = prefs.orch_agent.as_deref().and_then(AgentKind::from_code).unwrap_or(self.agent);
                             let orch_model = prefs.orch_model.clone();
                             let worker_agent = prefs.worker_agent.as_deref().and_then(AgentKind::from_code);
@@ -445,7 +467,35 @@ impl Moe {
                                             }));
                                         }
                                     }
-                                    m
+                                    m.max_h(z(420.)).scrollable(true)
+                                });
+                                let build_batch_sub = |scope: moe_core::migrate::BatchScope, window: &mut Window, cx: &mut gpui::App| {
+                                    let (em, mopts) = (entity.clone(), mig_models.clone());
+                                    PopupMenu::build(window, cx, move |mut m, _, _| {
+                                        for (idx, (a, models)) in mopts.iter().enumerate() {
+                                            if idx > 0 {
+                                                m = m.separator();
+                                            }
+                                            m = m.label(a.name());
+                                            for md in models {
+                                                let (e, a, mid, sc) = (em.clone(), *a, md.id.clone(), scope.clone());
+                                                m = m.item(PopupMenuItem::new(md.name.clone()).on_click(move |_, _, cx| {
+                                                    e.update(cx, |me, cx| me.migrate_batch(sc.clone(), a, Some(mid.clone()), cx));
+                                                }));
+                                            }
+                                        }
+                                        m.max_h(z(420.)).scrollable(true)
+                                    })
+                                };
+                                let proj_key = proj.display().to_string();
+                                let mig_orch = build_batch_sub(moe_core::migrate::BatchScope::OrchestratorOnly { project: proj_key.clone() }, window, cx);
+                                let mig_workers = build_batch_sub(moe_core::migrate::BatchScope::ActiveWorkers { project: proj_key.clone() }, window, cx);
+                                let mig_all = build_batch_sub(moe_core::migrate::BatchScope::ProjectSessions { project: proj_key }, window, cx);
+                                let (mo_l, mw_l, ma_l) = (tr_mig.1.clone(), tr_mig.2.clone(), tr_mig.3.clone());
+                                let mig_sub = PopupMenu::build(window, cx, move |m, _, _| {
+                                    m.item(PopupMenuItem::submenu(mo_l.clone(), mig_orch.clone()))
+                                        .item(PopupMenuItem::submenu(mw_l.clone(), mig_workers.clone()))
+                                        .item(PopupMenuItem::submenu(ma_l.clone(), mig_all.clone()))
                                 });
                                 menu.item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
                                     .item(PopupMenuItem::new(tr.1.clone()).disabled(!running).on_click(move |_, _, cx| {
@@ -453,6 +503,7 @@ impl Moe {
                                             m.start_orchestrator(p2.clone(), cx);
                                         });
                                     }))
+                                    .item(PopupMenuItem::submenu(tr_mig.0.clone(), mig_sub))
                                     .item(PopupMenuItem::submenu(tr2.0.clone(), asub))
                                     .item(PopupMenuItem::submenu(tr2.1.clone(), wsub))
                                     .item(PopupMenuItem::submenu(tr.0.clone(), sub))

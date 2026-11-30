@@ -89,6 +89,8 @@ pub enum Item {
         #[serde(default)]
         idle: bool,
     },
+    /// Session migrated from one model/engine to another without losing the visible transcript.
+    Migrated { from: String, to: String },
     TurnEnd { secs: u64, stop: String },
 }
 

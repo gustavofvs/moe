@@ -18,7 +18,6 @@ pub const LIFETIME_MS: u64 = 6000;
 /// Toasts drawn at once; the rest collapse into "+N more".
 pub const MAX_VISIBLE: usize = 4;
 /// Owner name of toasts the app raises itself.
-#[allow(dead_code)] // the app-side `notify` has no caller yet
 pub const APP: &str = "Moe";
 
 pub struct Toast {
@@ -75,8 +74,7 @@ impl Toasts {
 }
 
 impl Moe {
-    /// Raises a toast from the app itself; buttons are not supported here (their clicks go to a plugin).
-    #[allow(dead_code)] // no caller yet: Moe will use it for its own events
+    /// Raises a toast from the app itself; button clicks route to `Moe::app_toast_action`.
     pub fn notify(&mut self, id: &str, n: Notification) {
         let now = self.boot_started.elapsed().as_millis() as u64;
         self.toasts.set(APP, id, n, now);
@@ -155,7 +153,7 @@ impl Moe {
             };
             if !t.n.buttons.is_empty() {
                 card = card.child(h_flex().gap(z(8.)).justify_end().children(t.n.buttons.iter().enumerate().map(|(n, b)| {
-                    let (pl, action) = (plugin.clone(), b.action.clone());
+                    let (pl, tid, action) = (plugin.clone(), id.clone(), b.action.clone());
                     div()
                         .id(SharedString::from(format!("{key}-b{n}")))
                         .cursor_pointer()
@@ -165,7 +163,13 @@ impl Moe {
                         .text_size(z(12.))
                         .text_color(color)
                         .hover(move |s| s.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, _, _| this.plugin_action(&pl, action.clone())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if pl == APP {
+                                this.app_toast_action(&tid, &action, cx);
+                            } else {
+                                this.plugin_action(&pl, action.clone());
+                            }
+                        }))
                         .child(b.label.clone())
                 })));
             }

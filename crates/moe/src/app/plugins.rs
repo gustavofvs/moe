@@ -130,7 +130,11 @@ impl Moe {
                 let changed = this.idle_compaction_enabled != idle_on;
                 this.idle_compaction_enabled = idle_on;
                 if let Some(lim) = fetched {
+                    let hit_5h = lim.five_hour.as_ref().is_some_and(|w| w.utilization >= 0.99 || w.status.as_deref() == Some("rejected"));
                     this.claude_limits = Some(lim);
+                    if hit_5h {
+                        this.suggest_quota_migration(AgentKind::Claude, cx);
+                    }
                     cx.notify();
                 } else if changed {
                     cx.notify();

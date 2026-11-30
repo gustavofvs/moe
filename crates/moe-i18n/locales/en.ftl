@@ -562,3 +562,15 @@ set-permissions-cancel = Cancel
 set-permissions-edit = Edit
 set-permissions-remove = Remove
 perm-session-always = Allowed for this session
+
+m-migrate = Migrate to…
+m-migrate-orch = Orchestrator only
+m-migrate-workers = Active workers
+m-migrate-all = All project sessions
+migrated-divider = Migrated from { $from } to { $to }
+migrate-quota-title = { $agent } quota reached
+migrate-quota-body = Move { $n ->
+    [one] 1 session
+   *[other] { $n } sessions
+} to { $to } without losing context?
+migrate-quota-btn = Migrate to { $to }
