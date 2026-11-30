@@ -430,6 +430,7 @@ set-role-engines-hint = Default engine and model for each role (can be overridde
 set-cli-status = Installed CLIs
 set-cli-found = Installed
 set-cli-missing = Not found
+set-account-none = Not signed in
 model-default = Orchestrator's choice
 ctx-window = Context window
 ctx-send-hint = Send a message to see context usage.

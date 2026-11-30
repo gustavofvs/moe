@@ -495,7 +495,7 @@ impl Render for SettingsWindow {
             ));
         }
 
-        let (found_t, missing_t) = (i.t("set-cli-found"), i.t("set-cli-missing"));
+        let (found_t, missing_t, no_acc_t) = (i.t("set-cli-found"), i.t("set-cli-missing"), i.t("set-account-none"));
         let agents = AgentKind::ALL.iter().fold(
             SettingGroup::new().title(i.t("set-cli-status")).description(i.t("set-agents-hint")),
             |g, a| {
@@ -505,9 +505,15 @@ impl Render for SettingsWindow {
                     AgentKind::Agy => "agy",
                 };
                 let path = moe_acp::which(bin).map(|p| p.display().to_string());
+                let account = crate::accounts::agent_account(*a).map(|acc| acc.display());
                 let mono_cli = mono.clone();
                 let (ft, mt) = (found_t.clone(), missing_t.clone());
-                g.item(SettingItem::new(
+                let desc = match (&path, &account) {
+                    (Some(_), Some(acc)) => acc.clone(),
+                    (Some(_), None) => no_acc_t.clone(),
+                    (None, _) => String::new(),
+                };
+                let item = SettingItem::new(
                     a.name(),
                     SettingField::render(move |_, _, _| {
                         let ok = path.is_some();
@@ -523,7 +529,8 @@ impl Render for SettingsWindow {
                                 if ok { p.green } else { p.subtle },
                             ))
                     }),
-                ))
+                );
+                g.item(if desc.is_empty() { item } else { item.description(desc) })
             },
         );
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);

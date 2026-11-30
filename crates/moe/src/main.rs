@@ -5,6 +5,7 @@
 //! - `moe mcp`: the sessions MCP server agents get (forwards to the running app).
 //! - `moe acp claude|codex`: Moe's own ACP adapters for those CLIs.
 
+mod accounts;
 mod app;
 mod assets;
 mod board_view;

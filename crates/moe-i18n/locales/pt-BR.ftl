@@ -430,6 +430,7 @@ set-role-engines-hint = Engine e modelo padrão de cada papel (pode ser sobrescr
 set-cli-status = CLIs instalados
 set-cli-found = Instalado
 set-cli-missing = Não encontrado
+set-account-none = Não conectado
 model-default = Escolha do orquestrador
 ctx-window = Janela de contexto
 ctx-send-hint = Envie uma mensagem para ver o uso de contexto.
