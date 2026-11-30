@@ -234,6 +234,9 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
+            // The agent led its own group: what it left behind (claude, MCP servers) goes with it. A group
+            // id isn't reused while any member lives, so this can't reach another process; empty is a no-op.
+            kill_group(child.lock().unwrap().id());
             let tail = tail.lock().unwrap().trim().to_string();
             tracing::info!(?status, "agent exited");
             let mut st = state.lock().unwrap();
@@ -281,20 +284,25 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     Ok(())
 }
 
+/// SIGKILL to the agent's own process group (it leads it; never the holder's group).
+#[allow(unsafe_code)]
+fn kill_group(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: a plain libc call with no pointers.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+}
+
 /// Ends the agent and everything it started (`claude`, its MCP servers): killing only the adapter
 /// leaves them behind. The agent leads its own process group (see `start_child`); SIGKILL, because
 /// a SIGTERM can be ignored (an ignored signal is inherited by every descendant).
-#[allow(unsafe_code)]
 fn kill_agent(child: &Mutex<std::process::Child>) {
     let mut c = child.lock().unwrap();
     // Already gone: its pid (and group id) may belong to another process by now.
     if c.try_wait().ok().flatten().is_some() {
         return;
     }
-    if let Ok(pid) = i32::try_from(c.id()) {
-        // SAFETY: a plain libc call with no pointers; the group is the agent's own, never the holder's.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
-    }
+    kill_group(c.id());
     let _ = c.kill();
 }
 
@@ -527,6 +535,33 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The agent crashes on its own, leaving children (claude, MCP servers): they die with it.
+    #[test]
+    fn a_crashed_agent_takes_its_children_along() {
+        let dir = std::env::temp_dir().join(format!("moe-hold-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not the other tests' lengths: they pgrep/pkill by theirs while running in parallel.
+        let secs = 9001 + std::process::id() % 2000;
+        let agent = format!("sleep {secs} >/dev/null 2>&1 </dev/null & sleep 0.3; exit 3");
+        let server = {
+            let dir = dir.clone();
+            std::thread::spawn(move || serve_at(&dir.join("h.sock"), &dir, "/bin/sh", &["-c".into(), agent], Duration::from_secs(1)).unwrap())
+        };
+        let child = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
+        let t = Instant::now();
+        while !server.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(10), "holder never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t = Instant::now();
+        while child() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the crashed agent's child survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
