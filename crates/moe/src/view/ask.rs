@@ -59,7 +59,7 @@ impl Moe {
                         if o.kind == "allow_once" { b.primary() } else { b.ghost() }
                     }))
                     // Persistent rules need the tool the request came from.
-                    .when(perm.tool.is_some(), |d| {
+                    .when(perm.tool.as_deref().is_some_and(|t| perm.target.is_some() || !moe_core::permrules::takes_argument(t)), |d| {
                         d.child(Button::new(eid("permalways", k)).small().ghost().label(i.t("perm-always-project")).on_click(cx.listener(move |this, _, _, cx| this.answer_with_rule(sid, idx, Verdict::Allow, cx))))
                             .child(Button::new(eid("permnever", k)).small().ghost().label(i.t("perm-never")).on_click(cx.listener(move |this, _, _, cx| this.answer_with_rule(sid, idx, Verdict::Deny, cx))))
                     })

@@ -38,9 +38,10 @@ fn answer_verdict(s: &mut Session, idx: usize, verdict: Verdict, note: impl FnOn
 
 /// Answers permission `idx` from a matching rule; true when one did.
 pub(super) fn rule_answer(s: &mut Session, idx: usize, rules: &[PermRule], project: &str, i: &I18n) -> bool {
+    let cwd = s.cwd.display().to_string();
     let Some(Item::Permission(p)) = s.t.items.get(idx) else { return false };
     let Some(tool) = p.tool.as_deref().filter(|_| p.answer.is_none() && p.questions.is_empty()) else { return false };
-    let Some(rule) = decide(rules, project, tool, p.target.as_deref()).cloned() else { return false };
+    let Some(rule) = decide(rules, project, &cwd, tool, p.target.as_deref()).cloned() else { return false };
     tracing::info!(sid = s.id, rule = %rule.label(), verdict = ?rule.verdict, "permission answered by rule");
     let key = if rule.verdict == Verdict::Allow { "perm-by-rule-allow" } else { "perm-by-rule-deny" };
     answer_verdict(s, idx, rule.verdict, || i.ta(key, &[("rule", rule.label().into())]))
@@ -54,7 +55,11 @@ impl Moe {
         let Some(s) = self.session_mut(sid) else { return };
         let Some(Item::Permission(p)) = s.t.items.get(idx) else { return };
         let (Some(tool), None) = (p.tool.clone(), &p.answer) else { return };
-        let rule = rule_from_request(verdict, &tool, p.target.as_deref(), &project);
+        // An argument tool without its argument would make a rule for the whole tool.
+        if p.target.is_none() && moe_core::permrules::takes_argument(&tool) {
+            return;
+        }
+        let rule = rule_from_request(verdict, &tool, p.target.as_deref(), &project, &s.cwd.display().to_string());
         let note = self.i18n.ta(key, &[("rule", rule.label().into())]);
         if let Some(s) = self.session_mut(sid) {
             answer_verdict(s, idx, verdict, || note);
