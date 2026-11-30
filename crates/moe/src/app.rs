@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui::{AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ScrollHandle, Subscription, Window, actions};
+use gpui::{AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ListState, Subscription, Window, actions};
 use gpui_component::input::{InputEvent, TextareaState};
 use gpui_component::WindowExt as _;
 use moe_acp::{AgentKind, Client, Event};
@@ -96,12 +96,14 @@ pub struct Moe {
     pub show_archived: bool,
     /// git changes per folder: (added, removed, files).
     pub git_changes: HashMap<PathBuf, (u64, u64, usize)>,
-    pub scroll: ScrollHandle,
-    /// The chat follows new output. Scrolling up drops it (so a running turn never pulls the
-    /// user back down); reaching the bottom again, sending or switching session brings it back.
+    /// Virtualized transcript: one list row per item / tool run, plus a footer row.
+    pub list: ListState,
+    /// What the list was last reset for (session, thinking expanded, view mode).
+    pub list_key: Option<(u64, bool, TranscriptView)>,
+    /// The chat follows new output (mirrors the list's tail-follow). Scrolling up drops it (so a
+    /// running turn never pulls the user back down); reaching the bottom again, sending or
+    /// switching session brings it back.
     pub follow: bool,
-    /// True after an explicit jump/session-switch/send until the next render scrolls to bottom.
-    pub force_bottom: bool,
     /// Expanded cards: (session id, item index).
     pub open: HashSet<(u64, usize)>,
     pub plugins: moe_plugins::Host,
@@ -225,9 +227,9 @@ impl Moe {
             keep_awake: None,
             show_archived: false,
             git_changes: HashMap::new(),
-            scroll: ScrollHandle::new(),
+            list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(600.)),
+            list_key: None,
             follow: true,
-            force_bottom: true,
             open: HashSet::new(),
             plugins,
             plugin_overrides: s.plugins.clone(),
@@ -1909,38 +1911,10 @@ impl Moe {
         });
     }
 
-    pub fn at_bottom_tol(&self, tol: gpui::Pixels) -> bool {
-        -self.scroll.offset().y >= self.scroll.max_offset().y - tol
-    }
-
-    fn at_bottom(&self) -> bool {
-        self.at_bottom_tol(gpui::px(1.))
-    }
-
     pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.follow = true;
-        self.force_bottom = true;
+        self.list.set_follow_mode(gpui::FollowMode::Tail);
         cx.notify();
-    }
-
-    pub fn chat_scrolled(&mut self, dy: gpui::Pixels, cx: &mut Context<Self>) {
-        if dy > gpui::px(0.) && self.scroll.max_offset().y > gpui::px(0.) {
-            self.force_bottom = false;
-            if self.follow {
-                self.follow = false;
-                cx.notify();
-            }
-        } else if dy < gpui::px(-2.) && !self.follow {
-            // GPUI applies the wheel delta in its own listener for this same event.
-            let entity = cx.entity();
-            cx.defer(move |cx| entity.update(cx, |this, cx| {
-                if !this.follow && this.at_bottom() {
-                    this.follow = true;
-                    this.force_bottom = false;
-                    cx.notify();
-                }
-            }));
-        }
     }
 
     /// Refresh elapsed times and expire stale background activity.
