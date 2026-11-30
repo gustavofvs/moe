@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::platform::{ProcessGroup, configure_command};
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn call(command: &str, args: &[String], tool: &str, arguments: &Value) -> Result<String, String> {
@@ -14,7 +16,11 @@ pub fn call(command: &str, args: &[String], tool: &str, arguments: &Value) -> Re
 }
 
 fn call_within(command: &str, args: &[String], tool: &str, arguments: &Value, timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("{command}: {e}"))?;
+    let mut cmd = Command::new(command);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    configure_command(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("{command}: {e}"))?;
+    let group = ProcessGroup::attach(&child);
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let msgs = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "moe", "version": env!("CARGO_PKG_VERSION")}}}),
@@ -40,7 +46,7 @@ fn call_within(command: &str, args: &[String], tool: &str, arguments: &Value, ti
         }
     });
     let reply = rx.recv_timeout(timeout);
-    let _ = child.kill();
+    group.kill_tree(&mut child);
     let _ = child.wait();
     if matches!(reply, Err(mpsc::RecvTimeoutError::Timeout)) {
         tracing::warn!(%command, tool, "MCP server timed out; killed");
@@ -65,7 +71,10 @@ mod tests {
     #[test]
     fn a_hung_server_times_out() {
         let start = std::time::Instant::now();
+        #[cfg(unix)]
         let e = call_within("/bin/sh", &["-c".into(), "exec sleep 30".into()], "t", &json!({}), Duration::from_secs(1)).unwrap_err();
+        #[cfg(windows)]
+        let e = call_within("powershell.exe", &["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 30".into()], "t", &json!({}), Duration::from_secs(1)).unwrap_err();
         assert!(e.contains("timed out"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(10));
     }

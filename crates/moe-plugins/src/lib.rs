@@ -20,6 +20,7 @@
 mod exec;
 mod i18n;
 mod mcp;
+mod platform;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -134,7 +135,7 @@ pub struct Host {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    moe_db::home_dir()
 }
 
 /// The real path (symlinks resolved); for a file that does not exist yet, its real parent + name.
@@ -148,12 +149,14 @@ fn canon(p: &str) -> Option<String> {
 }
 
 fn expand(p: &str) -> String {
-    p.strip_prefix("~/").map_or_else(|| p.to_string(), |rest| home().join(rest).display().to_string())
+    p.strip_prefix("~/")
+        .or_else(|| p.strip_prefix("~\\"))
+        .map_or_else(|| p.to_string(), |rest| home().join(rest).display().to_string())
 }
 
 /// Where user plugins live.
 pub fn plugins_dir() -> PathBuf {
-    home().join("Library/Application Support/Moe/plugins")
+    moe_db::data_dir().join("plugins")
 }
 
 fn parse_manifest(text: &str, builtin: bool, dir: Option<PathBuf>) -> serde_json::Result<Manifest> {
@@ -261,7 +264,7 @@ impl State {
     fn grants(&self, kind: &str, path: &str) -> bool {
         let path = expand(path);
         // A prefix grant must not be escapable with "..".
-        if path.split('/').any(|c| c == "..") {
+        if Path::new(&path).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             return false;
         }
         let url = kind == "open" && is_url(&path);
@@ -564,9 +567,13 @@ impl exec_if::Host for State {
     fn run(&mut self, command: String, args: Vec<String>, cwd: Option<String>) -> std::result::Result<exec_if::Output, String> {
         let command = expand(&command);
         // Exact paths only: "exec:~/.cargo/bin/mytool" must not grant ".../mytool-other" or a PATH lookup.
-        let granted = Path::new(&command).is_absolute()
-            && !command.split('/').any(|c| c == "..")
-            && self.perms.iter().filter_map(|p| p.strip_prefix("exec:")).map(expand).any(|pre| command == pre || command.strip_prefix(pre.trim_end_matches('/')).is_some_and(|r| r.starts_with('/')));
+        let cmd_path = Path::new(&command);
+        let granted = cmd_path.is_absolute()
+            && !cmd_path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            && self.perms.iter().filter_map(|p| p.strip_prefix("exec:")).map(expand).any(|pre| {
+                let pre_path = Path::new(&pre);
+                cmd_path == pre_path || cmd_path.starts_with(pre_path)
+            });
         if !granted {
             return Err(self.deny("exec.run", &format!("exec:{command}")));
         }
@@ -609,7 +616,7 @@ fn engine() -> wasmtime::Result<Engine> {
     // TypeScript plugins carry a JS engine (~12 MB); compiling it takes seconds, so the
     // machine code is cached on disk and later launches load it in milliseconds.
     let mut cache = CacheConfig::new();
-    cache.with_directory(home().join("Library/Caches/Moe/wasmtime"));
+    cache.with_directory(moe_db::cache_dir().join("wasmtime"));
     match Cache::new(cache) {
         Ok(cache) => drop(c.cache(Some(cache))),
         Err(e) => tracing::warn!(error = %e, "wasm compile cache unavailable; plugins compile on every launch"),
@@ -914,11 +921,18 @@ mod tests {
 
     #[test]
     fn permissions_gate_every_host_call() {
-        let mut s = state(&["read:~/Library/Application Support/Backboard", "mcp:/Applications/Backboard.app"]);
-        assert!(s.grants("read", "~/Library/Application Support/Backboard/board.json"));
-        assert!(!s.grants("read", "~/Library/Application Support/Backboard/../../Keychains/x"));
+        let dir = std::env::temp_dir().join(format!("moe-plugins-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let read_dir = dir.join("Backboard");
+        let mcp_dir = dir.join("Backboard.app/Contents/MacOS");
+        std::fs::create_dir_all(&read_dir).unwrap();
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        let mut s = state(&[&format!("read:{}", read_dir.display()), &format!("mcp:{}", dir.join("Backboard.app").display())]);
+        assert!(s.grants("read", &read_dir.join("board.json").display().to_string()));
+        assert!(!s.grants("read", &read_dir.join("../../Keychains/x").display().to_string()));
         assert!(fs::Host::read_text(&mut s, "~/.ssh/id_rsa".into()).is_err());
-        assert!(s.grants("mcp", "/Applications/Backboard.app/Contents/MacOS/Backboard"));
+        assert!(s.grants("mcp", &mcp_dir.join("Backboard").display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(app::Host::send(&mut s, 1, "x".into()).is_err());
         assert!(app::Host::copy(&mut s, "x".into()).is_err());
         assert!(ui::Host::set_band(&mut s, "b".into(), None).is_err());
@@ -976,13 +990,13 @@ mod tests {
         }
         std::fs::write(sibling.join(".env"), "k").unwrap();
         std::fs::write(outside.join("s"), "k").unwrap();
-        std::os::unix::fs::symlink(&outside, ok.join("link")).unwrap();
+        platform::link_dir(&outside, &ok.join("link")).unwrap();
         std::fs::write(ok.join("a"), "k").unwrap();
         let s = state(&[&format!("read:{}", ok.display())]);
         assert!(s.grants("read", &ok.join("a").display().to_string()));
         assert!(s.grants("read", &ok.join("new-file").display().to_string()), "a missing file under the prefix");
         assert!(!s.grants("read", &sibling.join(".env").display().to_string()), "x-secrets is not under x");
-        assert!(!s.grants("read", &ok.join("link/s").display().to_string()), "a symlink must not escape");
+        assert!(!s.grants("read", &ok.join("link").join("s").display().to_string()), "a symlink must not escape");
         assert!(!s.grants("read", &ok.join("nope/deeper").display().to_string()), "no canonical path, no read");
         let u = state(&["open:https://github.com", "open:https://gitlab.com/"]);
         assert!(u.grants("open", "https://github.com"));
@@ -1049,17 +1063,37 @@ mod tests {
 
     #[test]
     fn exec_needs_an_exact_path_grant() {
-        let mut denied = state(&["ui", "mcp:/bin/echo"]);
-        assert!(exec_if::Host::run(&mut denied, "/bin/echo".into(), vec![], None).unwrap_err().contains("exec:/bin/echo"));
-        let mut s = state(&["exec:/bin/echo"]);
-        for bad in ["/bin/echoes", "echo", "/bin/echo/../sh", "/bin/sh"] {
-            assert!(exec_if::Host::run(&mut s, bad.into(), vec![], None).is_err(), "{bad}");
+        #[cfg(unix)]
+        {
+            let mut denied = state(&["ui", "mcp:/bin/echo"]);
+            assert!(exec_if::Host::run(&mut denied, "/bin/echo".into(), vec![], None).unwrap_err().contains("exec:/bin/echo"));
+            let mut s = state(&["exec:/bin/echo"]);
+            for bad in ["/bin/echoes", "echo", "/bin/echo/../sh", "/bin/sh"] {
+                assert!(exec_if::Host::run(&mut s, bad.into(), vec![], None).is_err(), "{bad}");
+            }
+            let out = exec_if::Host::run(&mut s, "/bin/echo".into(), vec!["a b".into(), "$HOME".into()], Some("/tmp".into())).unwrap();
+            assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (0, "a b $HOME\n", ""), "argv, no shell");
+            let mut f = state(&["exec:/usr/bin/false"]);
+            assert_eq!(exec_if::Host::run(&mut f, "/usr/bin/false".into(), vec![], None).unwrap().code, 1);
         }
-        let out = exec_if::Host::run(&mut s, "/bin/echo".into(), vec!["a b".into(), "$HOME".into()], Some("/tmp".into())).unwrap();
-        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (0, "a b $HOME\n", ""), "argv, no shell");
-        let mut f = state(&["exec:/usr/bin/false"]);
-        assert_eq!(exec_if::Host::run(&mut f, "/usr/bin/false".into(), vec![], None).unwrap().code, 1);
-        
+        #[cfg(windows)]
+        {
+            let cmd = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+            let mut denied = state(&["ui", &format!("mcp:{cmd}")]);
+            assert!(exec_if::Host::run(&mut denied, cmd.clone(), vec![], None).unwrap_err().contains(&format!("exec:{cmd}")));
+            let mut s = state(&[&format!("exec:{cmd}")]);
+            let bad_sibling = format!("{cmd}2");
+            let bad_traversal = format!(r"{}\..\cmd.exe", Path::new(&cmd).parent().unwrap().display());
+            let bad_other = Path::new(&cmd).parent().unwrap().join("where.exe").display().to_string();
+            for bad in [bad_sibling.as_str(), "cmd.exe", bad_traversal.as_str(), bad_other.as_str()] {
+                assert!(exec_if::Host::run(&mut s, bad.into(), vec![], None).is_err(), "{bad}");
+            }
+            let cwd = std::env::temp_dir().display().to_string();
+            let out = exec_if::Host::run(&mut s, cmd.clone(), vec!["/C".into(), "echo".into(), "hi".into()], Some(cwd.clone())).unwrap();
+            assert_eq!((out.code, out.stdout.trim()), (0, "hi"));
+            let fail = exec_if::Host::run(&mut s, cmd, vec!["/C".into(), "exit".into(), "1".into()], Some(cwd)).unwrap();
+            assert_eq!(fail.code, 1);
+        }
     }
 
     #[test]
