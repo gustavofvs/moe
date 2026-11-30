@@ -181,11 +181,11 @@ pub fn git_branch(dir: &std::path::Path) -> Option<String> {
     (out.status.success() && !b.is_empty()).then_some(b)
 }
 
-/// "18m", "11h", "3d" since `t`.
+/// "<1m", "18m", "11h", "3d" since `t` (avoids ticking seconds like a running timer).
 pub fn ago(t: std::time::SystemTime) -> String {
     let s = t.elapsed().map_or(0, |d| d.as_secs());
     match s {
-        0..60 => format!("{s}s"),
+        0..60 => "<1m".into(),
         60..3600 => format!("{}m", s / 60),
         3600..86_400 => format!("{}h", s / 3600),
         _ => format!("{}d", s / 86_400),
@@ -285,6 +285,14 @@ impl Session {
 
     pub fn display_title(&self) -> &str {
         self.t.title.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.title)
+    }
+
+    /// True once the session has real conversation/activity (not a freshly opened or cleared empty shell).
+    pub fn has_activity(&self) -> bool {
+        self.running
+            || self.connecting
+            || self.t.awake.is_some()
+            || self.t.items.iter().any(|it| !matches!(it, moe_core::Item::User { system: Some(_), .. }))
     }
 
     pub fn accept_steer(&mut self, id: u64) {

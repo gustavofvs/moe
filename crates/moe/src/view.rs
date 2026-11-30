@@ -660,7 +660,7 @@ impl Moe {
                 icon_slot(img(format!("agents/{}.svg", s.agent.code())).size(z(15.))).into_any_element()
             })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-            .child(div().flex_none().text_right().text_size(z(11.)).text_color(p.subtle).child(ago(s.last_activity)))
+            .when(s.has_activity(), |d| d.child(div().flex_none().text_right().text_size(z(11.)).text_color(p.subtle).child(ago(s.last_activity))))
             .child(indicator)
             .when_some(leading_card_id(s).and_then(|cid| self.card_popover_for(cid)), |d, pop| {
                 d.tooltip(move |_, cx| cx.new(|_| pop.clone()).into())
@@ -888,7 +888,7 @@ impl Moe {
                         .when(!on, |d| d.hover(move |st| st.bg(p.hover)))
                         .child(icon_slot(if busy { glyph_n("orch-row-glyph", n as u64, p.acc).into_any_element() } else { icon(ph!("tree-structure"), IC_MD, if coord.is_some() { p.muted } else { p.subtle }).into_any_element() }))
                         .child(div().flex_1().min_w_0().truncate().text_color(if coord.is_some() { p.text } else { p.muted }).child(i.t("orchestrator")))
-                        .when_some(coord.map(|c| c.last_activity), |d, t| d.child(div().text_size(z(12.)).text_color(p.subtle).child(ago(t))))
+                        .when_some(coord.filter(|c| c.has_activity()).map(|c| c.last_activity), |d, t| d.child(div().text_size(z(12.)).text_color(p.subtle).child(ago(t))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_orchestrator(pc.clone(), cx);
                         }))
@@ -1064,7 +1064,7 @@ impl Moe {
             groups.sort_by_key(|g| !g.2);
             for (dir, b, main) in groups {
                 let in_group: Vec<&Session> = self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.role == "chat" && s.cwd == dir && s.branch_name.clone().unwrap_or_else(|| "—".into()) == b).collect();
-                let last = in_group.iter().map(|s| s.last_activity).max();
+                let last = in_group.iter().filter(|s| s.has_activity()).map(|s| s.last_activity).max();
                 if b != "—" || !main {
                     list = list.child(self.branch_row(hash(&format!("{}{b}", dir.display())), &b, main, last, dir.clone(), p, cx));
                 }
