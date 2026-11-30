@@ -486,3 +486,27 @@ mc-how-sent = {""}
 mc-how-steered = (direcionando)
 mc-how-queued = (na fila)
 mc-how-interrupted = (interrompendo)
+
+
+tray-header = { $n ->
+    [one] 1 sessão rodando
+   *[other] { $n } sessões rodando
+} · { $w }/{ $l } workers
+tray-idle = Nenhuma sessão rodando
+tray-needs = Precisa de você: #{ $id } { $title }
+tray-session-needs = Esperando você: { $title }
+tray-open = Abrir o Moe
+tray-quit-all = Sair do Moe e de todos os agentes…
+tray-confirm-title = Sair do Moe e parar todos os agentes?
+tray-confirm-body = { $n ->
+    [one] 1 turno ou worker em andamento será interrompido.
+   *[other] { $n } turnos ou workers em andamento serão interrompidos.
+} Os cards ficam onde estão; os leases vão expirar.
+tray-confirm-quit = Sair e parar os agentes
+tray-confirm-cancel = Cancelar
+
+tray-detached = { $n ->
+    [one] 1 agente rodando em segundo plano
+   *[other] { $n } agentes rodando em segundo plano
+}
+tray-quit-app = Fechar só o app (os agentes continuam)

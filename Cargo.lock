@@ -4581,6 +4581,9 @@ dependencies = [
  "moe-plugins",
  "moe-term",
  "moe-web",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "toml 0.8.23",
@@ -4594,6 +4597,7 @@ name = "moe-acp"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "libc",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
