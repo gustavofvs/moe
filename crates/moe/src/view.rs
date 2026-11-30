@@ -1418,11 +1418,72 @@ impl Moe {
             })
             ;
         let mut content = content;
-        if !children.is_empty() {
+        let own: Vec<&moe_core::Tool> = s.t.tools().filter(|t| t.title.starts_with("Agent: ")).collect();
+        if !children.is_empty() || !own.is_empty() {
+            use crate::panels::{SubEntry, SubKey, fold_subs};
             let child_ids = Arc::new(children.iter().map(|c| c.id).collect::<Vec<_>>());
-            content = content.child(div().h(z(1.)).my(z(8.)).bg(p.line)).child(section(i.ta("subagents", &[("n", children.len().into())])));
-            for c in &children {
-                content = content.child(self.session_row(c, 4., &child_ids, p, cx));
+            let mut entries: Vec<SubEntry> = own
+                .iter()
+                .rev()
+                .map(|t| SubEntry { key: SubKey::Own(t.id.clone()), running: s.running && matches!(t.status, moe_core::ToolStatus::Running | moe_core::ToolStatus::Pending), at: s.last_activity })
+                .collect();
+            entries.extend(children.iter().map(|c| SubEntry { key: SubKey::Session(c.id), running: c.running || c.connecting || c.t.awake.is_some(), at: c.last_activity }));
+            let total = entries.len();
+            let open = self.panels.subs_open.contains(&s.id);
+            let (rows, hidden) = fold_subs(entries, open);
+            content = content.child(div().h(z(1.)).my(z(8.)).bg(p.line)).child(section(i.ta("subagents", &[("n", total.into())])));
+            for r in rows {
+                content = match r.key {
+                    SubKey::Session(id) => match children.iter().find(|c| c.id == id) {
+                        Some(c) => content.child(self.session_row(c, 4., &child_ids, p, cx)),
+                        None => content,
+                    },
+                    SubKey::Own(tid) => {
+                        let Some(t) = own.iter().find(|t| t.id == tid) else { continue };
+                        let dot = div().size(z(5.)).flex_none().rounded_full().bg(if r.running { p.acc } else if t.status == moe_core::ToolStatus::Failed { p.red } else { p.green });
+                        let dot = if r.running {
+                            dot.with_animation(eid("subpulse", s.id ^ (tid.len() as u64)), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), |el, v| el.opacity(v)).into_any_element()
+                        } else {
+                            dot.into_any_element()
+                        };
+                        content.child(
+                            h_flex()
+                                .w_full()
+                                .h(z(ROW_H))
+                                .pl(z(4.))
+                                .pr(z(8.))
+                                .gap(z(8.))
+                                .text_size(z(13.5))
+                                .text_color(p.muted)
+                                .child(icon(ph!("robot"), 15., p.muted))
+                                .child(div().flex_1().min_w_0().truncate().child(t.title.trim_start_matches("Agent: ").to_string()))
+                                .when_some(t.activity.as_ref().filter(|_| r.running), |d, (l, n)| d.child(div().flex_none().text_size(z(11.)).text_color(p.subtle).child(format!("{l} · {n}"))))
+                                .child(dot),
+                        )
+                    }
+                };
+            }
+            if total > crate::panels::SUBS_SHOWN {
+                let sid = s.id;
+                let label = if open { i.t("subagents-less") } else { i.ta("subagents-more", &[("n", hidden.into())]) };
+                content = content.child(
+                    h_flex()
+                        .id(eid("subs-more", sid))
+                        .w_full()
+                        .h(z(ROW_H))
+                        .pl(z(27.))
+                        .text_size(z(13.5))
+                        .text_color(p.subtle)
+                        .cursor_pointer()
+                        .hover(move |st| st.text_color(p.text))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.panels.subs_open.remove(&sid) {
+                                this.panels.subs_open.insert(sid);
+                            }
+                            cx.notify();
+                        })),
+                );
             }
         }
         for ((plugin, _), panel) in panels {

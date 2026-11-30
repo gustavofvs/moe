@@ -50,6 +50,8 @@ pub struct Panels {
     /// Tarefas: background tasks expanded to their summary, and "Concluído" folded.
     pub tasks_open: HashSet<String>,
     pub tasks_done_closed: bool,
+    /// Sessions whose Subagentes list is expanded past `SUBS_SHOWN` rows.
+    pub subs_open: HashSet<u64>,
     /// A 1 s redraw is pending for the live elapsed times.
     tasks_tick: bool,
 }
@@ -76,6 +78,7 @@ impl Panels {
             last_save: None,
             tasks_open: HashSet::new(),
             tasks_done_closed: false,
+            subs_open: HashSet::new(),
             tasks_tick: false,
         }
     }
@@ -1862,6 +1865,31 @@ fn relative_85() -> gpui::DefiniteLength {
     gpui::relative(0.85)
 }
 
+/// Rows the Subagentes list shows before folding the rest under "More…".
+pub(crate) const SUBS_SHOWN: usize = 5;
+
+/// One row of the Subagentes list: another session, or an Agent tool call of this one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SubKey {
+    Session(u64),
+    Own(String),
+}
+
+pub(crate) struct SubEntry {
+    pub key: SubKey,
+    pub running: bool,
+    pub at: std::time::SystemTime,
+}
+
+/// Running first, then most recent (stable, so equal times keep their order); when collapsed
+/// and over `SUBS_SHOWN`, only the first rows plus how many are hidden.
+pub(crate) fn fold_subs(mut v: Vec<SubEntry>, open: bool) -> (Vec<SubEntry>, usize) {
+    v.sort_by(|a, b| b.running.cmp(&a.running).then(b.at.cmp(&a.at)));
+    let hidden = if open { 0 } else { v.len().saturating_sub(SUBS_SHOWN) };
+    v.truncate(v.len() - hidden);
+    (v, hidden)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1874,5 +1902,19 @@ mod tests {
     fn tasks_follow_their_parents() {
         let tasks = [bg("w", None), bg("x", None), bg("s1", Some("w")), bg("s2", Some("s1")), bg("orphan", Some("gone")), bg("loop", Some("loop"))];
         assert_eq!(task_tree(&tasks), [(0, 0), (1, 2), (2, 3), (0, 1), (0, 4), (0, 5)]);
+    }
+
+    #[test]
+    fn subs_fold_after_five_running_first() {
+        let t0 = std::time::SystemTime::UNIX_EPOCH;
+        let e = |n: u64, running: bool| SubEntry { key: SubKey::Session(n), running, at: t0 + Duration::from_secs(n) };
+        let all = || (1..=8).map(|n| e(n, n == 2)).collect::<Vec<_>>();
+        let (rows, hidden) = fold_subs(all(), false);
+        let ids: Vec<_> = rows.iter().map(|r| r.key.clone()).collect();
+        assert_eq!(ids, [2, 8, 7, 6, 5].map(SubKey::Session));
+        assert_eq!(hidden, 3);
+        let (rows, hidden) = fold_subs(all(), true);
+        assert_eq!((rows.len(), hidden), (8, 0));
+        assert_eq!(fold_subs(all().into_iter().take(5).collect(), false).1, 0);
     }
 }
