@@ -505,3 +505,9 @@ tray-confirm-body = { $n ->
 } Their cards stay where they are; the leases will expire.
 tray-confirm-quit = Quit and stop agents
 tray-confirm-cancel = Cancel
+
+tray-detached = { $n ->
+    [one] 1 agent running in the background
+   *[other] { $n } agents running in the background
+}
+tray-quit-app = Quit Moe only (agents keep running)

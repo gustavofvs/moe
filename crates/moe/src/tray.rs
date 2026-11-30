@@ -35,11 +35,13 @@ pub struct Snapshot {
     pub needs_you: Vec<CardRow>,
     /// Sum of the worker limits of the projects that have workers running.
     pub wip_limit: i64,
+    /// With the window closed (no sessions loaded): live holders, i.e. agents still working.
+    pub holders: usize,
 }
 
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { lang: Lang::En, sessions: vec![], needs_you: vec![], wip_limit: 0 }
+        Self { lang: Lang::En, sessions: vec![], needs_you: vec![], wip_limit: 0, holders: 0 }
     }
 }
 
@@ -48,6 +50,8 @@ pub enum Act {
     Focus(u64),
     Open,
     CloseWindow,
+    /// Quit Moe, agents keep running under their holders.
+    QuitApp,
     QuitAll,
 }
 
@@ -67,7 +71,7 @@ pub struct Model {
 
 impl Snapshot {
     pub fn running(&self) -> usize {
-        self.sessions.iter().filter(|s| s.active).count()
+        self.sessions.iter().filter(|s| s.active).count() + self.holders
     }
 
     fn workers(&self) -> usize {
@@ -83,7 +87,11 @@ impl Snapshot {
         let (n, w) = (self.running(), self.workers());
         let counts = (w > 0).then(|| format!("{w}/{}", self.wip_limit));
         let title = [self.needs_user().then(|| "●".to_string()), counts].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let header = if n == 0 && w == 0 { i.t("tray-idle") } else { i.ta("tray-header", &[("n", n.into()), ("w", w.into()), ("l", self.wip_limit.into())]) };
+        let header = if self.holders > 0 && self.sessions.is_empty() {
+            i.ta("tray-detached", &[("n", self.holders.into())])
+        } else if n == 0 && w == 0 {
+            i.t("tray-idle")
+        } else { i.ta("tray-header", &[("n", n.into()), ("w", w.into()), ("l", self.wip_limit.into())]) };
         let mut entries = vec![Entry::Header(header)];
         for s in self.sessions.iter().filter(|s| s.active || s.waiting) {
             let label = if s.waiting { i.ta("tray-session-needs", &[("title", s.title.as_str().into())]) } else { s.title.clone() };
@@ -96,10 +104,16 @@ impl Snapshot {
             Entry::Separator,
             Entry::Item(i.t("tray-open"), Act::Open),
             Entry::Item(i.t("tray-close-window"), Act::CloseWindow),
+            Entry::Item(i.t("tray-quit-app"), Act::QuitApp),
             Entry::Item(i.t("tray-quit-all"), Act::QuitAll),
         ]);
         Model { title, entries }
     }
+}
+
+/// What the item with this tag does in a menu: tags count the clickable items in order.
+pub fn act_at(entries: &[Entry], tag: isize) -> Option<Act> {
+    entries.iter().filter_map(|e| if let Entry::Item(_, a) = e { Some(*a) } else { None }).nth(usize::try_from(tag).ok()?)
 }
 
 /// Keys of the `*.sock` files in a holders folder.
@@ -140,7 +154,7 @@ impl Moe {
             .map(|c| CardRow { id: c.id, title: c.title.clone(), session: self.sessions.iter().find(|s| c.session_key.as_deref() == Some(s.key.as_str())).map(|s| s.id) })
             .collect();
         let wip_limit = projects.iter().map(|p| crate::orchestra::wip_limit(Path::new(p))).sum();
-        Snapshot { lang: self.i18n.lang, sessions, needs_you, wip_limit }
+        Snapshot { lang: self.i18n.lang, sessions, needs_you, wip_limit, holders: 0 }
     }
 }
 
@@ -154,7 +168,7 @@ mod native {
     use std::time::{Duration, Instant};
 
     use gpui::{App, AsyncApp, Global, WeakEntity};
-    use moe_i18n::I18n;
+    use moe_i18n::{I18n, Lang};
     use objc2::AnyThread as _;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -162,7 +176,7 @@ mod native {
     use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
     use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 
-    use super::{Act, Entry, Model, Snapshot, orphan_holders, sock_keys};
+    use super::{Act, Entry, Model, Snapshot, act_at, orphan_holders, sock_keys};
     use crate::app::Moe;
 
     /// The running Moe view (a new one per window): set by main.rs whenever it opens the window.
@@ -241,15 +255,9 @@ mod native {
             self.item.setMenu(Some(&menu));
             self.shown = Some(m.clone());
         }
-
-        /// What the item with this tag does in the menu on screen.
-        fn act(&self, tag: isize) -> Option<Act> {
-            let acts = self.shown.as_ref()?.entries.iter().filter_map(|e| if let Entry::Item(_, a) = e { Some(*a) } else { None });
-            acts.into_iter().nth(usize::try_from(tag).ok()?)
-        }
     }
 
-    /// Puts the item in the menu bar and keeps it current (once a second) and clickable.
+    /// Puts the item in the menu bar and keeps it current (every 500 ms) and clickable.
     pub fn install(cx: &mut App) {
         let Some(mtm) = MainThreadMarker::new() else { return };
         let mut tray = Tray::new(mtm);
@@ -258,17 +266,18 @@ mod native {
             let moe = cx.update(|cx| cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade()));
             let snap = match moe {
                 Some(m) => cx.update(|cx| m.read(cx).tray_snapshot()),
-                None => Snapshot::default(),
+                // Window closed: the agents still run under their holders.
+                None => Snapshot { holders: sock_keys(&moe_acp::hold::run_dir()).iter().filter(|k| moe_acp::hold::alive(k)).count(), lang: tray.last.as_ref().map_or(Lang::En, |s| s.lang), ..Default::default() },
             };
+            // Clicks belong to the menu that was on screen: resolve them before it is rebuilt.
+            let clicks = std::mem::take(&mut *CLICKS.lock().unwrap());
+            let acts: Vec<Act> = clicks.into_iter().filter_map(|tag| act_at(&tray.shown.as_ref()?.entries, tag)).collect();
             if tray.last.as_ref() != Some(&snap) {
                 tray.show(&snap.model());
                 tray.last = Some(snap.clone());
             }
-            let clicks = std::mem::take(&mut *CLICKS.lock().unwrap());
-            for tag in clicks {
-                if let Some(a) = tray.act(tag) {
-                    run(a, &snap, cx).await;
-                }
+            for a in acts {
+                run(a, &snap, cx).await;
             }
         })
         .detach();
@@ -292,6 +301,7 @@ mod native {
                     }
                 });
             }
+            Act::QuitApp => cx.update(|cx| cx.quit()),
             Act::QuitAll => quit_all(snap, cx).await,
         }
     }
@@ -391,9 +401,29 @@ mod tests {
 
     #[test]
     fn menu_ends_with_the_three_actions() {
-        let tail: Vec<_> = Snapshot::default().model().entries.into_iter().rev().take(4).collect();
-        assert_eq!(tail[3], Entry::Separator);
+        let tail: Vec<_> = Snapshot::default().model().entries.into_iter().rev().take(5).collect();
+        assert_eq!(tail[4], Entry::Separator);
         assert_eq!(tail[0], Entry::Item("Quit Moe and all agents…".into(), Act::QuitAll));
+        assert_eq!(tail[1], Entry::Item("Quit Moe only (agents keep running)".into(), Act::QuitApp));
+    }
+
+    #[test]
+    fn clicks_resolve_against_the_menu_they_were_made_in() {
+        let before = Snapshot { sessions: vec![row(1, true, false, false)], ..Default::default() }.model().entries;
+        let after = Snapshot::default().model().entries;
+        // Item 0 was session 1 on screen; in the rebuilt menu it would have been "Open Moe".
+        assert_eq!(act_at(&before, 0), Some(Act::Focus(1)));
+        assert_eq!(act_at(&after, 0), Some(Act::Open));
+        assert_eq!(act_at(&before, 4), Some(Act::QuitAll));
+        assert_eq!(act_at(&before, 5), None);
+        assert_eq!(act_at(&before, -1), None);
+    }
+
+    #[test]
+    fn closed_window_still_reports_running_holders() {
+        let s = Snapshot { holders: 2, ..Default::default() };
+        assert_eq!(s.running(), 2);
+        assert_eq!(s.model().entries[0], Entry::Header("2 agents running in the background".into()));
     }
 
     #[test]

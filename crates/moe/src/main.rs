@@ -154,8 +154,8 @@ fn open_main_window(cx: &mut App) {
                 // gpui-component sizes are in rems: scale them with Claude's zoom.
                 window.set_rem_size(px(16. * theme::ZOOM));
                 let view = cx.new(|cx| Moe::new(window, cx));
-            #[cfg(target_os = "macos")]
-            cx.set_global(tray::CurrentMoe(view.downgrade()));
+                #[cfg(target_os = "macos")]
+                cx.set_global(tray::CurrentMoe(view.downgrade()));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );

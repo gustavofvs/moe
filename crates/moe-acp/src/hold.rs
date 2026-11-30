@@ -257,6 +257,20 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     Ok(())
 }
 
+/// SIGTERM to the agent's descendants (`claude`, its MCP servers: killing only the adapter leaves
+/// them behind). They share the holder's process group (`spawn` makes it the leader), so the
+/// holder ignores the signal first; a holder started by hand in someone's shell is left alone.
+#[allow(unsafe_code)]
+fn term_group() {
+    // SAFETY: plain libc calls with no pointers; ignoring SIGTERM only affects this holder, and the agent was spawned before.
+    unsafe {
+        if libc::getpgrp() == libc::getpid() {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            libc::killpg(libc::getpgrp(), libc::SIGTERM);
+        }
+    }
+}
+
 fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut first = String::new();
@@ -299,6 +313,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
             // and the next connect attaches to the dead agent ("agent exited" on the first message).
             state.lock().unwrap().delivered = true;
             let _ = child.lock().unwrap().kill();
+            term_group();
             continue;
         }
         state.lock().unwrap().last_activity = Instant::now();

@@ -505,3 +505,9 @@ tray-confirm-body = { $n ->
 } Os cards ficam onde estão; os leases vão expirar.
 tray-confirm-quit = Sair e parar os agentes
 tray-confirm-cancel = Cancelar
+
+tray-detached = { $n ->
+    [one] 1 agente rodando em segundo plano
+   *[other] { $n } agentes rodando em segundo plano
+}
+tray-quit-app = Fechar só o app (os agentes continuam)
