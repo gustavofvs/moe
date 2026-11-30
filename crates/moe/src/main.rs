@@ -18,6 +18,7 @@ mod panels;
 mod tiles;
 mod toast;
 mod tray;
+mod checkpoint;
 mod search;
 mod session;
 mod slash;

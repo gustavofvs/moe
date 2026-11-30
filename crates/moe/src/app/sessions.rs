@@ -151,6 +151,123 @@ impl Moe {
         cx.notify();
     }
 
+    /// Opens a confirmation dialog to rewind the conversation (and optionally files) to user message `idx` (ADR 0020).
+    pub fn open_rewind_dialog(&mut self, sid: u64, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::prelude::*;
+        use gpui_component::WindowExt as _;
+        use gpui_component::button::{Button, ButtonVariants as _};
+        use gpui_component::{Sizable as _, h_flex, v_flex};
+
+        let Some((cwd, key, excerpt)) = self.sessions.iter().find(|s| s.id == sid).and_then(|s| {
+            let Item::User { text, .. } = s.t.items.get(idx)? else { return None };
+            let line = text.lines().next().unwrap_or_default().chars().take(90).collect::<String>();
+            Some((s.cwd.clone(), s.key.clone(), line))
+        }) else {
+            return;
+        };
+        let ckpt = crate::checkpoint::ref_name(&key, idx);
+        let has_ckpt = crate::checkpoint::exists(&cwd, &ckpt);
+        let title = self.i18n.t("rewind-title");
+        let body = if has_ckpt { self.i18n.t("rewind-body-files") } else { self.i18n.t("rewind-body-chat") };
+        let lbl_both = self.i18n.t("rewind-both");
+        let lbl_chat = self.i18n.t("rewind-chat-only");
+        let lbl_cancel = self.i18n.t("rewind-cancel");
+        let moe = cx.entity();
+
+        window.open_dialog(cx, move |d, _, _| {
+            let (m1, m2) = (moe.clone(), moe.clone());
+            let (b_txt, exc, l_both, l_chat, l_cancel) = (body.clone(), excerpt.clone(), lbl_both.clone(), lbl_chat.clone(), lbl_cancel.clone());
+            d.title(title.clone()).w(gpui::px(440.)).child(
+                v_flex()
+                    .gap(gpui::px(12.))
+                    .child(gpui::div().text_size(gpui::px(13.)).child(b_txt))
+                    .child(
+                        gpui::div()
+                            .px(gpui::px(10.))
+                            .py(gpui::px(6.))
+                            .rounded(gpui::px(6.))
+                            .text_size(gpui::px(12.))
+                            .child(format!("“{exc}”")),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(gpui::px(8.))
+                            .child(
+                                Button::new("rewind-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label(l_cancel)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("rewind-chat")
+                                    .small()
+                                    .label(l_chat)
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        m1.update(cx, |this, cx| this.perform_rewind(sid, idx, false, window, cx));
+                                    }),
+                            )
+                            .when(has_ckpt, |row| {
+                                row.child(
+                                    Button::new("rewind-both")
+                                        .primary()
+                                        .small()
+                                        .label(l_both)
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            m2.update(cx, |this, cx| this.perform_rewind(sid, idx, true, window, cx));
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+        });
+    }
+
+    /// Rewinds session `sid` to user message `idx`, optionally restoring worktree files from its
+    /// hidden checkpoint ref after saving a pre-rewind safety backup (ADR 0020).
+    pub fn perform_rewind(&mut self, sid: u64, idx: usize, restore_files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cwd, key, text, images, was_running)) = self.sessions.iter().find(|s| s.id == sid).and_then(|s| {
+            let Item::User { text, images, .. } = s.t.items.get(idx)? else { return None };
+            Some((s.cwd.clone(), s.key.clone(), text.clone(), images.clone(), s.running))
+        }) else {
+            return;
+        };
+        if was_running {
+            self.cancel_turn(sid, cx);
+        }
+        if restore_files {
+            let target_ref = crate::checkpoint::ref_name(&key, idx);
+            let backup_ref = crate::checkpoint::backup_ref_name(&key, moe_db::now() as u64);
+            match crate::checkpoint::restore(&cwd, &target_ref, &backup_ref) {
+                Ok(rep) => tracing::info!(sid, idx, backup = %rep.backup_ref, removed = rep.removed_files, "worktree rewound to checkpoint"),
+                Err(e) => tracing::warn!(sid, idx, error = %e, "file checkpoint restore failed; rewinding conversation only"),
+            }
+            self.panels.changes = None;
+            self.panels.change_open = None;
+        }
+        if let Some(s) = self.session_mut(sid) {
+            crate::app::stop_agent(s);
+            s.client = None;
+            s.acp_id = None;
+            s.running = false;
+            s.connecting = false;
+            s.t.resume = None;
+            s.t.items.truncate(idx);
+            s.fork_context = !s.t.items.is_empty();
+        }
+        self.list_key = None;
+        self.save(sid);
+        self.attachments = images;
+        self.composer.update(cx, |st, cx| {
+            st.set_value(text, window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// The conversation as Markdown on the clipboard.
     pub fn share(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.cur() else { return };
