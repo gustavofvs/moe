@@ -1779,91 +1779,116 @@ impl Moe {
             let cwd = self.sessions[si].cwd.clone();
             return self.orchestrator_empty(cwd, p, cx);
         }
-        // Lazily warm only uncached images and uncached Agent markdown segments (zero work on settled frames).
-        let mut missing_imgs: Vec<Img> = vec![];
-        let mut missing_segs: Vec<(usize, String)> = vec![];
-        {
-            let s = &self.sessions[si];
-            for (idx, it) in s.t.items.iter().enumerate() {
-                match it {
-                    Item::User { images, .. } => {
-                        for im in images {
-                            if self.texture_cached(im).is_none() {
-                                missing_imgs.push(im.clone());
-                            }
-                        }
+        let gutter_px = gutter;
+        let p = *p;
+        let s = &self.sessions[si];
+        let rows = transcript_rows(&s.t.items);
+        let count = rows.len() + 1; // + the footer (working indicator, queued messages)
+        let key = (sid, self.thinking_expanded, self.view_mode);
+        if self.list_key != Some(key) {
+            self.list_key = Some(key);
+            self.list.reset(count);
+            self.list.set_follow_mode(gpui::FollowMode::Tail);
+        } else if let Some((at, old, new)) = list_splice(self.list.item_count(), count) {
+            self.list.splice(at..old, new);
+        }
+        // Scrolling up drops the tail-follow (list does it); reaching the bottom again brings it back.
+        self.follow = self.list.is_following_tail();
+        let p_copy = p;
+        let tip_latest = self.i18n.t("chat-latest");
+        // Only the rows in (or near) the viewport are built, so a long transcript costs what's visible.
+        let body = gpui::list(
+            self.list.clone(),
+            cx.processor(move |this, ix: usize, _window, cx| {
+                let Some(si) = this.sessions.iter().position(|s| s.id == sid) else { return div().into_any_element() };
+                let rows = transcript_rows(&this.sessions[si].t.items);
+                tracing::trace!(row = ix, of = rows.len(), "transcript row built");
+                let inner = match rows.get(ix) {
+                    Some(&(start, end)) => this.chat_row(si, start, end, ix == 0, &p, cx),
+                    None => this.chat_footer(si, &p, cx),
+                };
+                div().w_full().flex().justify_center().child(
+                    v_flex().w_full().max_w(z(COLUMN) + gutter_px * 2.).px(gutter_px).child(inner),
+                ).into_any_element()
+            }),
+        )
+        .w_full()
+        .h_full();
+        v_flex().relative().flex_1().min_h_0()
+            .child(div().id("chat").flex_1().min_h_0().child(body))
+            .when(!self.follow, |d| d.child(
+
+                h_flex().absolute().bottom(z(10.)).left_0().right_0().justify_center().child(
+                    div()
+                        .id("chat-latest")
+                        .size(z(30.))
+                        .rounded_full()
+                        .bg(p_copy.card)
+                        .border_1()
+                        .border_color(p_copy.border)
+                        .shadow(p_copy.card_shadow())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p_copy.hover).border_color(p_copy.subtle))
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip_latest.clone()).build(window, cx))
+                        .child(icon(ph!("arrow-down"), IC_MD, p_copy.text))
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                ),
+            ))
+            .into_any_element()
+    }
+
+    /// Builds one transcript row (an item, or a run of tool calls) after warming its images and markdown.
+    fn chat_row(&mut self, si: usize, start: usize, end: usize, first: bool, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        let sid = self.sessions[si].id;
+        // Lazily warm only this row's uncached images and Agent markdown segments.
+        let mut imgs: Vec<Img> = vec![];
+        let mut segs: Vec<(usize, String)> = vec![];
+        for (idx, it) in self.sessions[si].t.items.iter().enumerate().take(end).skip(start) {
+            match it {
+                Item::User { images, .. } => imgs.extend(images.iter().cloned()),
+                Item::Agent { text, images } => {
+                    imgs.extend(images.iter().cloned());
+                    if legacy_error_text(text).is_none() && !self.has_cached_segments(sid, idx, text.len()) {
+                        segs.push((idx, text.clone()));
                     }
-                    Item::Agent { text, images } => {
-                        for im in images {
-                            if self.texture_cached(im).is_none() {
-                                missing_imgs.push(im.clone());
-                            }
-                        }
-                        if legacy_error_text(text).is_none() && !self.has_cached_segments(sid, idx, text.len()) {
-                            missing_segs.push((idx, text.clone()));
-                        }
-                    }
-                    Item::Tool(t) => {
-                        for im in &t.images {
-                            if self.texture_cached(im).is_none() {
-                                missing_imgs.push(im.clone());
-                            }
-                        }
-                    }
-                    _ => {}
                 }
-            }
-            for m in &s.queued {
-                for im in &m.images {
-                    if self.texture_cached(im).is_none() {
-                        missing_imgs.push(im.clone());
-                    }
-                }
+                Item::Tool(t) => imgs.extend(t.images.iter().cloned()),
+                _ => {}
             }
         }
-        for im in &missing_imgs {
+        imgs.retain(|im| self.texture_cached(im).is_none());
+        for im in &imgs {
             self.texture(im);
         }
-        for (idx, text) in missing_segs {
+        for (idx, text) in segs {
             self.cached_segments(sid, idx, &text);
         }
         let s = &self.sessions[si];
         let total = s.t.items.len();
         let animate_from = if s.running { total.saturating_sub(2) } else { total };
-        let mut col = v_flex().w_full().max_w(z(COLUMN) + gutter * 2.).mx_auto().px(gutter).pt(z(24.)).pb(z(14.)).gap(z(9.));
-        // Claude Code groups a run of actions into one "Worked for …" row.
-        let is_step = |it: &Item| matches!(it, Item::Tool(_));
-        let mut idx = 0;
-        while idx < total {
-            let it = &s.t.items[idx];
-            if is_step(it) {
-                let start = idx;
-                while idx < total && is_step(&s.t.items[idx]) {
-                    idx += 1;
-                }
-                let row = match &s.t.items[start..idx] {
-                    [Item::Tool(tool)] => self.tool(s, start, tool, p, cx),
-                    _ => self.steps(s, start, idx, p, cx),
-                };
-                if start >= animate_from {
-                    col = col.child(enter(row, eid("row", key(sid, start))));
-                } else {
-                    col = col.child(row);
-                }
-                continue;
+        let it = &s.t.items[start];
+        let row = if matches!(it, Item::Tool(_)) {
+            match &s.t.items[start..end] {
+                [Item::Tool(tool)] => self.tool(s, start, tool, p, cx),
+                _ => self.steps(s, start, end, p, cx),
             }
-            if !matches!(it, Item::TurnEnd { .. }) {
-                let row = self.item(s, idx, it, p, cx);
-                let top = if matches!(it, Item::User { .. }) && idx > 0 { 9. } else { 0. };
-                let wrapped: AnyElement = if idx >= animate_from {
-                    enter(row, eid("row", key(sid, idx))).into_any_element()
-                } else {
-                    row
-                };
-                col = col.child(if top > 0. { div().pt(z(top)).child(wrapped).into_any_element() } else { wrapped });
-            }
-            idx += 1;
-        }
+        } else {
+            self.item(s, start, it, p, cx)
+        };
+        let row = if start >= animate_from { enter(row, eid("row", key(sid, start))).into_any_element() } else { row };
+        let top = if first { 24. } else if matches!(it, Item::User { .. }) { 18. } else { 9. };
+        div().pt(z(top)).child(row).into_any_element()
+    }
+
+    /// Last list row: the "thinking" indicator and queued messages.
+    fn chat_footer(&self, si: usize, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.sessions[si];
+        let sid = s.id;
+        let mut col = v_flex().w_full().gap(z(9.)).pt(z(9.)).pb(z(14.));
+
         // Claude shows its own indicator only when nothing else on screen is moving:
         // not while a tool runs, thinking streams or the answer is being written.
         let busy_elsewhere = match s.t.items.last() {
@@ -1910,45 +1935,7 @@ impl Moe {
                     .child(div().text_size(z(12.)).text_color(p.muted).child(status)),
             );
         }
-        if self.force_bottom {
-            self.force_bottom = false;
-            self.scroll.scroll_to_bottom();
-        } else if self.follow {
-            if self.scroll.max_offset().y > gpui::px(1.) && !self.at_bottom_tol(gpui::px(6.)) {
-                // User moved away from the bottom (wheel over Pensou, scrollbar drag, keys):
-                // drop follow instead of yanking them back down.
-                self.follow = false;
-            } else {
-                self.scroll.scroll_to_bottom();
-            }
-        }
-        let p_copy = *p;
-        let tip_latest = self.i18n.t("chat-latest");
-        v_flex().relative().flex_1().min_h_0()
-            .child(div().id("chat").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll)
-                .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| this.chat_scrolled(e.delta.pixel_delta(gpui::px(16.)).y, cx)))
-                .child(col))
-            .when(!self.follow, |d| d.child(
-                h_flex().absolute().bottom(z(10.)).left_0().right_0().justify_center().child(
-                    div()
-                        .id("chat-latest")
-                        .size(z(30.))
-                        .rounded_full()
-                        .bg(p_copy.card)
-                        .border_1()
-                        .border_color(p_copy.border)
-                        .shadow(p_copy.card_shadow())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |st| st.bg(p_copy.hover).border_color(p_copy.subtle))
-                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip_latest.clone()).build(window, cx))
-                        .child(icon(ph!("arrow-down"), IC_MD, p_copy.text))
-                        .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
-                ),
-            ))
-            .into_any_element()
+        col.into_any_element()
     }
 
     fn card_popover_for(&self, id: i64) -> Option<CardPopover> {
@@ -2390,7 +2377,6 @@ impl Moe {
                         .pl(z(12.))
                         .max_h(z(260.))
                         .overflow_y_scroll()
-                        .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| this.chat_scrolled(e.delta.pixel_delta(gpui::px(16.)).y, cx)))
                         .border_l_2()
                         .border_color(p.line)
                         .text_size(z(13.5))
@@ -4509,5 +4495,59 @@ mod note_tests {
             super::linkify_card_refs("```\n#28\n```\nFora #28", &cards),
             "```\n#28\n```\nFora [#28](moe-card://28)"
         );
+    }
+}
+
+/// Transcript rows as item ranges: a run of tool calls is one row ("Worked for …"), turn ends have none.
+pub(crate) fn transcript_rows(items: &[Item]) -> Vec<(usize, usize)> {
+    let mut rows = vec![];
+    let mut i = 0;
+    while i < items.len() {
+        let start = i;
+        if matches!(items[i], Item::Tool(_)) {
+            while i < items.len() && matches!(items[i], Item::Tool(_)) {
+                i += 1;
+            }
+            rows.push((start, i));
+            continue;
+        }
+        if !matches!(items[i], Item::TurnEnd { .. }) {
+            rows.push((start, i + 1));
+        }
+        i += 1;
+    }
+    rows
+}
+
+/// How to bring a list of `old` rows to `new`: `(at, old_end, new_count)` for `ListState::splice`
+/// (the footer row is always replaced), or `None` when nothing changed.
+pub(crate) fn list_splice(old: usize, new: usize) -> Option<(usize, usize, usize)> {
+    if old == new {
+        return None;
+    }
+    let keep = old.min(new).saturating_sub(1);
+    Some((keep, old, new - keep))
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    fn tool() -> Item {
+        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, activity: None })
+    }
+
+    #[test]
+    fn tool_runs_group_and_turn_end_has_no_row() {
+        let items = vec![Item::Chapter { title: "a".into() }, tool(), tool(), Item::Chapter { title: "b".into() }, tool(), Item::TurnEnd { secs: 1, stop: String::new() }];
+        assert_eq!(transcript_rows(&items), vec![(0, 1), (1, 3), (3, 4), (4, 5)]);
+    }
+
+    #[test]
+    fn splice_replaces_footer_and_new_rows() {
+        assert_eq!(list_splice(5, 5), None);
+        assert_eq!(list_splice(5, 7), Some((4, 5, 3)));
+        assert_eq!(list_splice(5, 3), Some((2, 5, 1)));
+        assert_eq!(list_splice(0, 1), Some((0, 0, 1)));
     }
 }
