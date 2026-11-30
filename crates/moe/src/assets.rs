@@ -31,6 +31,8 @@ impl AssetSource for Assets {
             "phosphor/git-branch.svg" => Some(include_bytes!("../../../assets/icons/phosphor/git-branch.svg")),
             "phosphor/git-fork.svg" => Some(include_bytes!("../../../assets/icons/phosphor/git-fork.svg")),
             "phosphor/git-merge.svg" => Some(include_bytes!("../../../assets/icons/phosphor/git-merge.svg")),
+            "phosphor/github-logo.svg" => Some(include_bytes!("../../../assets/icons/phosphor/github-logo.svg")),
+            "phosphor/gitlab-logo.svg" => Some(include_bytes!("../../../assets/icons/phosphor/gitlab-logo.svg")),
             "phosphor/globe-simple.svg" => Some(include_bytes!("../../../assets/icons/phosphor/globe-simple.svg")),
             "phosphor/house.svg" => Some(include_bytes!("../../../assets/icons/phosphor/house.svg")),
             "phosphor/laptop.svg" => Some(include_bytes!("../../../assets/icons/phosphor/laptop.svg")),

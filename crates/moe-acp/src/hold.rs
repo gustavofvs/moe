@@ -219,7 +219,8 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
             tracing::info!(?status, "agent exited");
             let mut st = state.lock().unwrap();
             st.exit = Some((tail.clone(), Instant::now()));
-            st.delivered = st.send(&exit_frame(&tail));
+            // `|=`: a kill from Moe already counts as delivered (see handle).
+            st.delivered |= st.send(&exit_frame(&tail));
         });
     }
 
@@ -294,6 +295,9 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
         let line = line?;
         if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["moe_hold"] == "kill") {
             tracing::info!("kill requested");
+            // Moe asked for it, so it already knows: without this the holder lingers GRACE with a live socket
+            // and the next connect attaches to the dead agent ("agent exited" on the first message).
+            state.lock().unwrap().delivered = true;
             let _ = child.lock().unwrap().kill();
             continue;
         }
@@ -378,6 +382,33 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         assert!(matches!(next(&mut rx2), Event::Orphan(v) if v["id"] == 99));
         assert!(matches!(next(&mut rx2), Event::Exited(_)));
         server.join().unwrap();
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moe kills the agent and drops the client before the exit arrives (`/clear`): the holder
+    /// must not linger its grace with a live socket, or the next connect attaches to a dead agent.
+    #[test]
+    fn killed_agent_does_not_leave_a_live_holder() {
+        let dir = std::env::temp_dir().join(format!("moe-hold-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let server = {
+            let (sock, dir) = (sock.clone(), dir.clone());
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), "read l".into()], Duration::from_secs(600)).unwrap())
+        };
+        while !alive_at(&sock) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (c, _rx) = Client::attach(&sock, 0).unwrap();
+        c.terminate();
+        drop(c);
+        let t = Instant::now();
+        while !server.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(5), "holder still up after the kill");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

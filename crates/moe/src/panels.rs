@@ -131,6 +131,8 @@ pub fn plugin_icon_path(name: Option<&str>) -> &'static str {
         "git-branch" => ph!("git-branch"),
         "git-fork" => ph!("git-fork"),
         "git-merge" => ph!("git-merge"),
+        "github-logo" => ph!("github-logo"),
+        "gitlab-logo" => ph!("gitlab-logo"),
         "globe-simple" => ph!("globe-simple"),
         "house" => ph!("house"),
         "laptop" => ph!("laptop"),

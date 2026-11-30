@@ -19,8 +19,8 @@
         "@moe/plugin-sdk": "*",
       },
     },
-    "gitlab": {
-      "name": "moe-plugin-gitlab",
+    "scm": {
+      "name": "moe-plugin-scm",
       "version": "0.1.0",
       "dependencies": {
         "@moe/plugin-sdk": "*",
@@ -494,7 +494,7 @@
 
     "moe-plugin-deploy": ["moe-plugin-deploy@workspace:deploy"],
 
-    "moe-plugin-gitlab": ["moe-plugin-gitlab@workspace:gitlab"],
+    "moe-plugin-scm": ["moe-plugin-scm@workspace:scm"],
 
     "moe-plugin-stats-band": ["moe-plugin-stats-band@workspace:stats-band"],
 

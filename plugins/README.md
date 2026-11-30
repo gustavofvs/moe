@@ -6,8 +6,7 @@ Plugins are sandboxed WebAssembly components written in TypeScript.
 plugins/
 ├── sdk/            @moe/plugin-sdk: typed API, `moe-plugin` CLI, project template
 ├── backboard/      built-in: Backboard sync (MCP, kanban cards <-> tasks, "now" panel)
-├── deploy/            built-in: Deploy deploys (matrix panel, status band, plan/deploy/rollback via exec)
-├── gitlab/         built-in: the repo's open MRs and pipelines via glab (panel + pane, click opens the browser)
+├── scm/            built-in: the repo's PRs/MRs and CI runs, GitHub (gh) or GitLab (glab) picked from the remote
 └── stats-band/     example: a status band with the session's numbers
 ```
 

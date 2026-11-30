@@ -2,11 +2,7 @@
   "name": "moe-plugins",
   "private": true,
   "workspaces": [
-    "sdk",
-    "backboard",
-    "deploy",
-    "gitlab",
-    "stats-band"
+    "*"
   ],
   "scripts": {
     "build": "bun run --filter '*' build",

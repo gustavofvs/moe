@@ -588,6 +588,12 @@ impl Translate {
                 }
             }
             "user" => {
+                // A plugin's message (a heads up's "Chat in main session") starts its own turn
+                // without a prompt of Moe's: show it, and show the turn as running.
+                if let Some(ups) = plugin_message(&v) {
+                    tracing::info!(plugin = %v["origin"]["name"], "claude runs a plugin's message");
+                    ups.into_iter().for_each(|u| self.up(u));
+                }
                 if let Some(u) = v["uuid"].as_str() {
                     let mut t = me.turn.lock().unwrap();
                     if let Some(steer) = t.steers.remove(u) {
@@ -780,6 +786,19 @@ fn ask_answer(input: &Value, answers: &Value) -> Value {
     json!({"behavior": "allow", "updatedInput": updated})
 }
 
+/// A plugin's message (`origin.kind == "plugin"`) as the user bubble plus "awake"; None for other users lines.
+fn plugin_message(v: &Value) -> Option<Vec<Value>> {
+    if v["origin"]["kind"] != "plugin" {
+        return None;
+    }
+    let c = &v["message"]["content"];
+    let text = c.as_str().map_or_else(|| c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"), str::to_string);
+    Some(vec![
+        json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}}),
+        json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"awake": true, "at": now_ms()}}}),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +879,18 @@ mod tests {
         assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-pack: Fetch an order"), Some("acme-pack")));
         let plain = tool_call(&json!({}), &json!({"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/a"}}));
         assert_eq!((plain["title"].as_str(), plain.get("_meta")), (Some("Read /a"), None));
+    }
+
+    #[test]
+    fn plugin_message_shows_and_wakes() {
+        let v = json!({"type": "user", "origin": {"kind": "plugin", "name": "cc-plugin-you-should-know"}, "message": {"role": "user", "content": "The plugin sent a message: Heads up"}});
+        let ups = plugin_message(&v).unwrap();
+        assert_eq!((ups[0]["sessionUpdate"].as_str(), ups[0]["content"]["text"].as_str()), (Some("user_message_chunk"), Some("The plugin sent a message: Heads up")));
+        assert_eq!(ups[1]["_meta"]["moe"]["awake"], true);
+        let blocks = json!({"origin": {"kind": "plugin"}, "message": {"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}});
+        assert_eq!(plugin_message(&blocks).unwrap()[0]["content"]["text"], "a\nb");
+        assert_eq!(plugin_message(&json!({"origin": {"kind": "peer"}, "message": {"content": "x"}})), None);
+        assert_eq!(plugin_message(&json!({"message": {"content": [{"type": "tool_result"}]}})), None);
     }
 
     #[test]
