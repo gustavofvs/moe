@@ -168,6 +168,103 @@ pub(crate) fn open_dialog(window: &mut Window, cx: &mut App, title: String, w: f
     window.open_dialog(cx, move |d, window, cx| d.bg(bg).title(title.clone()).w(z(w)).child(body(window, cx)));
 }
 
+/// Suggested filename for downloading an image (`moe-YYYYMMDD-HHMMSS.<ext>`).
+pub(super) fn suggested_image_name(mime: &str, unix_secs: u64) -> String {
+    let ext = match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days (UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("moe-{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}.{ext}")
+}
+
+/// Opens an image in-app with the picture fitted to the dialog plus Open (system app) and
+/// Download (native save dialog) buttons (card #71).
+pub(super) fn open_image_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    texture: std::sync::Arc<gpui::Image>,
+    image: moe_core::Img,
+    title: String,
+    open_label: String,
+    download_label: String,
+) {
+    open_dialog(window, cx, title, 860., move |_, cx| {
+        let p = Pal::of(cx);
+        let (im_open, im_dl) = (image.clone(), image.clone());
+        let (open_l, dl_l) = (open_label.clone(), download_label.clone());
+        v_flex()
+            .gap(z(12.))
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_h(z(560.))
+                    .rounded(z(8.))
+                    .overflow_hidden()
+                    .bg(p.fill)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(gpui::img(texture.clone()).max_w_full().max_h(z(560.)).object_fit(gpui::ObjectFit::Contain)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(z(8.))
+                    .child(
+                        Button::new("img-dlg-open")
+                            .outline()
+                            .small()
+                            .icon(Icon::empty().path(ph!("arrow-square-out")))
+                            .label(open_l)
+                            .on_click(move |_, _, _| super::artifacts::open_image(&im_open)),
+                    )
+                    .child(
+                        Button::new("img-dlg-dl")
+                            .small()
+                            .icon(Icon::empty().path(ph!("download-simple")))
+                            .label(dl_l)
+                            .on_click(move |_, _, cx| {
+                                let bytes = im_dl.bytes.clone();
+                                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                                let name = suggested_image_name(&im_dl.mime, now);
+                                let dir = std::env::var_os("HOME")
+                                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                                    .filter(|p| p.is_dir())
+                                    .unwrap_or_else(std::env::temp_dir);
+                                let rx = cx.prompt_for_new_path(&dir, Some(&name));
+                                cx.spawn(async move |_| {
+                                    if let Ok(Ok(Some(dest))) = rx.await
+                                        && let Err(e) = std::fs::write(&dest, &*bytes)
+                                    {
+                                        tracing::warn!(path = %dest.display(), error = %e, "could not save image");
+                                    }
+                                })
+                                .detach();
+                            }),
+                    ),
+            )
+            .into_any_element()
+    });
+}
+
 /// The tool's full Input and Output, each scrollable, selectable and copyable.
 pub(super) fn open_tool_dialog(window: &mut Window, cx: &mut App, title: String, sections: Vec<(String, String, String)>, k: u64) {
     open_dialog(window, cx, title, 900., move |_, cx| {
@@ -231,5 +328,12 @@ mod tests {
     fn ansi_escape_sequences_are_stripped() {
         assert_eq!(strip_ansi("\x1b[31m✘ \x1b[41;97mERROR\x1b[0m failed"), "✘ ERROR failed");
         assert_eq!(strip_ansi("plain text"), "plain text");
+    }
+
+    #[test]
+    fn suggested_image_name_formats_date_and_ext() {
+        assert_eq!(suggested_image_name("image/png", 0), "moe-19700101-000000.png");
+        assert_eq!(suggested_image_name("image/jpeg", 1_764_460_800), "moe-20251130-000000.jpg");
+        assert_eq!(suggested_image_name("image/webp", 1_764_464_461), "moe-20251130-010101.webp");
     }
 }

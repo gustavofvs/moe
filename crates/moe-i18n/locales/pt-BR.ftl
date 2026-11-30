@@ -575,3 +575,7 @@ migrate-quota-body = Migrar { $n ->
    *[other] { $n } sessões
 } pra { $to } sem perder o contexto?
 migrate-quota-btn = Migrar pra { $to }
+
+img-dialog-title = Imagem
+img-open = Abrir
+img-download = Baixar

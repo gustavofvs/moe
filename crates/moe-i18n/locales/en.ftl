@@ -575,3 +575,7 @@ migrate-quota-body = Move { $n ->
    *[other] { $n } sessions
 } to { $to } without losing context?
 migrate-quota-btn = Migrate to { $to }
+
+img-dialog-title = Image
+img-open = Open
+img-download = Download
