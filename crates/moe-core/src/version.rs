@@ -39,6 +39,7 @@ mod tests {
         assert!((1..=12).contains(&parts[1]), "MM is a month");
     }
 
+    #[cfg(unix)]
     #[test]
     fn release_script_bump_logic() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
