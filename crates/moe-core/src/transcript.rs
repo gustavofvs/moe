@@ -970,8 +970,10 @@ impl Transcript {
         self.usage.tokens += tokens;
         self.usage.turns += 1;
         self.usage.agent_secs += secs;
-        // Running tools of a finished turn never got their last update.
-        for i in self.turn_items_mut() {
+        // Running tools of a finished turn never got their last update. The turn starts after the
+        // previous turn end, not at the last user message: a steer adds one mid-turn.
+        let from = self.items.iter().rposition(|i| matches!(i, Item::TurnEnd { .. })).map_or(0, |i| i + 1);
+        for i in &mut self.items[from..] {
             if let Item::Tool(t) = i
                 && matches!(t.status, ToolStatus::Pending | ToolStatus::Running)
             {
@@ -998,11 +1000,6 @@ impl Transcript {
     /// Items since the last user message.
     pub fn turn_items(&self) -> &[Item] {
         &self.items[self.turn_start()..]
-    }
-
-    fn turn_items_mut(&mut self) -> &mut [Item] {
-        let s = self.turn_start();
-        &mut self.items[s..]
     }
 
     pub fn last_agent_text(&self) -> Option<&str> {
@@ -1150,6 +1147,16 @@ mod tests {
         t.agent_exited();
         assert!(!t.tasks_running(), "the agent's exit takes its tasks along");
         assert_eq!(t.tasks[2].status, TaskStatus::Stopped);
+    }
+
+    #[test]
+    fn a_tool_started_before_a_steer_is_closed_with_the_turn() {
+        let mut t = Transcript::default();
+        t.push_user("go".into(), vec![]);
+        t.apply(&json!({"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "sleep", "status": "in_progress"}}));
+        t.push_user("steer".into(), vec![]);
+        t.end_turn(&json!({"stopReason": "cancelled"}), 1);
+        assert_eq!(t.tools().next().unwrap().status, ToolStatus::Failed);
     }
 
     #[test]

@@ -104,6 +104,9 @@ pub enum Event {
     /// A response to a request id this client never sent (e.g. the `session/prompt`
     /// result of a turn that ended while Moe was away).
     Orphan(Value),
+    /// Holder sequence of the last line handled: sent after the event(s) that line produced, so
+    /// whoever applies events can persist the replay point only once they are really applied.
+    Seq(u64),
 }
 
 type Reply = oneshot::Receiver<Result<Value>>;
@@ -374,7 +377,10 @@ fn pump(weak: &Weak<Client>, events: &mpsc::UnboundedSender<Event>, reader: impl
             true
         };
         match seq {
-            Some(s) => client.seq.store(s, Ordering::Relaxed),
+            Some(s) => {
+                client.seq.store(s, Ordering::Relaxed);
+                let _ = events.unbounded_send(Event::Seq(s));
+            }
             None => {
                 client.seq.fetch_add(1, Ordering::Relaxed);
             }
@@ -456,10 +462,6 @@ pub fn permission_answered(answers: &Value) -> Value {
     json!({"outcome": {"outcome": "selected", "optionId": "allow"}, "_meta": {"moe": {"answers": answers}}})
 }
 
-pub fn permission_cancelled() -> Value {
-    json!({"outcome": {"outcome": "cancelled"}})
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -495,6 +497,17 @@ mod tests {
         assert!(rx.try_recv().is_err(), "a known id is not an orphan");
         assert!(dispatch(&weak, &tx, json!({"id": 99, "result": {"stopReason": "end_turn"}})));
         assert!(matches!(rx.try_recv(), Ok(Event::Orphan(v)) if v["id"] == 99));
+    }
+
+    /// The replay point follows its event: a holder line produces the event, then `Seq`.
+    #[test]
+    fn framed_lines_report_their_seq_after_the_event() {
+        let c = Client::new(Box::new(std::io::sink()), None, None, 1, 0);
+        let (tx, mut rx) = mpsc::unbounded();
+        let frame = json!({"seq": 7, "line": json!({"jsonrpc": "2.0", "method": "session/update", "params": {"n": 1}}).to_string()});
+        pump(&Arc::downgrade(&c), &tx, std::io::Cursor::new(format!("{frame}\n")), true);
+        assert!(matches!(rx.try_recv(), Ok(Event::Update(v)) if v["n"] == 1));
+        assert!(matches!(rx.try_recv(), Ok(Event::Seq(7))));
     }
 
     #[test]
