@@ -73,6 +73,8 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     /// Seconds between \`tick\` events; 0 = none.
     pub every: u64,
+    /// The plugin API it was written for ("^0.1"); None = the host's current MAJOR.
+    pub api: Option<String>,
     pub builtin: bool,
     pub dir: Option<PathBuf>,
     pub enabled: bool,
@@ -162,12 +164,34 @@ fn parse_manifest(text: &str, builtin: bool, dir: Option<PathBuf>) -> serde_json
         description: v["description"].as_str().unwrap_or_default().to_string(),
         permissions: v["permissions"].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
         every: v["every"].as_u64().unwrap_or(0),
+        api: v["api"].as_str().map(str::to_string),
         builtin,
         dir,
         // User plugins are untrusted: they start off until the user approves their permissions.
         enabled: builtin && v["enabled_by_default"].as_bool().unwrap_or(true),
         error: None,
     })
+}
+
+/// The plugin API this host implements: the WIT package version (a test keeps them equal).
+pub const HOST_API: &str = "0.1.0";
+
+/// Whether a plugin written for `required` ("^0.1", "0.1.2", "1") can run on `host` ("0.1.0"):
+/// same MAJOR and a MINOR no higher than the host's (ADR 0016). A patch part is ignored.
+pub fn api_compatible(required: &str, host: &str) -> std::result::Result<(), String> {
+    let part = |s: &str| -> Option<Vec<u64>> {
+        let v: Vec<u64> = s.trim().trim_start_matches(['^', '~', '=']).split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        (1..=3).contains(&v.len()).then_some(v)
+    };
+    let (Some(r), Some(h)) = (part(required), part(host)) else { return Err(format!("plugin API \"{required}\" is not a version like ^0.1")) };
+    let (rm, rn, hm, hn) = (r[0], r.get(1).copied().unwrap_or(0), h[0], h.get(1).copied().unwrap_or(0));
+    if rm != hm {
+        Err(format!("needs plugin API {required}, but this Moe provides {host}: a different major version"))
+    } else if rn > hn {
+        Err(format!("needs plugin API {required}, but this Moe provides {host}: update Moe"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a plugin runs: built-ins follow the user's override over their default; a user
@@ -654,7 +678,12 @@ impl Host {
         let mut add = |manifest: std::io::Result<String>, wasm: std::io::Result<Vec<u8>>, builtin: bool, dir: &Path| {
             let m = manifest.map_err(PluginError::from).and_then(|t| Ok(parse_manifest(&t, builtin, Some(dir.to_path_buf()))?));
             match (m, wasm) {
-                (Ok(m), Ok(bytes)) => {
+                (Ok(mut m), Ok(bytes)) => {
+                    if let Some(req) = m.api.as_deref() {
+                        m.error = api_compatible(req, HOST_API).err();
+                    } else {
+                        tracing::warn!(plugin = %m.name, host_api = HOST_API, "plugin.json has no \"api\": assuming the host's current major");
+                    }
                     found.retain(|(f, _)| f.name != m.name);
                     found.push((m, bytes));
                 }
@@ -678,7 +707,7 @@ impl Host {
         }
         tracing::info!(count = found.len(), builtin = %builtin_dir.display(), user = %user_dir.display(), "plugins found");
         for (m, _) in &mut found {
-            m.enabled = resolve_enabled(m, overrides.get(&m.name).copied(), approved.get(&m.name));
+            m.enabled = m.error.is_none() && resolve_enabled(m, overrides.get(&m.name).copied(), approved.get(&m.name));
         }
         shared.lock().unwrap().plugins = found.iter().map(|(m, _)| m.clone()).collect();
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -853,6 +882,34 @@ mod tests {
 
     fn state(perms: &[&str]) -> State {
         State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None, exec_ticks: 0, refund_left: REFUND_CAP, limits: limits(), toasts: HashSet::new(), i18n: i18n::PluginI18n::default() }
+    }
+
+    #[test]
+    fn api_requirement_against_host_versions() {
+        assert!(api_compatible("^0.1", "0.1.0").is_ok());
+        assert!(api_compatible("^0.1", "0.1.7").is_ok());
+        assert!(api_compatible("^0.1", "0.2.0").is_ok(), "an additive host still serves older plugins");
+        assert!(api_compatible("^0.2", "0.1.0").unwrap_err().contains("update Moe"), "a higher minor than the host's");
+        assert!(api_compatible("^0.1", "1.0.0").unwrap_err().contains("major"));
+        assert!(api_compatible("^1", "0.1.0").is_err());
+        assert!(api_compatible("1.0", "1.0.3").is_ok());
+        assert!(api_compatible("latest", "0.1.0").is_err());
+        assert!(api_compatible("^0.1.2.3", "0.1.0").is_err());
+    }
+
+    #[test]
+    fn host_api_matches_the_wit_package() {
+        let wit = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/moe-plugin.wit")).unwrap();
+        assert!(wit.contains(&format!("package moe:plugin@{HOST_API};")), "bump HOST_API with the WIT package");
+    }
+
+    #[test]
+    fn bundled_manifests_declare_a_compatible_api() {
+        let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        for name in ["backboard", "scm", "stats-band", "sdk/templates/basic"] {
+            let m = parse_manifest(&std::fs::read_to_string(plugins.join(name).join("plugin.json")).unwrap(), true, None).unwrap();
+            api_compatible(m.api.as_deref().unwrap_or_else(|| panic!("{name} has no api")), HOST_API).unwrap();
+        }
     }
 
     #[test]

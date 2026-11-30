@@ -197,6 +197,10 @@ fn main() -> Result<()> {
     color_eyre::install()?;
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("Moe {} ({})", moe_core::version::full(), env!("MOE_GIT"));
+            return Ok(());
+        }
         Some("mcp") => {
             init_tracing(true);
             return moe_mcp::serve_stdio().wrap_err("sessions MCP failed");
@@ -225,7 +229,7 @@ fn main() -> Result<()> {
         tracing::error!(panic = %info, backtrace = %std::backtrace::Backtrace::force_capture(), "panic");
         previous(info);
     }));
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "moe starting");
+    tracing::info!(version = moe_core::version::full(), commit = env!("MOE_GIT"), "moe starting");
 
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
