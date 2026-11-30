@@ -10,6 +10,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ScrollHandle, Subscription, Window, actions};
 use gpui_component::input::{InputEvent, TextareaState};
+use gpui_component::WindowExt as _;
 use moe_acp::{AgentKind, Client, Event};
 use moe_core::orchestrator::{self, Decision, StopWhy};
 use moe_plugins::wit;
@@ -17,10 +18,10 @@ use moe_core::{Img, Item, Level, Next};
 use moe_i18n::{I18n, Lang};
 use serde_json::{Value, json};
 
-use crate::session::{Session, git_branch, parse_models};
+use crate::session::{PendingMessage, Session, git_branch, parse_models};
 use crate::settings::Settings;
 
-actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit]);
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit, ClearSelection]);
 
 /// Picks option N (0-based) of the question card on screen; N = option count is "Other".
 #[derive(Clone, gpui::Action, PartialEq, Eq)]
@@ -93,26 +94,37 @@ pub struct Moe {
     /// `caffeinate` keeping the Mac awake while sessions run.
     pub keep_awake: Option<std::process::Child>,
     pub show_archived: bool,
-    /// Artifact open in the side panel: (session, id, version or latest).
-    pub artifact_open: Option<(u64, String, Option<u32>)>,
     /// git changes per folder: (added, removed, files).
     pub git_changes: HashMap<PathBuf, (u64, u64, usize)>,
     pub scroll: ScrollHandle,
     /// The chat follows new output. Scrolling up drops it (so a running turn never pulls the
     /// user back down); reaching the bottom again, sending or switching session brings it back.
     pub follow: bool,
+    /// True after an explicit jump/session-switch/send until the next render scrolls to bottom.
+    pub force_bottom: bool,
     /// Expanded cards: (session id, item index).
     pub open: HashSet<(u64, usize)>,
     pub plugins: moe_plugins::Host,
     pub plugin_overrides: BTreeMap<String, bool>,
     plugin_version: u64,
     textures: HashMap<usize, Arc<gpui::Image>>,
+    segments_cache: HashMap<(u64, usize), (usize, Arc<Vec<moe_core::Segment>>)>,
+    composer_empty: bool,
+    notify_scheduled: bool,
+    pub selected_sessions: HashSet<u64>,
+    pub last_selected_session: Option<u64>,
     ticking: bool,
     pub focus: FocusHandle,
     _subs: Vec<Subscription>,
     /// The project whose kanban board fills the main area (orchestrator mode).
     pub board: Option<PathBuf>,
     pub board_version: u64,
+    /// Cached board cards by id (refreshed on startup and board changes) for `#<id>` hover previews.
+    pub cards_by_id: Arc<HashMap<i64, moe_db::Card>>,
+    /// Claude plan rate limits (5h session, 7d weekly) from `/api/oauth/usage` and `rate_limit_event`.
+    pub claude_limits: Option<crate::limits::PlanLimits>,
+    limits_fetched: Option<Instant>,
+    limits_in_flight: bool,
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
     pub coord_queue: HashMap<u64, Vec<String>>,
     /// A card is being merged (merges are serial).
@@ -128,12 +140,22 @@ pub struct Moe {
     /// The user's display names and icons for projects (Editar projeto).
     pub project_names: BTreeMap<String, String>,
     pub custom_icons: BTreeMap<String, String>,
+    /// Cached from `~/.claude/settings.json` (`idleCompaction` / `autoCompactEnabled`, defaults true).
+    pub idle_compaction_enabled: bool,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
 pub struct McpCall {
     pub req: moe_mcp::Request,
     pub reply: moe_mcp::Reply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QueueAction {
+    Edit,
+    TakeBack,
+    SendNow,
+    Remove,
 }
 
 impl Moe {
@@ -144,12 +166,19 @@ impl Moe {
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(i18n.t("composer-placeholder")));
         let subs = vec![
             cx.subscribe_in(&composer, window, |this, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                // The "/" command list follows what is typed.
+                InputEvent::PressEnter { shift: false, secondary } => this.submit_message(window, *secondary, cx),
+                // The "/" command list follows what is typed; avoid full-window repaints on every keystroke.
                 InputEvent::Change => {
-                    let slash = input.read(cx).value().starts_with('/');
-                    if slash || this.slash_open {
+                    let val = input.read(cx).value();
+                    let empty = val.trim().is_empty();
+                    let slash = val.starts_with('/');
+                    let empty_changed = empty != this.composer_empty;
+                    this.composer_empty = empty;
+                    let slash_changed = slash || this.slash_open;
+                    if slash_changed {
                         this.slash_open = slash;
+                    }
+                    if empty_changed || slash_changed {
                         cx.notify();
                     }
                 }
@@ -195,20 +224,29 @@ impl Moe {
             ask_autofocus: None,
             keep_awake: None,
             show_archived: false,
-            artifact_open: None,
             git_changes: HashMap::new(),
             scroll: ScrollHandle::new(),
             follow: true,
+            force_bottom: true,
             open: HashSet::new(),
             plugins,
             plugin_overrides: s.plugins.clone(),
             plugin_version: 0,
             textures: HashMap::new(),
+            segments_cache: HashMap::new(),
+            composer_empty: true,
+            notify_scheduled: false,
+            selected_sessions: HashSet::new(),
+            last_selected_session: None,
             ticking: false,
             focus: cx.focus_handle(),
             _subs: subs,
             board: None,
             board_version: 0,
+            cards_by_id: Arc::new(load_cards_map()),
+            claude_limits: None,
+            limits_fetched: None,
+            limits_in_flight: false,
             coord_queue: HashMap::new(),
             integrating: false,
             slash_open: false,
@@ -218,6 +256,7 @@ impl Moe {
             project_icons: HashMap::new(),
             project_names: s.names.clone(),
             custom_icons: s.icons.clone(),
+            idle_compaction_enabled: crate::session::idle_compaction_enabled(),
         };
         me.add_project(me.cwd.clone());
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
@@ -812,6 +851,129 @@ impl Moe {
             .clone()
     }
 
+    pub fn has_cached_segments(&self, sid: u64, idx: usize, len: usize) -> bool {
+        self.segments_cache.get(&(sid, idx)).is_some_and(|(l, _)| *l == len)
+    }
+
+    pub fn get_cached_segments(&self, sid: u64, idx: usize) -> Option<Arc<Vec<moe_core::Segment>>> {
+        self.segments_cache.get(&(sid, idx)).map(|(_, s)| s.clone())
+    }
+
+    /// Cached `moe_core::segments(text)` per `(session_id, item_idx)`, invalidated only when `text.len()` changes.
+    pub fn cached_segments(&mut self, sid: u64, idx: usize, text: &str) -> Arc<Vec<moe_core::Segment>> {
+        if let Some((len, segs)) = self.segments_cache.get(&(sid, idx))
+            && *len == text.len()
+        {
+            return segs.clone();
+        }
+        let segs = Arc::new(moe_core::segments(text));
+        self.segments_cache.insert((sid, idx), (text.len(), segs.clone()));
+        segs
+    }
+
+    /// Coalesces rapid streaming updates to at most one UI repaint per 16 ms frame (60 fps).
+    pub fn schedule_notify(&mut self, cx: &mut Context<Self>) {
+        if self.notify_scheduled {
+            return;
+        }
+        self.notify_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notify_scheduled = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Sidebar click with multi-select: Cmd/Ctrl+Click toggles, Shift+Click selects a range, plain click opens.
+    pub fn click_session(&mut self, id: u64, modifiers: gpui::Modifiers, visible: &[u64], cx: &mut Context<Self>) {
+        if modifiers.platform || modifiers.control {
+            if self.selected_sessions.is_empty()
+                && let Some(cur) = self.current
+                && cur != id
+                && visible.contains(&cur)
+            {
+                self.selected_sessions.insert(cur);
+            }
+            if !self.selected_sessions.remove(&id) {
+                self.selected_sessions.insert(id);
+                self.last_selected_session = Some(id);
+            }
+            cx.notify();
+            return;
+        }
+        if modifiers.shift {
+            let anchor = self.last_selected_session.or(self.current).unwrap_or(id);
+            if let (Some(a), Some(b)) = (visible.iter().position(|&x| x == anchor), visible.iter().position(|&x| x == id)) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                for &sid in &visible[lo..=hi] {
+                    self.selected_sessions.insert(sid);
+                }
+            } else {
+                self.selected_sessions.insert(id);
+            }
+            self.last_selected_session = Some(id);
+            cx.notify();
+            return;
+        }
+        self.selected_sessions.clear();
+        self.last_selected_session = Some(id);
+        self.select(id, cx);
+    }
+
+    pub fn clear_session_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_sessions.is_empty() {
+            self.selected_sessions.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn archive_sessions(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
+        for id in &ids {
+            if let Some(s) = self.session_mut(*id) {
+                s.archived = !s.archived;
+                if s.archived {
+                    stop_agent(s);
+                    s.client = None;
+                    s.acp_id = None;
+                    s.running = false;
+                }
+            }
+            self.save(*id);
+            if self.current == Some(*id) {
+                self.current = None;
+            }
+        }
+        self.selected_sessions.clear();
+        self.release_orphaned_leases(cx);
+        cx.notify();
+    }
+
+    pub fn delete_sessions(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
+        for id in &ids {
+            if let Some(s) = self.sessions.iter().find(|s| s.id == *id) {
+                if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
+                    c.cancel(a);
+                }
+                stop_agent(s);
+                crate::store::delete(&s.key);
+            }
+            tracing::info!(id, "session deleted");
+        }
+        let drop_set: HashSet<u64> = ids.into_iter().collect();
+        self.sessions.retain(|s| !drop_set.contains(&s.id));
+        self.nav.retain(|n| !drop_set.contains(n));
+        self.nav_pos = self.nav.len().saturating_sub(1);
+        self.segments_cache.retain(|(sid, _), _| !drop_set.contains(sid));
+        if self.current.is_some_and(|c| drop_set.contains(&c)) {
+            self.current = None;
+        }
+        self.selected_sessions.clear();
+        cx.notify();
+    }
+
     // ---- user actions -------------------------------------------------------
 
     pub fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -840,9 +1002,7 @@ impl Moe {
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
             self.plugins.emit(wit::Event::Focus(wit_session(s)));
         }
-        self.follow = true;
-        self.scroll.scroll_to_bottom();
-        cx.notify();
+        self.jump_to_latest(cx);
     }
 
     pub fn toggle_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -893,6 +1053,20 @@ impl Moe {
 
     pub fn set_agent(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
         self.agent = agent;
+        // Also switch an unstarted current session so picking an engine before turn 1 works live.
+        if let Some(id) = self.current
+            && let Some(s) = self.session_mut(id)
+            && s.client.is_none()
+            && s.acp_id.is_none()
+            && !s.running
+            && s.t.usage.turns == 0
+        {
+            s.agent = agent;
+            s.models = crate::session::default_models(agent);
+            s.model = None;
+            s.effort = None;
+            self.save(id);
+        }
         self.save_settings();
         cx.notify();
     }
@@ -966,6 +1140,10 @@ impl Moe {
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_message(window, false, cx);
+    }
+
+    fn submit_message(&mut self, window: &mut Window, defer: bool, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
@@ -976,19 +1154,19 @@ impl Moe {
         if text != "/clear"
             && let Some(id) = self.current
             && let Some(s) = self.session_mut(id)
-            && s.running
+            && (s.running || s.connecting)
         {
-            let steers = s.agent != AgentKind::Agy;
+            let steers = s.running && s.agent != AgentKind::Agy && !defer;
             let images = std::mem::take(&mut self.attachments);
-            // shortcut: a steer carries text only; a message with images queues. Send its blocks if that matters.
-            if steers && images.is_empty() {
-                tracing::info!(sid = id, "message steered into the running turn");
-                self.steer(id, text, None, cx);
-            } else if let Some(s) = self.session_mut(id) {
-                s.queued.push((text, images));
-                tracing::info!(sid = id, queued = s.queued.len(), "message queued");
+            let message = PendingMessage::new(text, images, None);
+            let mid = message.id;
+            if let Some(s) = self.session_mut(id) {
+                s.queued.push(message);
             }
-            cx.notify();
+            if steers {
+                self.steer(id, mid, false, cx);
+            }
+            self.jump_to_latest(cx);
             return;
         }
         // Moe's own command: a fresh conversation (the agent is stopped; nothing is sent).
@@ -1003,6 +1181,7 @@ impl Moe {
             Some(id) => id,
             None => self.create_session(self.agent, self.cwd.clone(), None, cx),
         };
+        self.jump_to_latest(cx);
         self.send_user(sid, text, images, cx);
     }
 
@@ -1053,9 +1232,8 @@ impl Moe {
         if !sent.is_empty() {
             blocks.insert(0, json!({"type": "text", "text": sent}));
         }
+        s.idle_compacted_at = None;
         s.t.push_user(text, images);
-        self.follow = true;
-        self.scroll.scroll_to_bottom();
         self.send_blocks(sid, blocks, cx);
     }
 
@@ -1073,9 +1251,11 @@ impl Moe {
         s.acp_id = None;
         s.running = false;
         s.connecting = false;
+        s.idle_compacting = false;
+        s.idle_compacted_at = None;
         s.queue.clear();
+        s.queued.clear();
         s.last_seq = 0;
-        s.reveal = (usize::MAX, 0);
         s.t = moe_core::Transcript::default();
         if let Some(text) = instructions {
             s.t.items.push(Item::User { text: text.clone(), images: vec![], at: moe_db::now() as u64, system: Some("orchestrator".into()) });
@@ -1129,9 +1309,15 @@ impl Moe {
         cx.notify();
     }
 
-    pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.current {
-            self.cancel_turn(id, cx);
+    pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.cur() else { return };
+        let id = s.id;
+        let pending = s.queued.iter().rfind(|m| m.system.is_none());
+        match pending {
+            Some(m) if m.changing => {}
+            Some(m) if !m.take_back_failed => self.queue_action(id, m.id, QueueAction::TakeBack, window, cx),
+            _ if s.running => self.cancel_turn(id, cx),
+            _ => {}
         }
     }
 
@@ -1413,20 +1599,41 @@ impl Moe {
     }
 
     fn on_event(&mut self, sid: u64, ev: Event, cx: &mut Context<Self>) {
-        let at_bottom = self.follow;
         // A question card takes the keyboard when it shows (see `render`).
         if let Event::Permission { params, .. } = &ev
             && params["toolCall"]["_meta"]["moe"]["questions"].is_array()
         {
             self.ask_autofocus = Some(sid);
         }
+        // Live rate-limit updates from Claude Code stream.
+        if let Event::Update(params) = &ev
+            && params["update"]["sessionUpdate"] == "session_info_update"
+            && let Some(rl) = params["update"]["_meta"]["moe"]["rateLimit"].as_object()
+        {
+            let val = serde_json::Value::Object(rl.clone());
+            self.claude_limits.get_or_insert_default().apply_event(&val);
+        }
+        let is_current = self.current == Some(sid);
+        let is_stream_chunk = matches!(
+            &ev,
+            Event::Update(p) if matches!(p["update"]["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_thought_chunk"))
+        );
         let Some(s) = self.session_mut(sid) else { return };
         if s.replaying && !matches!(ev, Event::Loaded | Event::Exited(_)) {
             return;
         }
         match ev {
             Event::Loaded => s.replaying = false,
-            Event::Update(params) => s.t.apply(&params),
+            Event::Update(params) => {
+                let update = &params["update"];
+                if update["sessionUpdate"] == "_moe_steer_taken"
+                    && let Some(mid) = update["messageId"].as_u64()
+                {
+                    s.accept_steer(mid);
+                } else {
+                    s.t.apply(&params);
+                }
+            }
             // A prompt sent before a restart finished while Moe was away.
             Event::Orphan(v) => {
                 if s.running
@@ -1471,6 +1678,11 @@ impl Moe {
                 s.acp_id = None;
                 s.running = false;
                 s.connecting = false;
+                s.idle_compacting = false;
+                for message in &mut s.queued {
+                    message.steering = false;
+                    message.changing = false;
+                }
             }
         }
         // Work the agent does on its own (a background task woke it) counts as activity.
@@ -1479,10 +1691,29 @@ impl Moe {
         {
             s.last_activity = std::time::SystemTime::now();
         }
-        if at_bottom && self.current == Some(sid) {
-            self.scroll.scroll_to_bottom();
-        }
         self.ensure_ticking(cx);
+        if is_stream_chunk {
+            if is_current {
+                self.schedule_notify(cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Fires a silent `/compact` while a Claude session is idle (just before the 1h prompt cache expires).
+    pub fn start_idle_compaction(&mut self, sid: u64, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        if s.running || s.connecting || s.client.is_none() || s.acp_id.is_none() || s.idle_compacting {
+            return;
+        }
+        tracing::info!(sid, key = %s.key, "starting idle compaction before prompt cache expires");
+        s.idle_compacting = true;
+        s.idle_compacted_at = Some(s.last_activity);
+        if !s.t.items.iter().rev().take(3).any(|it| matches!(it, Item::Compact { done: false, .. })) {
+            s.t.items.push(Item::Compact { done: false, from: 0, to: None, idle: true });
+        }
+        self.send_blocks(sid, vec![json!({"type": "text", "text": "/compact"})], cx);
         cx.notify();
     }
 
@@ -1492,17 +1723,36 @@ impl Moe {
             tracing::debug!(sid, "late end of a turn already closed");
             return;
         }
+        let was_idle_compact = self.sessions.iter().any(|s| s.id == sid && s.idle_compacting);
         // Coordinator/worker bookkeeping once this turn is fully recorded.
         let me = cx.entity();
         // The user's queued message first, then coordinator notes (they wait for an idle session).
         let me2 = me.clone();
         cx.defer(move |cx| me2.update(cx, |this, cx| this.send_queued(sid, cx)));
-        cx.defer(move |cx| me.update(cx, |this, cx| this.orchestra_turn_end(sid, cx)));
+        if !was_idle_compact {
+            cx.defer(move |cx| me.update(cx, |this, cx| this.orchestra_turn_end(sid, cx)));
+        }
         let Some(s) = self.session_mut(sid) else { return };
         s.running = false;
-        s.last_activity = std::time::SystemTime::now();
-        s.failed = r.is_err();
+        s.idle_compacting = false;
+        if s.agent == AgentKind::Claude && r.as_ref().is_ok_and(|v| v["stopReason"] == "cancelled") {
+            s.queued.retain(|m| !m.steering);
+        }
+        if !was_idle_compact {
+            s.last_activity = std::time::SystemTime::now();
+        }
+        s.failed = !was_idle_compact && r.is_err();
         let secs = s.turn_started.take().map_or(0, |t| t.elapsed().as_secs());
+        if was_idle_compact {
+            // Drop any dangling in-progress idle compaction spinner if compact_boundary never came.
+            s.t.items.retain(|it| !matches!(it, Item::Compact { done: false, idle: true, .. }));
+            if let Err(e) = &r {
+                tracing::warn!(sid, error = %e, "idle compaction failed");
+            }
+            self.save(sid);
+            cx.notify();
+            return;
+        }
         let resp = match r {
             Ok(v) => v,
             Err(e) => {
@@ -1542,87 +1792,158 @@ impl Moe {
             s.rounds += 1;
             self.send_blocks(sid, vec![json!({"type": "text", "text": p})], cx);
         }
-        if self.follow {
-            self.scroll.scroll_to_bottom();
-        }
         cx.notify();
     }
 
-    /// Sends the session's oldest queued message if it is idle.
+    /// Sends the session's oldest local message once the agent is idle.
     pub fn send_queued(&mut self, sid: u64, cx: &mut Context<Self>) {
         let Some(s) = self.session_mut(sid) else { return };
-        if s.running || s.connecting || s.queued.is_empty() {
+        if s.running || s.connecting || s.queued.iter().any(|m| m.steering) || s.queued.is_empty() {
             return;
         }
-        let (text, images) = s.queued.remove(0);
-        tracing::info!(sid, left = s.queued.len(), "queued message sent");
-        // send_message's queued messages show as notes when delivered, like Moe's other notes.
-        if text.starts_with("[moe] ") && images.is_empty() {
-            self.send_system(sid, text, "note", cx);
-        } else {
-            self.send_user(sid, text, images, cx);
+        let message = s.queued.remove(0);
+        match message.system {
+            Some(kind) => self.send_system(sid, message.text, &kind, cx),
+            None => self.send_user(sid, message.text, message.images, cx),
         }
     }
 
-    /// Delivers `text` into session `sid`'s running turn (`_moe/steer`). It shows in the
-    /// conversation right away (a user message, or a note for `system: "note"`); a refusal
-    /// (the turn ended meanwhile) takes it back out and makes it the next queued message.
-    fn steer(&mut self, sid: u64, text: String, system: Option<&str>, cx: &mut Context<Self>) {
+    fn steer(&mut self, sid: u64, mid: u64, now: bool, cx: &mut Context<Self>) {
         let Some(s) = self.session_mut(sid) else { return };
-        let (Some(client), Some(acp)) = (s.client.clone(), s.acp_id.clone()) else {
-            s.queued.insert(0, (text, vec![]));
-            return;
-        };
-        let at = s.t.items.len();
-        s.t.items.push(Item::User { text: text.clone(), images: vec![], at: moe_db::now() as u64, system: system.map(str::to_string) });
-        self.follow = true;
-        self.scroll.scroll_to_bottom();
-        let rx = client.steer(&acp, &[json!({"type": "text", "text": text})]);
+        let (Some(client), Some(acp)) = (s.client.clone(), s.acp_id.clone()) else { return };
+        let Some(message) = s.queued.iter_mut().find(|m| m.id == mid) else { return };
+        message.steering = true;
+        let mut blocks = Vec::new();
+        if !message.text.is_empty() {
+            blocks.push(json!({"type": "text", "text": message.text}));
+        }
+        blocks.extend(message.images.iter().map(Img::to_block));
+        let rx = client.steer(&acp, &blocks, mid, now);
         cx.spawn(async move |this, cx| {
             let reply = moe_acp::flat(rx.await);
             this.update(cx, |this, cx| {
                 let Some(s) = this.session_mut(sid) else { return };
-                if let Err(err) = reply {
-                    tracing::warn!(sid, error = %err, "steer refused; the message waits for the next turn");
-                    if matches!(s.t.items.get(at), Some(Item::User { text: t, .. }) if *t == text) {
-                        s.t.items.remove(at);
+                match reply {
+                    Ok(v) if v["pending"] == true => return,
+                    Ok(_) => s.accept_steer(mid),
+                    Err(e) => {
+                        tracing::warn!(sid, error = %e, "steer refused; the message waits for the next turn");
+                        if let Some(m) = s.queued.iter_mut().find(|m| m.id == mid) {
+                            m.steering = false;
+                            m.changing = false;
+                        }
                     }
-                    s.queued.insert(0, (text, vec![]));
-                    this.send_queued(sid, cx);
                 }
+                this.send_queued(sid, cx);
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }).detach();
     }
 
-    /// Drops queued message `n` of the current session.
-    pub fn unqueue(&mut self, n: usize, cx: &mut Context<Self>) {
-        if let Some(id) = self.current
-            && let Some(s) = self.session_mut(id)
-            && n < s.queued.len()
-        {
-            s.queued.remove(n);
+    pub fn queue_action(&mut self, sid: u64, mid: u64, action: QueueAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let Some(idx) = s.queued.iter().position(|m| m.id == mid && !m.changing) else { return };
+        let restore = matches!(action, QueueAction::Edit | QueueAction::TakeBack);
+        if s.queued[idx].steering {
+            let (Some(c), Some(acp)) = (&s.client, &s.acp_id) else { return };
+            s.queued[idx].changing = true;
+            let rx = c.change_steer(acp, mid, action == QueueAction::SendNow);
+            cx.spawn_in(window, async move |this, cx| {
+                let r = moe_acp::flat(rx.await);
+                this.update_in(cx, |this, window, cx| {
+                    let Some(s) = this.session_mut(sid) else { return };
+                    let Some(idx) = s.queued.iter().position(|m| m.id == mid) else { return };
+                    s.queued[idx].changing = false;
+                    match r {
+                        Ok(v) if v["resendFailed"].is_string() => {
+                            s.queued[idx].steering = false;
+                            this.send_queued(sid, cx);
+                        }
+                        Ok(v) if v["applied"] == true => {
+                            if action != QueueAction::SendNow {
+                                let message = s.queued.remove(idx);
+                                if restore {
+                                    this.restore_message(message, window, cx);
+                                }
+                                this.send_queued(sid, cx);
+                            }
+                        }
+                        _ => {
+                            let take_back = action == QueueAction::TakeBack;
+                            s.queued[idx].take_back_failed = take_back;
+                            window.push_notification(this.i18n.t(if take_back { "queue-take-back-failed" } else { "queue-change-failed" }), cx);
+                        }
+                    }
+                    cx.notify();
+                }).ok();
+            }).detach();
+        } else if action == QueueAction::SendNow {
+            if s.running && s.agent == AgentKind::Claude {
+                self.steer(sid, mid, true, cx);
+            } else {
+                let message = s.queued.remove(idx);
+                s.queued.insert(0, message);
+                if s.running {
+                    self.cancel_turn(sid, cx);
+                } else {
+                    self.send_queued(sid, cx);
+                }
+            }
+        } else {
+            let message = s.queued.remove(idx);
+            if restore {
+                self.restore_message(message, window, cx);
+            }
         }
         cx.notify();
     }
 
-    fn at_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        let off = -self.scroll.offset().y;
-        off >= max - gpui::px(1.)
+    fn restore_message(&mut self, message: PendingMessage, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.composer.read(cx).value().to_string();
+        let text = [message.text, draft].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        self.attachments.splice(..0, message.images);
+        self.composer.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
     }
 
-    /// The user's own scroll on the chat: up stops following; the tick resumes it at the bottom.
-    pub fn chat_scrolled(&mut self, dy: gpui::Pixels) {
-        if dy > gpui::px(0.) && self.follow {
-            tracing::debug!("chat: user scrolled up; not following");
-            self.follow = false;
+    pub fn at_bottom_tol(&self, tol: gpui::Pixels) -> bool {
+        -self.scroll.offset().y >= self.scroll.max_offset().y - tol
+    }
+
+    fn at_bottom(&self) -> bool {
+        self.at_bottom_tol(gpui::px(1.))
+    }
+
+    pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.follow = true;
+        self.force_bottom = true;
+        cx.notify();
+    }
+
+    pub fn chat_scrolled(&mut self, dy: gpui::Pixels, cx: &mut Context<Self>) {
+        if dy > gpui::px(0.) && self.scroll.max_offset().y > gpui::px(0.) {
+            self.force_bottom = false;
+            if self.follow {
+                self.follow = false;
+                cx.notify();
+            }
+        } else if dy < gpui::px(-2.) && !self.follow {
+            // GPUI applies the wheel delta in its own listener for this same event.
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |this, cx| {
+                if !this.follow && this.at_bottom() {
+                    this.follow = true;
+                    this.force_bottom = false;
+                    cx.notify();
+                }
+            }));
         }
     }
 
-    /// 30 fps while something animates from state (typewriter, elapsed clock).
+    /// Refresh elapsed times and expire stale background activity.
     fn ensure_ticking(&mut self, cx: &mut Context<Self>) {
         if self.ticking {
             return;
@@ -1630,14 +1951,9 @@ impl Moe {
         self.ticking = true;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let more = this
                     .update(cx, |this, cx| {
-                        // Back at the very bottom by the user's own scroll: follow again.
-                        if !this.follow && this.at_bottom() {
-                            this.follow = true;
-                        }
-                        let follow = this.follow;
                         let mut more = false;
                         for s in &mut this.sessions {
                             // A wake whose closing result never came: 10 min of silence ends it, so the
@@ -1646,10 +1962,7 @@ impl Moe {
                                 tracing::warn!(sid = s.id, "agent awake with no output for 10 min; treating its work as ended");
                                 s.t.awake = None;
                             }
-                            more |= s.tick_reveal() | s.running | s.connecting | s.t.awake.is_some();
-                        }
-                        if follow {
-                            this.scroll.scroll_to_bottom();
+                            more |= s.running || s.connecting || s.t.awake.is_some();
                         }
                         cx.notify();
                         if !more {
@@ -1759,14 +2072,21 @@ impl Moe {
                 tracing::info!(sid = id, priority, ?how, "send_message");
                 match how {
                     Delivery::Send => self.send_system(id, text, "note", cx),
-                    Delivery::Steer => self.steer(id, text, Some("note"), cx),
+                    Delivery::Steer => {
+                        let message = PendingMessage::new(text, vec![], Some("note"));
+                        let mid = message.id;
+                        self.session_mut(id).ok_or("no such session")?.queued.push(message);
+                        self.steer(id, mid, false, cx);
+                        cx.notify();
+                    }
                     Delivery::Queue | Delivery::Interrupt => {
                         let s = self.session_mut(id).ok_or("no such session")?;
+                        let message = PendingMessage::new(text, vec![], Some("note"));
                         if how == Delivery::Queue {
-                            s.queued.push((text, vec![]));
+                            s.queued.push(message);
                         } else {
                             // Ahead of the queue: turn_done's send_queued runs it once the cancel lands.
-                            s.queued.insert(0, (text, vec![]));
+                            s.queued.insert(0, message);
                             if let (Some(c), Some(a)) = (&s.client, &s.acp_id) {
                                 c.cancel(a);
                             }
@@ -1906,6 +2226,11 @@ impl Moe {
                         tracing::warn!(path = %p, error = %e, "open failed");
                     }
                 }
+                moe_plugins::Command::OpenView { plugin, id } => {
+                    if let Some(sid) = self.current {
+                        self.show_plugin_view(sid, plugin, id, cx);
+                    }
+                }
             }
         }
         if self.booting && self.plugins.ready() && self.boot_started.elapsed() > Duration::from_millis(900) {
@@ -1916,7 +2241,62 @@ impl Moe {
         let v = self.plugins.shared.lock().unwrap().version;
         if v != self.plugin_version {
             self.plugin_version = v;
+            self.refresh_cards_cache();
             cx.notify();
+        }
+        // Poll Claude plan usage limits on startup and every 3 minutes in the background.
+        if self.limits_fetched.is_none_or(|t| t.elapsed() >= Duration::from_secs(180)) {
+            self.refresh_claude_limits(cx);
+        }
+    }
+
+    pub fn refresh_claude_limits(&mut self, cx: &mut Context<Self>) {
+        if self.limits_in_flight {
+            return;
+        }
+        self.limits_in_flight = true;
+        self.limits_fetched = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            let (fetched, idle_on) = cx
+                .background_executor()
+                .spawn(async { (crate::limits::fetch_claude_limits(), crate::session::idle_compaction_enabled()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.limits_in_flight = false;
+                let changed = this.idle_compaction_enabled != idle_on;
+                this.idle_compaction_enabled = idle_on;
+                if let Some(lim) = fetched {
+                    this.claude_limits = Some(lim);
+                    cx.notify();
+                } else if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_cards_cache(&mut self) {
+        self.cards_by_id = Arc::new(load_cards_map());
+    }
+
+    /// Opens the worker session for card `#id`, or its project board if no worker session exists.
+    pub fn open_card_ref(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(card) = self.cards_by_id.get(&id).cloned() else { return };
+        if let Some(wid) = card
+            .session_key
+            .as_ref()
+            .and_then(|k| self.sessions.iter().find(|s| &s.key == k && !s.archived))
+            .or_else(|| self.sessions.iter().find(|s| s.card_id == Some(id) && !s.archived))
+            .map(|s| s.id)
+        {
+            self.board = None;
+            self.select(wid, cx);
+            return;
+        }
+        let proj = PathBuf::from(&card.project);
+        if proj.is_dir() {
+            self.open_board(proj, cx);
         }
     }
 
@@ -1943,6 +2323,14 @@ impl Moe {
         self.plugin_version = u64::MAX;
         cx.notify();
     }
+}
+
+fn load_cards_map() -> HashMap<i64, moe_db::Card> {
+    crate::store::with("cards cache", |db| db.cards(None))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c))
+        .collect()
 }
 
 /// Answers permission item `idx` when the session's mode allows it without asking:

@@ -2,7 +2,10 @@
 //! Antigravity's best ideas (docs/antigravity-ui-re.md): projects → branches → sessions on
 //! the left, an Overview inspector on the right, thinking shown while it streams.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
@@ -14,66 +17,280 @@ use moe_acp::AgentKind;
 use gpui_component::input::{self, Textarea};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::shimmer::ShimmerText;
-use gpui_component::text::TextView;
+use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use moe_core::{Artifact, ChartKind, ChartSpec, Decision, Diff, Img, Item, Next, Permission, Segment, Step, StepStatus, Tool, ToolStatus, one_line};
 
 use crate::app::*;
-use crate::bx;
+use crate::ph;
 use crate::session::{Session, ago};
 use crate::spinner::ispinner;
 use crate::theme::{Pal, z};
 
-// Claude's CSS values (scaled by z()): chat column, gutter, --df-sidebar-width 288px,
-// right panel 320px, --df-chrome-bar-height 44px, --df-row-h 2rem.
-const COLUMN: f32 = 768.;
+// Workspace dimensions shared by the rail, toolbar, and transcript.
+const COLUMN: f32 = 744.;
 const GUTTER: f32 = 32.;
-const SIDEBAR_W: f32 = 288.;
-const INSPECTOR_W: f32 = 320.;
-const ARTIFACT_W: f32 = 480.;
-const BAR_H: f32 = 44.;
-const ROW_H: f32 = 32.;
+const SIDEBAR_W: f32 = 248.;
+const INSPECTOR_W: f32 = 292.;
+const BAR_H: f32 = 40.;
+const ROW_H: f32 = 30.;
+// Claude Desktop (CDS) icon scale calibrated for Moe's ZOOM (1.2):
+// md = 20px (z(17.) ≈ 20.4px), sm = 16px (z(14.) ≈ 16.8px), xs = 12-13px (z(11.5) ≈ 13.8px).
+pub(crate) const IC_XS: f32 = 11.5;
+pub(crate) const IC_SM: f32 = 14.;
+pub(crate) const IC_MD: f32 = 17.;
 /// Keys in `Moe::open` for the inspector's expandable sections (never a transcript index).
 const CTX_KEY: usize = usize::MAX - 1;
 const MCP_KEY: usize = usize::MAX - 2;
 const MCP_MORE_KEY: usize = usize::MAX - 3;
 
+/// Cached list of installed external editors (avoids 4 stat() syscalls per render frame).
+fn installed_editors() -> &'static [&'static str] {
+    static EDITORS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    EDITORS.get_or_init(|| {
+        ["Zed", "Visual Studio Code", "Cursor", "Xcode"]
+            .into_iter()
+            .filter(|a| std::path::Path::new(&format!("/Applications/{a}.app")).exists())
+            .collect()
+    })
+}
+
+/// Claude Desktop-sized ghost icon button (32px control, 20px md icon).
+fn cds_icon_btn(
+    id: impl Into<ElementId>,
+    ic: &'static str,
+    ic_size: f32,
+    active: bool,
+    enabled: bool,
+    tip: String,
+    p: Pal,
+) -> gpui::Stateful<gpui::Div> {
+    let fg = if !enabled {
+        p.subtle.opacity(0.45)
+    } else if active {
+        p.text
+    } else {
+        p.muted
+    };
+    div()
+        .id(id)
+        .size(z(27.))
+        .flex_none()
+        .rounded(z(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(active, |d| d.bg(p.fill))
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |st| st.bg(p.hover).text_color(p.text))
+        })
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+        .child(icon(ic, ic_size, fg))
+}
+
+/// Detects legacy saved duplicate error strings (`"{msg}\n\n**Error:** {msg}"` or `"**Error:** {msg}"`).
+fn legacy_error_text(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("**Error:** ") {
+        let rest = rest.trim();
+        return (!rest.is_empty()).then_some(rest);
+    }
+    let (before, after) = trimmed.split_once("\n\n**Error:** ")?;
+    let (before, after) = (before.trim(), after.trim());
+    (before == after && !after.is_empty()).then_some(after)
+}
+
+/// Rewrites `#<id>` references to existing board cards as `[#<id>](moe-card://<id>)` links,
+/// skipping fenced code blocks, inline code spans, existing markdown links, and URL fragments.
+fn linkify_card_refs(md: &str, cards: &std::collections::HashMap<i64, moe_db::Card>) -> String {
+    if cards.is_empty() || !md.contains('#') {
+        return md.to_string();
+    }
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut in_fence: Option<char> = None;
+
+    for (line_idx, line) in md.split_inclusive('\n').enumerate() {
+        let _ = line_idx;
+        let trimmed = line.trim_start();
+        if let Some(fc) = in_fence {
+            out.push_str(line);
+            if trimmed.starts_with(fc) && trimmed.chars().take_while(|&c| c == fc).count() >= 3 {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            out.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            out.push_str(line);
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut code_ticks: usize = 0;
+        let mut in_link_text = false;
+        let mut in_link_dest = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            // Inline code span toggle
+            if b == b'`' && !in_link_dest {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let count = i - start;
+                if code_ticks == 0 {
+                    code_ticks = count;
+                } else if code_ticks == count {
+                    code_ticks = 0;
+                }
+                out.push_str(&line[start..i]);
+                continue;
+            }
+            if code_ticks > 0 {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if in_link_dest {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == ')' {
+                    in_link_dest = false;
+                }
+                continue;
+            }
+            if b == b'[' {
+                // Only treat as markdown link if there's a closing `](` ahead on this line.
+                if line[i..].contains("](") {
+                    in_link_text = true;
+                }
+                out.push('[');
+                i += 1;
+                continue;
+            }
+            if b == b']' && in_link_text {
+                in_link_text = false;
+                out.push(']');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'(' {
+                    in_link_dest = true;
+                    out.push('(');
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'#' && !in_link_text {
+                let prev_ok = if i == 0 {
+                    true
+                } else {
+                    let prev = line[..i].chars().next_back().unwrap();
+                    !(prev.is_alphanumeric() || matches!(prev, '_' | '#' | '/' | '&' | '\\'))
+                };
+                if prev_ok {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let digit_len = j - (i + 1);
+                    let next_ok = j == bytes.len() || !line[j..].chars().next().unwrap().is_alphanumeric();
+                    if (1..=6).contains(&digit_len)
+                        && next_ok
+                        && let Ok(id) = line[i + 1..j].parse::<i64>()
+                        && cards.contains_key(&id)
+                    {
+                        out.push_str(&format!("[#{id}](moe-card://{id})"));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn leading_card_id(s: &Session) -> Option<i64> {
+    if let Some(id) = s.card_id {
+        return Some(id);
+    }
+    let rest = s.display_title().trim_start().strip_prefix('#')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
 fn solid(v: &serde_json::Value) -> bool {
     v.as_str().is_none_or(|s| !s.trim().is_empty())
 }
 
-/// A plugin note's shape (see `Moe::ui_note`): whether it is a column, its copy, and its buttons.
-/// None unless it is texts then buttons in a row, or a column ending in a row of buttons.
-fn note_split(node: &serde_json::Value) -> Option<(bool, Vec<&serde_json::Value>, Vec<&serde_json::Value>)> {
+/// The engine can put a single child in a Box to carry layout props.
+fn unwrap_band_box(mut node: &serde_json::Value) -> &serde_json::Value {
+    while node["type"] == "Box" {
+        let Some(children) = node["children"].as_array() else { break };
+        let mut children = children.iter().filter(|v| solid(v));
+        match (children.next(), children.next()) {
+            (Some(child), None) if !child.is_string() => node = child,
+            _ => break,
+        }
+    }
+    node
+}
+
+/// A band note is either a column ending in actions or a row of copy followed by actions.
+fn note_split(node: &serde_json::Value) -> Option<(Vec<&serde_json::Value>, Vec<&serde_json::Value>)> {
     let is_btn = |v: &serde_json::Value| v["type"] == "Button";
-    let kids: Vec<&serde_json::Value> = node["children"].as_array()?.iter().filter(|v| solid(v)).collect();
-    let column = node["props"]["flexDirection"] == "column";
-    let (copy, btns) = if column {
+    let kids: Vec<_> = node["children"].as_array()?.iter().filter(|v| solid(v)).collect();
+    let (copy, btns) = if node["props"]["flexDirection"] == "column" {
         let (last, rest) = kids.split_last()?;
+        let last = unwrap_band_box(last);
         let btns = if is_btn(last) {
-            vec![*last]
+            vec![last]
         } else if last["type"] == "Box" && last["props"]["flexDirection"] != "column" {
-            last["children"].as_array()?.iter().filter(|v| solid(v)).collect()
+            last["children"].as_array()?.iter().filter(|v| solid(v)).map(unwrap_band_box).collect()
         } else {
             return None;
         };
-        (rest.to_vec(), btns)
+        // Some plugins put a Text hint after the buttons. Keep it with the copy.
+        let end = btns.iter().position(|v| !is_btn(v)).unwrap_or(btns.len());
+        if !btns[end..].iter().all(|v| v["type"] == "Text") {
+            return None;
+        }
+        (rest.iter().chain(&btns[end..]).copied().collect(), btns[..end].to_vec())
     } else {
-        let i = kids.iter().position(|v| is_btn(v))?;
-        (kids[..i].to_vec(), kids[i..].to_vec())
+        let i = kids.iter().position(|v| is_btn(unwrap_band_box(v)))?;
+        (kids[..i].to_vec(), kids[i..].iter().map(|v| unwrap_band_box(v)).collect())
     };
-    (!copy.is_empty() && !btns.is_empty() && btns.iter().all(|v| is_btn(v))).then_some((column, copy, btns))
+    (!copy.is_empty() && !btns.is_empty() && btns.iter().all(|v| is_btn(v))).then_some((copy, btns))
 }
 
-/// Desktop's Xg: the note's first Box holds one Text whose first child is the title
-/// ("Heads up ·" → "Heads up"); returns it and that Text without it, set to wrap.
+/// You Should Know sends either a leading Box plus body or an inline title run.
 fn note_title(first: &serde_json::Value) -> Option<(String, serde_json::Value)> {
-    let texts: Vec<&serde_json::Value> = first["children"].as_array()?.iter().filter(|v| solid(v)).collect();
-    let [t] = texts[..] else { return None };
-    let parts = t["children"].as_array().filter(|c| t["type"] == "Text" && c.len() > 1 && !c[0].is_string())?;
-    let title = ui_text(&parts[0]).trim_matches(|c: char| !c.is_alphanumeric()).to_string();
-    let mut rest = t.clone();
+    let title_text = |v| ui_text(v).trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let node = unwrap_band_box(first);
+    if node["type"] == "Box" && node["props"]["flexDirection"] != "column" {
+        let mut children = node["children"].as_array()?.iter().filter(|v| solid(v));
+        if let (Some(lead), Some(copy), None) = (children.next(), children.next(), children.next())
+            && lead["type"] == "Box" && lead["props"]["flexShrink"] == 0
+        {
+            let title = title_text(lead);
+            return (!title.is_empty()).then(|| (title, copy.clone()));
+        }
+    }
+    let parts = node["children"].as_array().filter(|c| node["type"] == "Text" && c.len() > 1 && c[0]["type"] == "Text")?;
+    let title = title_text(&parts[0]);
+    let mut rest = node.clone();
     rest["children"] = serde_json::Value::Array(parts[1..].to_vec());
     rest["props"]["wrap"] = serde_json::Value::Null;
     (!title.is_empty()).then_some((title, rest))
@@ -134,6 +351,14 @@ fn ui_text(v: &serde_json::Value) -> String {
     }
 }
 
+fn queue_preview(message: &crate::session::PendingMessage, i: &moe_i18n::I18n) -> String {
+    if message.images.is_empty() {
+        return message.text.clone();
+    }
+    let images = i.ta("queue-images", &[("n", (message.images.len() as u64).into())]);
+    format!("{} {}", images, message.text)
+}
+
 fn eid(name: &'static str, n: u64) -> ElementId {
     ElementId::NamedInteger(name.into(), n)
 }
@@ -151,6 +376,11 @@ pub(crate) fn icon(path: &'static str, size: f32, color: Hsla) -> gpui::Svg {
     svg().path(path).size(z(size)).flex_none().text_color(color)
 }
 
+/// Fixed 18×18 centered slot so leading sidebar icons and labels share one vertical grid.
+fn icon_slot(el: impl IntoElement) -> gpui::Div {
+    div().size(z(18.)).flex_none().flex().items_center().justify_center().child(el)
+}
+
 /// Claude's step-in: 220 ms ease-out, 4 px rise.
 fn enter(el: impl IntoElement, id: ElementId) -> impl IntoElement {
     div().relative().w_full().child(el).with_animation(id, Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, v| el.opacity(v).top(z(4. * (1. - v))))
@@ -164,7 +394,7 @@ fn tokens_text(n: u64) -> String {
     if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() }
 }
 
-fn color_of(p: &Pal, c: moe_plugins::wit_ui::Color) -> Hsla {
+pub(crate) fn color_of(p: &Pal, c: moe_plugins::wit_ui::Color) -> Hsla {
     use moe_plugins::wit_ui::Color;
     match c {
         Color::Accent => p.acc,
@@ -204,59 +434,69 @@ fn project_icon(dir: &std::path::Path, found: Option<&PathBuf>, p: &Pal) -> AnyE
 impl Moe {
     // ---- top ---------------------------------------------------------------
 
-    /// Claude's chrome bar (.dframe-chrome-bar): 44px, solid surface, 1px line under it,
-    /// spanning the window. Left of the title: traffic-light spacer (74px), the sidebar
-    /// toggle and back/forward; the title follows them (15px, regular) with its menu.
-    /// Right: the outline toggle and the right-panel toggle (selected = alpha-2 fill).
     fn title_bar(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let i = &self.i18n;
         let p = *p;
         let open = self.sidebar_open;
-        let iopen = (self.inspector_open || self.artifact_open.is_some()) && self.current.is_some();
-        let title = match self.cur() {
-            Some(s) => s.display_title().to_string(),
-            None => self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        let has_session = self.current.is_some() && self.board.is_none();
+        let iopen = self.inspector_open && has_session;
+        let folder = self.cur().map_or(self.cwd.as_path(), |s| s.cwd.as_path());
+        let project = self.board.as_deref().or_else(|| {
+            self.projects.iter().find(|path| {
+                path.as_path() == folder || self.worktrees.get(*path).is_some_and(|trees| trees.iter().any(|tree| tree.path == folder))
+            }).map(PathBuf::as_path)
+        }).unwrap_or(folder);
+        let project = self.project_name(project);
+        let title = if self.board.is_some() {
+            i.t("m-board")
+        } else {
+            self.cur().map_or_else(|| project.clone(), |s| {
+                let raw = s.display_title();
+                if raw.is_empty() {
+                    i.t("untitled")
+                } else if s.role == "coordinator"
+                    && (raw.starts_with("Orquestrador · ") || raw.starts_with("Orchestrator · "))
+                {
+                    i.t("orchestrator")
+                } else {
+                    raw.to_string()
+                }
+            })
         };
         let entity = cx.entity();
         let awake = self.keep_awake.is_some();
         let view_mode = self.view_mode;
-        let editors: Vec<&'static str> = ["Zed", "Visual Studio Code", "Cursor", "Xcode"].into_iter().filter(|a| std::path::Path::new(&format!("/Applications/{a}.app")).exists()).collect();
+        let editors: Vec<&'static str> = installed_editors().to_vec();
         let tr: Vec<String> = [
             "m-open-in", "m-rename", "m-fork", "m-share", "m-view", "m-keep-awake", "m-keep-awake-hint", "m-archive", "m-delete", "view-normal", "view-thinking", "view-verbose", "finder", "terminal",
         ]
         .iter()
         .map(|k| i.t(k))
         .collect();
-        let has_session = self.current.is_some();
-        // A 28px ghost square like Claude's toolbar buttons; "on" uses the selected fill.
-        let tool = move |id: &'static str, ic: &'static str, on: bool, enabled: bool, tip: String| {
-            div()
-                .id(id)
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .size(z(28.))
-                .flex_none()
-                .rounded(z(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(on, |d| d.bg(p.sel))
-                .when(enabled, |d| d.cursor_pointer().hover(move |st| st.bg(p.hover)))
-                .child(icon(ic, 18., if enabled { p.muted } else { p.subtle.opacity(0.5) }))
+        let tool = |id: &'static str, ic: &'static str, on: bool, enabled: bool, tip: String| {
+            cds_icon_btn(id, ic, IC_MD, on, enabled, tip, p)
         };
         let title_el: AnyElement = if self.renaming.is_some() {
-            div().w(z(320.)).child(gpui_component::input::Input::new(&self.rename_input).small()).into_any_element()
+            div().w(z(320.)).max_w_full().child(gpui_component::input::Input::new(&self.rename_input).small()).into_any_element()
         } else {
             h_flex()
-                .gap(z(4.))
+                .gap(z(7.))
                 .min_w_0()
+                .when(has_session || self.board.is_some(), |d| d
+                    .child(div().min_w_0().max_w(z(114.)).truncate().text_size(z(12.)).text_color(p.subtle).child(project))
+                    .child(div().flex_none().text_size(z(13.)).text_color(p.subtle).child("/")))
                 .child(
                     div()
                         .id("tb-title")
                         .min_w_0()
                         .truncate()
-                        .text_size(z(15.))
+                        .text_size(z(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child(title)
+                        .when_some(self.cur().and_then(leading_card_id).and_then(|cid| self.card_popover_for(cid)), |d, pop| {
+                            d.tooltip(move |_, cx| cx.new(|_| pop.clone()).into())
+                        })
                         // Double-click renames, like Claude.
                         .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
                             if ev.click_count() >= 2 {
@@ -265,7 +505,7 @@ impl Moe {
                         })),
                 )
                 .when(has_session, |d| {
-                    d.child(Button::new("session-menu").ghost().xsmall().icon(Icon::empty().path(bx!("chevron-down"))).dropdown_menu(move |menu, window, cx| {
+                    d.child(Button::new("session-menu").ghost().xsmall().icon(Icon::empty().path(ph!("caret-down"))).tooltip(i.t("session-menu")).dropdown_menu(move |menu, window, cx| {
                         let e = entity.clone();
                         let open_in = {
                             let e = e.clone();
@@ -321,103 +561,113 @@ impl Moe {
                 .into_any_element()
         };
         let (back, fwd) = (self.can_go(true), self.can_go(false));
-        let side_on = self.current.is_some_and(|s| self.layout_of(s).side_open());
-        // Over the chat the bar is the content colour, opaque (the user's call): the window's
-        // blur no longer tints it. Nothing scrolls under it; the content starts below.
-        let veil = p.content;
-        TitleBar::new().h(z(BAR_H)).pl(z(74.)).when(!open, |d| d.bg(veil).border_b_1().border_color(p.line)).child(
-            h_flex()
-                .w_full()
-                .h_full()
+        let side_on = self.current.and_then(|s| self.layout_of(s)).is_some_and(crate::tiles::Layout::side_open);
+        let active_plugin_view = self.current.and_then(|s| self.layout_of(s)).and_then(|l| {
+            l.shows(crate::tiles::Pane::Plugin).then(|| l.plugin_view.clone()).flatten()
+        });
+        let plugin_buttons: Vec<(String, String, String, &'static str, Option<Hsla>, bool)> = {
+            let sh = self.plugins.shared.lock().unwrap();
+            let first_key = sh.views.keys().next().cloned();
+            sh.views
+                .iter()
+                .map(|((pl, id), v)| {
+                    let is_on = active_plugin_view.as_ref().is_some_and(|k| k.0 == *pl && k.1 == *id)
+                        || (active_plugin_view.is_none()
+                            && self.current.and_then(|s| self.layout_of(s)).is_some_and(|l| l.shows(crate::tiles::Pane::Plugin))
+                            && first_key.as_ref().is_some_and(|k| k.0 == *pl && k.1 == *id));
+                    let dot = v.badge.as_ref().map(|b| color_of(&p, b.color));
+                    (pl.clone(), id.clone(), v.title.clone(), crate::panels::plugin_icon_path(v.icon.as_deref()), dot, is_on)
+                })
+                .collect()
+        };
+        let cur_sid = self.current;
+        TitleBar::new().h(z(BAR_H)).pl(z(82.)).bg(p.chrome).border_b_1().border_color(p.line).child(
+            h_flex().size_full()
                 .child(
-                    h_flex()
-                        .when(open, |d| d.w(z(SIDEBAR_W - 74.)))
-                        .gap(z(2.))
-                        .child(tool("toggle-sidebar", bx!("sidebar"), open, true, format!("{} (⌃⌘S)", i.t("sidebar"))).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
-                        .child(tool("tb-back", bx!("chevron-left"), false, back, format!("{} (⌘[)", i.t("m-back"))).when(back, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(true, cx)))))
-                        .child(tool("tb-fwd", bx!("chevron-right"), false, fwd, format!("{} (⌘])", i.t("m-forward"))).when(fwd, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(false, cx))))),
+                    h_flex().flex_none().h_full().gap(z(2.)).pr(z(8.))
+                        .when(open, |d| d.w(z(SIDEBAR_W - 82.)).border_r_1().border_color(p.line))
+                        .child(tool("toggle-sidebar", ph!("sidebar-simple"), open, true, format!("{} (⌃⌘S)", i.t("sidebar"))).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
+                        .child(tool("tb-back", ph!("caret-left"), false, back, format!("{} (⌘[)", i.t("m-back"))).when(back, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(true, cx)))))
+                        .child(tool("tb-fwd", ph!("caret-right"), false, fwd, format!("{} (⌘])", i.t("m-forward"))).when(fwd, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(false, cx))))),
                 )
                 .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .pr(z(8.))
-                        .when(open, |d| d.bg(veil).border_b_1().border_color(p.line))
-                        .child(div().flex_1().min_w_0().pl(z(14.)).child(title_el))
-                        .when(self.current.is_some(), |d| {
-                    d.child(
-                        h_flex()
-                            .gap(z(4.))
-                            // Claude's two: the activity panel and the side panes.
-                            .child(tool("tb-activity", bx!("list-check"), iopen, true, format!("{} (⌥⌘I)", i.t("activity-panel"))).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))))
-                            .child(tool("tb-panes", bx!("columns"), side_on, true, i.t("panes")).on_click(cx.listener(|this, _, _, cx| this.toggle_side_area(cx)))),
-                    )
-                        }),
+                    h_flex().flex_1().min_w_0().h_full().pl(z(12.)).pr(z(10.)).gap(z(8.)).bg(p.chrome)
+                        .child(div().flex_1().min_w_0().child(title_el))
+                        .when(has_session, |d| d.child(
+                            h_flex().flex_none().gap(z(2.))
+                                .children(plugin_buttons.into_iter().map(|(pl, id, label, ic, dot, on)| {
+                                    let btn_id = SharedString::from(format!("tb-pl-{pl}-{id}"));
+                                    let mut btn = cds_icon_btn(btn_id, ic, IC_MD, on, true, label, p).relative();
+                                    if let Some(dot_c) = dot {
+                                        btn = btn.child(
+                                            div()
+                                                .absolute()
+                                                .top(z(4.))
+                                                .right(z(4.))
+                                                .size(z(5.5))
+                                                .rounded_full()
+                                                .bg(dot_c),
+                                        );
+                                    }
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(sid) = cur_sid {
+                                            this.toggle_plugin_view(sid, pl.clone(), id.clone(), cx);
+                                        }
+                                    }))
+                                }))
+                                .child(tool("tb-activity", ph!("list-checks"), iopen, true, format!("{} (⌥⌘I)", i.t("activity-panel"))).on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))))
+                                .child(tool("tb-panes", ph!("columns"), side_on, true, i.t(if side_on { "panel-hide" } else { "panel-show" })).on_click(cx.listener(|this, _, window, cx| this.toggle_side_area(window, cx)))),
+                        )),
                 ),
         )
     }
 
     // ---- sidebar: projects → branches → sessions --------------------------
 
-    fn status_icon(&self, s: &Session, p: Pal) -> AnyElement {
-        if s.running || s.connecting || s.t.awake.is_some() {
-            return icon(bx!("pulse"), 14., p.amber)
-                .with_animation(eid("pulse", s.id), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.35, 1.)), |el, v| el.opacity(v))
-                .into_any_element();
-        }
-        if s.failed {
-            return icon(bx!("x-circle"), 14., p.red).into_any_element();
-        }
-        if s.t.usage.turns > 0 {
-            return icon(bx!("check-circle"), 14., p.green).into_any_element();
-        }
-        div().size(z(14.)).flex_none().into_any_element()
-    }
-
-    fn session_row(&self, s: &Session, indent: f32, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+    fn session_row(&self, s: &Session, indent: f32, visible: &Arc<Vec<u64>>, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.current == Some(s.id);
+        let multi_on = self.selected_sessions.contains(&s.id);
         let id = s.id;
         let title = if s.display_title().is_empty() { self.i18n.t("untitled") } else { s.display_title().to_string() };
+        let running = s.running || s.connecting || s.t.awake.is_some();
+        let status = if running { p.acc } else if s.failed { p.red } else if s.t.usage.turns > 0 { p.green } else { p.subtle };
+        let indicator = div().size(z(5.)).flex_none().rounded_full().bg(status);
+        let indicator = if running {
+            indicator.with_animation(eid("pulse", id), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), |el, v| el.opacity(v)).into_any_element()
+        } else {
+            indicator.into_any_element()
+        };
+        let vis = visible.clone();
+        let bulk_ids: Option<Vec<u64>> = (multi_on && self.selected_sessions.len() > 1).then(|| self.selected_sessions.iter().copied().collect());
         h_flex()
             .id(eid("srow", id))
+            .relative()
             .w_full()
             .h(z(ROW_H))
             .pl(z(indent))
             .pr(z(8.))
             .gap(z(8.))
-            .rounded(z(8.))
+            .rounded(z(7.))
             .cursor_pointer()
-            .text_size(z(14.))
-            .when(on, |d| d.bg(p.sel))
-            .when(!on, |d| d.text_color(p.muted).hover(move |st| st.bg(p.hover).text_color(p.text)))
-            // Status icon with the agent's logo as a badge on its corner.
-            .child(
-                div()
-                    .relative()
-                    .size(z(18.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.status_icon(s, p))
-                    .child(
-                        div()
-                            .absolute()
-                            .right(z(-4.))
-                            .bottom(z(-3.))
-                            .size(z(11.))
-                            .rounded_full()
-                            .bg(p.chrome)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(img(format!("agents/{}.svg", s.agent.code())).size(z(9.))),
-                    ),
-            )
+            .text_size(z(13.5))
+            .when(multi_on, |d| d.bg(p.sel).border_1().border_color(p.acc.opacity(0.45)).text_color(p.text).font_weight(FontWeight::MEDIUM))
+            .when(!multi_on && on, |d| d.bg(p.sel).text_color(p.text).font_weight(FontWeight::MEDIUM)
+                .child(div().absolute().left(z(1.)).top(z(6.)).bottom(z(6.)).w(z(2.)).rounded_full().bg(p.acc)))
+            .when(!multi_on && !on, |d| d.text_color(p.muted).hover(move |st| st.bg(p.hover).text_color(p.text)))
+            .child(if multi_on {
+                icon_slot(div().size(z(15.)).rounded(z(4.)).bg(p.acc).flex().items_center().justify_center().child(icon(ph!("check"), 10.5, gpui::white()))).into_any_element()
+            } else {
+                icon_slot(img(format!("agents/{}.svg", s.agent.code())).size(z(15.))).into_any_element()
+            })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-            .child(div().flex_none().w(z(30.)).text_right().text_size(z(12.)).text_color(p.subtle).child(ago(s.last_activity)))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
+            .child(div().flex_none().text_right().text_size(z(11.)).text_color(p.subtle).child(ago(s.last_activity)))
+            .child(indicator)
+            .when_some(leading_card_id(s).and_then(|cid| self.card_popover_for(cid)), |d, pop| {
+                d.tooltip(move |_, cx| cx.new(|_| pop.clone()).into())
+            })
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                this.click_session(id, ev.modifiers(), &vis, cx);
+            }))
             // Drag a row onto another to reorder; the order is remembered.
             .on_drag(DragSession { id, title: title.clone() }, |d, _, _, cx| cx.new(|_| d.clone()))
             .drag_over::<DragSession>(move |st, _, _, _| st.border_t_2().border_color(p.acc))
@@ -426,6 +676,20 @@ impl Moe {
                 let entity = cx.entity();
                 let tr = [self.i18n.t("m-rename"), self.i18n.t("m-fork"), self.i18n.t("m-share"), self.i18n.t(if s.archived { "m-unarchive" } else { "m-archive" }), self.i18n.t("m-delete")];
                 move |menu, _, _| {
+                    if let Some(ids) = &bulk_ids {
+                        let n = ids.len();
+                        let (e1, ids1) = (entity.clone(), ids.clone());
+                        let (e2, ids2) = (entity.clone(), ids.clone());
+                        return menu
+                            .item(PopupMenuItem::new(format!("{} ({n})", tr[3])).on_click(move |_, _, cx| {
+                                let ids = ids1.clone();
+                                e1.update(cx, |m, cx| m.archive_sessions(ids, cx));
+                            }))
+                            .item(PopupMenuItem::new(format!("{} ({n})", tr[4])).on_click(move |_, _, cx| {
+                                let ids = ids2.clone();
+                                e2.update(cx, |m, cx| m.delete_sessions(ids, cx));
+                            }));
+                    }
                     let act = |f: fn(&mut Moe, &mut Window, &mut Context<Moe>)| {
                         let e = entity.clone();
                         move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| {
@@ -450,17 +714,17 @@ impl Moe {
             .id(eid("branch", key_n))
             .group("branch")
             .w_full()
-            .h(z(ROW_H))
+            .h(z(26.))
             .pl(z(10.))
             .pr(z(8.))
-            .gap(z(8.))
-            .rounded(z(8.))
-            .text_size(z(14.))
-            .text_color(p.text)
-            .hover(move |st| st.bg(p.hover))
-            .child(icon(bx!("git-branch"), 15., p.muted))
+            .gap(z(7.))
+            .rounded(z(6.))
+            .text_size(z(12.))
+            .text_color(p.subtle)
+            .hover(move |st| st.bg(p.hover).text_color(p.muted))
+            .child(icon(ph!("git-branch"), IC_SM, p.subtle))
             .child(div().min_w_0().truncate().child(branch.to_string()))
-            .when(main, |d| d.child(icon(bx!("home-alt"), 13., p.subtle)))
+            .when(main, |d| d.child(icon(ph!("house"), IC_SM, p.subtle)))
             .child(div().flex_1())
             .child(
                 div()
@@ -468,7 +732,7 @@ impl Moe {
                     .invisible()
                     .group_hover("branch", |st| st.visible())
                     .cursor_pointer()
-                    .child(icon(bx!("plus"), 14., p.muted))
+                    .child(icon(ph!("plus"), IC_SM, p.muted))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.new_in(dir.clone(), window, cx);
@@ -481,6 +745,41 @@ impl Moe {
         let i = &self.i18n;
         let (open, w) = (self.sidebar_open, SIDEBAR_W);
         let p = *p;
+        // Pre-collect visible session order so Shift+Click selects the exact contiguous visual range.
+        let mut vis_ids: Vec<u64> = vec![];
+        for proj in &self.projects {
+            if self.collapsed.contains(proj) {
+                continue;
+            }
+            if let Some(cid) = self.coordinator(proj) {
+                for w in self.sessions.iter().filter(|w| w.parent == Some(cid) && !w.archived && w.role != "side") {
+                    vis_ids.push(w.id);
+                }
+            }
+            let wts = self.worktrees.get(proj);
+            let mut groups: Vec<(PathBuf, String, bool)> = vec![];
+            for s in self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.role == "chat" && (&s.cwd == proj || wts.is_some_and(|ws| ws.iter().any(|w| w.path == s.cwd)))) {
+                let b = s.branch_name.clone().unwrap_or_else(|| "—".into());
+                if !groups.iter().any(|(d, gb, _)| d == &s.cwd && gb == &b) {
+                    groups.push((s.cwd.clone(), b, &s.cwd == proj));
+                }
+            }
+            groups.sort_by_key(|g| !g.2);
+            for (dir, b, _) in groups {
+                for s in self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.role == "chat" && s.cwd == dir && s.branch_name.clone().unwrap_or_else(|| "—".into()) == b) {
+                    vis_ids.push(s.id);
+                    for child in self.sessions.iter().filter(|c| c.parent == Some(s.id) && c.role != "side") {
+                        vis_ids.push(child.id);
+                    }
+                }
+            }
+        }
+        if self.show_archived {
+            for s in self.sessions.iter().filter(|s| s.archived) {
+                vis_ids.push(s.id);
+            }
+        }
+        let visible = Arc::new(vis_ids);
         let mut list = v_flex().gap(z(1.));
         for (n, proj) in self.projects.iter().enumerate() {
             let name = self.project_name(proj);
@@ -512,7 +811,7 @@ impl Moe {
                             })
                             .invisible()
                             .group_hover("proj", |st| st.visible())
-                            .child(icon(bx!("columns"), 15., p.muted))
+                            .child(icon(ph!("columns"), IC_MD, p.muted))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.open_board(pc.clone(), cx);
@@ -527,7 +826,7 @@ impl Moe {
                             })
                             .invisible()
                             .group_hover("proj", |st| st.visible())
-                            .child(icon(bx!("plus"), 15., p.muted))
+                            .child(icon(ph!("plus"), IC_MD, p.muted))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.select_project(pa.clone(), window, cx);
@@ -580,15 +879,14 @@ impl Moe {
                         .id(eid("orch-row", n as u64))
                         .w_full()
                         .h(z(ROW_H))
-                        .pl(z(10.))
-                        .pr(z(8.))
+                        .px(z(8.))
                         .gap(z(8.))
                         .rounded(z(8.))
                         .cursor_pointer()
                         .text_size(z(14.))
                         .when(on, |d| d.bg(p.sel))
                         .when(!on, |d| d.hover(move |st| st.bg(p.hover)))
-                        .child(if busy { glyph_n("orch-row-glyph", n as u64, p.acc).into_any_element() } else { icon(bx!("sitemap"), 15., if coord.is_some() { p.muted } else { p.subtle }).into_any_element() })
+                        .child(icon_slot(if busy { glyph_n("orch-row-glyph", n as u64, p.acc).into_any_element() } else { icon(ph!("tree-structure"), IC_MD, if coord.is_some() { p.muted } else { p.subtle }).into_any_element() }))
                         .child(div().flex_1().min_w_0().truncate().text_color(if coord.is_some() { p.text } else { p.muted }).child(i.t("orchestrator")))
                         .when_some(coord.map(|c| c.last_activity), |d, t| d.child(div().text_size(z(12.)).text_color(p.subtle).child(ago(t))))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -599,11 +897,21 @@ impl Moe {
                             let limit = crate::orchestra::wip_limit(&proj);
                             let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"), i.t("orch-base"));
                             let tr2 = (i.t("orch-agent"), i.t("orch-workers"), i.t("model-default"), i.t("orch-agent-next"));
-                            let orch_agent = crate::orchestra::project_pick(&proj, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
-                            let worker_agent = crate::orchestra::project_pick(&proj, "worker_agent").and_then(|c| AgentKind::from_code(&c));
-                            let worker_model = crate::orchestra::project_pick(&proj, "worker_model");
+                            let orch_agent = crate::orchestra::effective_pick(&proj, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
+                            let orch_model = if crate::orchestra::project_pick(&proj, "orch_agent").is_some() {
+                                crate::orchestra::project_pick(&proj, "orch_model")
+                            } else {
+                                crate::orchestra::effective_pick(&proj, "orch_model")
+                            };
+                            let worker_agent = crate::orchestra::effective_pick(&proj, "worker_agent").and_then(|c| AgentKind::from_code(&c));
+                            let worker_model = if crate::orchestra::project_pick(&proj, "worker_agent").is_some() {
+                                crate::orchestra::project_pick(&proj, "worker_model")
+                            } else {
+                                crate::orchestra::effective_pick(&proj, "worker_model")
+                            };
                             // Models: what a live session of that agent reported, else the built-in list.
                             let models_of = |a: AgentKind| self.sessions.iter().find(|s| s.agent == a && !s.models.is_empty()).map_or_else(|| crate::session::default_models(a), |s| s.models.clone());
+                            let orch_models = models_of(orch_agent);
                             let worker_models = worker_agent.map(models_of).unwrap_or_default();
                             let base = crate::orchestra::base_branch(&proj);
                             let running = coord.is_some();
@@ -631,15 +939,27 @@ impl Moe {
                                     }
                                     m.max_h(z(420.)).scrollable(true)
                                 });
-                                // The project's main agent (applies when the orchestrator next starts).
-                                let (e7, p7, tr7) = (entity.clone(), proj.clone(), tr2.3.clone());
+                                // The project's main agent & model (applies when the orchestrator next starts).
+                                let (e7, p7, tr7, omodels7, om7) = (entity.clone(), proj.clone(), tr2.3.clone(), orch_models.clone(), orch_model.clone());
                                 let asub = PopupMenu::build(window, cx, move |mut m, _, _| {
                                     for a in AgentKind::ALL {
                                         let (e, p) = (e7.clone(), p7.clone());
                                         m = m.item(PopupMenuItem::new(a.name()).checked(a == orch_agent).on_click(move |_, _, cx| {
                                             crate::orchestra::set_project_pick(&p, "orch_agent", Some(a.code()));
+                                            crate::orchestra::set_project_pick(&p, "orch_model", None);
                                             e.update(cx, |m, cx| m.board_changed(cx));
                                         }));
+                                    }
+                                    if !omodels7.is_empty() {
+                                        m = m.separator();
+                                        for md in &omodels7 {
+                                            let (e, p, id) = (e7.clone(), p7.clone(), md.id.clone());
+                                            let on = om7.as_deref() == Some(md.id.as_str());
+                                            m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
+                                                crate::orchestra::set_project_pick(&p, "orch_model", if on { None } else { Some(&id) });
+                                                e.update(cx, |m, cx| m.board_changed(cx));
+                                            }));
+                                        }
                                     }
                                     m.separator().item(PopupMenuItem::new(tr7.clone()).disabled(true))
                                 });
@@ -698,7 +1018,7 @@ impl Moe {
                 );
                 if let Some(c) = coord {
                     for w in self.sessions.iter().filter(|w| w.parent == Some(c.id) && !w.archived && w.role != "side") {
-                        list = list.child(self.session_row(w, 26., p, cx));
+                        list = list.child(self.session_row(w, 26., &visible, p, cx));
                     }
                 }
             }
@@ -718,7 +1038,7 @@ impl Moe {
                         .text_size(z(13.))
                         .text_color(p.subtle)
                         .hover(move |st| st.text_color(p.muted))
-                        .child(icon(if shown { bx!("chevron-down") } else { bx!("chevron-right") }, 13., p.subtle))
+                        .child(icon(if shown { ph!("caret-down") } else { ph!("caret-right") }, IC_SM, p.subtle))
                         .child(div().truncate().child(i.ta(if shown { "wt-showing" } else { "wt-hidden" }, &[("n", unused.len().into())])))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.show_worktrees.remove(&pc) {
@@ -745,43 +1065,119 @@ impl Moe {
             for (dir, b, main) in groups {
                 let in_group: Vec<&Session> = self.sessions.iter().filter(|s| s.parent.is_none() && !s.archived && s.role == "chat" && s.cwd == dir && s.branch_name.clone().unwrap_or_else(|| "—".into()) == b).collect();
                 let last = in_group.iter().map(|s| s.last_activity).max();
-                list = list.child(self.branch_row(hash(&format!("{}{b}", dir.display())), &b, main, last, dir.clone(), p, cx));
+                if b != "—" || !main {
+                    list = list.child(self.branch_row(hash(&format!("{}{b}", dir.display())), &b, main, last, dir.clone(), p, cx));
+                }
                 for s in in_group {
-                    list = list.child(self.session_row(s, 26., p, cx));
+                    list = list.child(self.session_row(s, if b == "—" && main { 12. } else { 24. }, &visible, p, cx));
                     for child in self.sessions.iter().filter(|c| c.parent == Some(s.id) && c.role != "side") {
-                        list = list.child(self.session_row(child, 44., p, cx));
+                        list = list.child(self.session_row(child, 44., &visible, p, cx));
                     }
                 }
             }
         }
+        let sel_count = self.selected_sessions.len();
+        let sel_ids: Vec<u64> = self.selected_sessions.iter().copied().collect();
         let content = v_flex()
             .w(z(w))
             .h_full()
             .flex_none()
             .px(z(8.))
-            // Claude's sidebar runs under the traffic lights; the window's own blur shows through it.
-            .pt(z(BAR_H + 4.))
-            .gap(z(4.))
-            .bg(p.chrome.opacity(0.72))
+            .pt(z(BAR_H + 10.))
+            .gap(z(5.))
+            .bg(p.rail())
             .border_r_1()
             .border_color(p.line)
             .child(
                 h_flex()
-                    .px(z(8.))
+                    .id("rail-new")
+                    .w_full()
+                    .h(z(32.))
+                    .px(z(7.))
+                    .gap(z(8.))
+                    .rounded(z(8.))
+                    .bg(p.fill)
+                    .border_1()
+                    .border_color(p.line)
+                    .cursor_pointer()
+                    .text_size(z(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .hover(move |st| st.bg(p.hover).border_color(p.border))
+                    .tooltip({
+                        let tip = format!("{} (⌘N)", i.t("new-session"));
+                        move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .child(icon_slot(icon(ph!("plus"), IC_MD, p.text)))
+                    .child(i.t("new-session"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
+            )
+            .child(
+                h_flex()
+                    .pl(z(8.))
+                    .pr(z(6.))
                     .pt(z(6.))
-                    .pb(z(4.))
+                    .pb(z(2.))
+                    .items_center()
                     .text_size(z(13.))
                     .text_color(p.subtle)
                     .child(div().flex_1().child(i.t("projects")))
-                    .child(Button::new("add-project").ghost().xsmall().icon(Icon::empty().path(bx!("plus"))).tooltip(format!("{} (⌘O)", i.t("add-project"))).on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))),
+                    .child(
+                        cds_icon_btn("add-project", ph!("plus"), IC_SM, false, true, format!("{} (⌘O)", i.t("add-project")), p)
+                            .size(z(22.))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+                    ),
             )
             .child(div().id("projects").flex_1().min_h_0().overflow_y_scroll().pb(z(12.)).child(list).when(self.show_archived, |d| {
                 let mut arch = v_flex().pt(z(12.)).child(div().px(z(8.)).pb(z(4.)).text_size(z(13.)).text_color(p.subtle).child(i.t("archived")));
                 for s in self.sessions.iter().filter(|s| s.archived) {
-                    arch = arch.child(self.session_row(s, 10., p, cx));
+                    arch = arch.child(self.session_row(s, 10., &visible, p, cx));
                 }
                 d.child(arch)
             }))
+            .when(sel_count > 0, |d| {
+                let (ids_arch, ids_del) = (sel_ids.clone(), sel_ids.clone());
+                d.child(
+                    h_flex()
+                        .w_full()
+                        .px(z(10.))
+                        .py(z(6.))
+                        .gap(z(6.))
+                        .items_center()
+                        .rounded(z(9.))
+                        .border_1()
+                        .border_color(p.acc.opacity(0.35))
+                        .bg(p.card)
+                        .child(div().flex_1().min_w_0().truncate().text_size(z(12.5)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(i.ta("sel-count", &[("n", sel_count.into())])))
+                        .child(
+                            cds_icon_btn("bulk-archive", ph!("bookmark-simple"), IC_SM, false, true, i.t("m-archive"), p)
+                                .size(z(24.))
+                                .on_click(cx.listener(move |this, _, _, cx| this.archive_sessions(ids_arch.clone(), cx))),
+                        )
+                        .child(
+                            div()
+                                .id("bulk-delete")
+                                .size(z(24.))
+                                .rounded(z(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(p.red.opacity(0.14)))
+                                .tooltip({
+                                    let tip = i.t("m-delete");
+                                    move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(icon(ph!("x"), IC_SM, p.red))
+                                .on_click(cx.listener(move |this, _, _, cx| this.delete_sessions(ids_del.clone(), cx))),
+                        )
+                        .child(
+                            cds_icon_btn("bulk-clear", ph!("arrow-clockwise"), IC_XS, false, true, i.t("sel-clear"), p)
+                                .size(z(24.))
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_session_selection(cx))),
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .py(z(8.))
@@ -794,13 +1190,13 @@ impl Moe {
                                 .id("archived-toggle")
                                 .h(z(32.))
                                 .px(z(8.))
-                                .gap(z(10.))
+                                .gap(z(8.))
                                 .rounded(z(8.))
                                 .cursor_pointer()
                                 .text_size(z(14.))
                                 .text_color(p.muted)
                                 .hover(move |st| st.bg(p.hover))
-                                .child(icon(bx!("bookmark"), 16., p.muted))
+                                .child(icon_slot(icon(ph!("bookmark-simple"), IC_MD, p.muted)))
                                 .child(i.ta("archived-n", &[("n", n.into())]))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_archived = !this.show_archived;
@@ -813,13 +1209,13 @@ impl Moe {
                             .id("sidebar-settings")
                             .h(z(32.))
                             .px(z(8.))
-                            .gap(z(10.))
+                            .gap(z(8.))
                             .rounded(z(8.))
                             .cursor_pointer()
                             .text_size(z(14.))
                             .text_color(p.muted)
                             .hover(move |st| st.bg(p.hover))
-                            .child(icon(bx!("cog"), 16., p.muted))
+                            .child(icon_slot(icon(ph!("gear-six"), IC_MD, p.muted)))
                             .child(i.t("settings"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
                     ),
@@ -836,16 +1232,20 @@ impl Moe {
 
     // ---- right: Overview ----------------------------------------------------
 
-    fn inspector(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+    fn inspector_width(viewport: gpui::Pixels) -> gpui::Pixels {
+        z(INSPECTOR_W).min((viewport * 0.28).max(z(180.)))
+    }
+
+    fn inspector(&self, p: &Pal, viewport: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let Some(s) = self.cur() else { return div().into_any_element() };
         let i = &self.i18n;
         let p = *p;
-        let (open, w) = (self.inspector_open, INSPECTOR_W);
+        let open = self.inspector_open;
+        let w = Self::inspector_width(viewport);
         let u = &s.t.usage;
         let section = |title: String| div().px(z(4.)).pt(z(14.)).pb(z(6.)).text_size(z(13.)).text_color(p.subtle).child(title);
-        let row = |ic: &'static str, text: String| h_flex().h(z(ROW_H)).gap(z(12.)).text_size(z(15.)).child(icon(ic, 16., p.muted)).child(div().min_w_0().truncate().child(text));
-        let ctx_pct = if u.ctx_size > 0 { (u.ctx_used as f32 / u.ctx_size as f32).min(1.) } else { 0. };
-        let ctx_color = if ctx_pct > 0.8 { p.red } else if ctx_pct > 0.6 { p.amber } else { p.acc };
+        let row = |ic: &'static str, text: String| h_flex().h(z(ROW_H)).gap(z(9.)).text_size(z(13.5)).child(icon(ic, 15., p.muted)).child(div().min_w_0().truncate().child(text));
+        let (_, ctx_size, ctx_pct) = session_context_usage(s);
         // Review: every diff of the session, per file.
         let mut files: Vec<(String, usize, usize)> = vec![];
         for t in s.t.tools() {
@@ -872,20 +1272,20 @@ impl Moe {
         let sid = s.id;
         let (ctx_open, mcp_open) = (self.open.contains(&(sid, CTX_KEY)), self.open.contains(&(sid, MCP_KEY)));
         let changes = self.git_changes.get(&s.cwd).copied();
-        let label_row = |t: String| h_flex().h(z(ROW_H)).text_size(z(15.)).text_color(p.text).child(t);
+        let label_row = |t: String| h_flex().h(z(ROW_H)).text_size(z(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t);
         let content = v_flex()
-            .w(z(w))
+            .w(w)
             .h_full()
             .flex_none()
             .px(z(16.))
             .pt(z(8.))
-            .bg(p.content)
+            .bg(p.card)
             .border_l_1()
             .border_color(p.line)
             .child(label_row(i.t("env")))
-            .child(row(bx!("laptop"), i.t("this-computer")))
-            .child(row(bx!("folder"), format!("{} · {parent}", s.folder())))
-            .when_some(s.branch_name.clone(), |d, b| d.child(row(bx!("git-branch"), b)))
+            .child(row(ph!("laptop"), i.t("this-computer")))
+            .child(row(ph!("folder-simple"), format!("{} · {parent}", s.folder())))
+            .when_some(s.branch_name.clone(), |d, b| d.child(row(ph!("git-branch"), b)))
             .child(div().h(z(1.)).my(z(10.)).bg(p.line))
             .child(
                 h_flex()
@@ -897,10 +1297,10 @@ impl Moe {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, CTX_KEY, cx)))
                     .child(i.t("context-title"))
-                    .child(icon(if ctx_open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
+                    .child(icon(if ctx_open { ph!("caret-down") } else { ph!("caret-right") }, 14., p.subtle))
                     .child(div().flex_1())
-                    .child(div().text_color(p.muted).child(if u.ctx_size > 0 { format!("{:.0}%", ctx_pct * 100.) } else { "—".into() }))
-                    .child(div().w(z(36.)).h(z(8.)).rounded_full().bg(p.fill).child(div().h_full().rounded_full().min_w(z(8.)).w(relative(ctx_pct)).bg(ctx_color))),
+                    .child(div().text_color(p.muted).child(if ctx_size > 0 { format!("{:.0}%", ctx_pct * 100.) } else { "—".into() }))
+                    .child(context_ring(ctx_pct, &p)),
             )
             .child(
                 h_flex()
@@ -918,6 +1318,22 @@ impl Moe {
                     ),
             )
             .when(ctx_open, |d| d.child(self.context_breakdown(s, &p)))
+            .when_some(self.idle_compact_row(s), |d, (lbl, val, accent)| {
+                d.child(
+                    h_flex()
+                        .px(z(4.))
+                        .pt(z(4.))
+                        .gap(z(8.))
+                        .text_size(z(12.))
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.subtle).child(lbl))
+                        .child(div().text_color(if accent { p.acc } else { p.muted }).child(val)),
+                )
+            })
+            .when_some(self.limit_rows().filter(|rows| !rows.is_empty()), |d, rows| {
+                d.child(div().h(z(1.)).my(z(10.)).bg(p.line))
+                    .child(label_row(i.t("limits-title")))
+                    .child(render_limit_rows(&rows, &p))
+            })
             .child(div().h(z(1.)).my(z(10.)).bg(p.line))
             .child(
                 h_flex()
@@ -929,7 +1345,7 @@ impl Moe {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, MCP_KEY, cx)))
                     .child(i.t("connectors"))
-                    .child(icon(if mcp_open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
+                    .child(icon(if mcp_open { ph!("caret-down") } else { ph!("caret-right") }, 14., p.subtle))
                     .child(div().flex_1())
                     .child(div().text_color(if attention > 0 { p.amber } else { p.muted }).child(if attention > 0 { i.ta("connectors-attention", &[("n", attention.into())]) } else { i.ta("connectors-n", &[("n", connectors.into())]) })),
             )
@@ -941,7 +1357,7 @@ impl Moe {
                         .px(z(4.))
                         .gap(z(10.))
                         .text_size(z(15.))
-                        .child(icon(bx!("file"), 18., p.muted))
+                        .child(icon(ph!("file-text"), 18., p.muted))
                         .child(div().text_color(p.green).child(format!("+{add}")))
                         .child(div().text_color(p.red).child(format!("−{del}")))
                         .child(div().text_size(z(13.)).text_color(p.subtle).child(i.ta("files-n", &[("n", n.into())]))),
@@ -971,8 +1387,7 @@ impl Moe {
                         .child(icon(artifact_icon(&a.kind), 18., p.muted))
                         .child(div().min_w_0().truncate().child(a.title.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.artifact_open = Some((sid, id.clone(), None));
-                            cx.notify();
+                            this.show_artifact(sid, id.clone(), None, cx);
                         }))
                 }))
             })
@@ -983,7 +1398,7 @@ impl Moe {
                         .px(z(4.))
                         .gap(z(10.))
                         .text_size(z(14.))
-                        .child(icon(bx!("file"), 16., p.muted))
+                        .child(icon(ph!("file-text"), 16., p.muted))
                         .child(i.t("review"))
                         .child(div().text_color(p.green).child(format!("+{add}")))
                         .child(div().text_color(p.red).child(format!("−{rem}"))),
@@ -1004,9 +1419,10 @@ impl Moe {
             ;
         let mut content = content;
         if !children.is_empty() {
+            let child_ids = Arc::new(children.iter().map(|c| c.id).collect::<Vec<_>>());
             content = content.child(div().h(z(1.)).my(z(8.)).bg(p.line)).child(section(i.ta("subagents", &[("n", children.len().into())])));
             for c in &children {
-                content = content.child(self.session_row(c, 4., p, cx));
+                content = content.child(self.session_row(c, 4., &child_ids, p, cx));
             }
         }
         for ((plugin, _), panel) in panels {
@@ -1065,7 +1481,7 @@ impl Moe {
             .child(div().id("inspector").h_full().overflow_y_scroll().child(content))
             .with_animation(eid("inspector", self.inspector_anim), Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()), move |el, v| {
                 let t = if open { v } else { 1. - v };
-                el.w(z(w * t)).opacity(t)
+                el.w(w * t).opacity(t)
             })
             .into_any_element()
     }
@@ -1202,7 +1618,7 @@ impl Moe {
             .px(z(GUTTER))
             // enter() spans the width: each piece centers itself inside it.
             .child(enter(
-                div().flex().justify_center().child(div().size(z(64.)).rounded(z(18.)).bg(p.acc.opacity(0.14)).flex().items_center().justify_center().child(icon(bx!("sitemap"), 30., p.acc))),
+                div().flex().justify_center().child(div().size(z(64.)).rounded(z(18.)).bg(p.acc.opacity(0.14)).flex().items_center().justify_center().child(icon(ph!("tree-structure"), 30., p.acc))),
                 eid("orch-e-i", 0),
             ))
             .child(enter(div().text_center().text_size(z(26.)).font_weight(FontWeight::SEMIBOLD).child(i.ta("orch-session", &[("name", self.project_name(&project).into())])), eid("orch-e-t", 0)))
@@ -1288,50 +1704,103 @@ impl Moe {
             .into_any_element()
     }
 
-    fn chat(&mut self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+    fn chat(&mut self, p: &Pal, gutter: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let Some(sid) = self.current else { return self.hero(p, cx) };
-        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return self.hero(p, cx) };
-        if s.t.items.is_empty() && !s.connecting {
+        let Some(si) = self.sessions.iter().position(|s| s.id == sid) else { return self.hero(p, cx) };
+        if self.sessions[si].t.items.is_empty() && !self.sessions[si].connecting {
             return self.hero(p, cx);
         }
         // An orchestrator nobody has talked to yet (or just /clear-ed): its own welcome.
-        if s.role == "coordinator" && !s.running && !s.connecting && s.t.items.iter().all(|it| matches!(it, Item::User { system: Some(_), .. })) {
-            return self.orchestrator_empty(s.cwd.clone(), p, cx);
+        if self.sessions[si].role == "coordinator"
+            && !self.sessions[si].running
+            && !self.sessions[si].connecting
+            && self.sessions[si].t.items.iter().all(|it| matches!(it, Item::User { system: Some(_), .. }))
+        {
+            let cwd = self.sessions[si].cwd.clone();
+            return self.orchestrator_empty(cwd, p, cx);
         }
-        let imgs: Vec<Img> = s
-            .t
-            .items
-            .iter()
-            .flat_map(|it| match it {
-                Item::User { images, .. } | Item::Agent { images, .. } => images.clone(),
-                Item::Tool(t) => t.images.clone(),
-                _ => vec![],
-            })
-            .collect();
-        for im in &imgs {
+        // Lazily warm only uncached images and uncached Agent markdown segments (zero work on settled frames).
+        let mut missing_imgs: Vec<Img> = vec![];
+        let mut missing_segs: Vec<(usize, String)> = vec![];
+        {
+            let s = &self.sessions[si];
+            for (idx, it) in s.t.items.iter().enumerate() {
+                match it {
+                    Item::User { images, .. } => {
+                        for im in images {
+                            if self.texture_cached(im).is_none() {
+                                missing_imgs.push(im.clone());
+                            }
+                        }
+                    }
+                    Item::Agent { text, images } => {
+                        for im in images {
+                            if self.texture_cached(im).is_none() {
+                                missing_imgs.push(im.clone());
+                            }
+                        }
+                        if legacy_error_text(text).is_none() && !self.has_cached_segments(sid, idx, text.len()) {
+                            missing_segs.push((idx, text.clone()));
+                        }
+                    }
+                    Item::Tool(t) => {
+                        for im in &t.images {
+                            if self.texture_cached(im).is_none() {
+                                missing_imgs.push(im.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for m in &s.queued {
+                for im in &m.images {
+                    if self.texture_cached(im).is_none() {
+                        missing_imgs.push(im.clone());
+                    }
+                }
+            }
+        }
+        for im in &missing_imgs {
             self.texture(im);
         }
-        let s = self.sessions.iter().find(|s| s.id == sid).expect("checked above");
-        // Claude: 15 px between turns, 10 px inside one.
-        let mut col = v_flex().w_full().max_w(z(COLUMN + 2. * GUTTER)).mx_auto().px(z(GUTTER)).pt(z(20.)).pb(z(12.)).gap(z(10.));
+        for (idx, text) in missing_segs {
+            self.cached_segments(sid, idx, &text);
+        }
+        let s = &self.sessions[si];
+        let total = s.t.items.len();
+        let animate_from = if s.running { total.saturating_sub(2) } else { total };
+        let mut col = v_flex().w_full().max_w(z(COLUMN) + gutter * 2.).mx_auto().px(gutter).pt(z(24.)).pb(z(14.)).gap(z(9.));
         // Claude Code groups a run of actions into one "Worked for …" row.
-        let is_step = |it: &Item| matches!(it, Item::Tool(_)) || matches!(it, Item::Permission(p) if p.answer.is_some());
+        let is_step = |it: &Item| matches!(it, Item::Tool(_));
         let mut idx = 0;
-        while idx < s.t.items.len() {
+        while idx < total {
             let it = &s.t.items[idx];
             if is_step(it) {
                 let start = idx;
-                while idx < s.t.items.len() && is_step(&s.t.items[idx]) {
+                while idx < total && is_step(&s.t.items[idx]) {
                     idx += 1;
                 }
-                let row = self.steps(s, start, idx, p, cx);
-                col = col.child(enter(row, eid("row", key(sid, start))));
+                let row = match &s.t.items[start..idx] {
+                    [Item::Tool(tool)] => self.tool(s, start, tool, p, cx),
+                    _ => self.steps(s, start, idx, p, cx),
+                };
+                if start >= animate_from {
+                    col = col.child(enter(row, eid("row", key(sid, start))));
+                } else {
+                    col = col.child(row);
+                }
                 continue;
             }
             if !matches!(it, Item::TurnEnd { .. }) {
                 let row = self.item(s, idx, it, p, cx);
-                let top = if matches!(it, Item::User { .. }) && idx > 0 { 5. } else { 0. };
-                col = col.child(div().pt(z(top)).child(enter(row, eid("row", key(sid, idx)))));
+                let top = if matches!(it, Item::User { .. }) && idx > 0 { 9. } else { 0. };
+                let wrapped: AnyElement = if idx >= animate_from {
+                    enter(row, eid("row", key(sid, idx))).into_any_element()
+                } else {
+                    row
+                };
+                col = col.child(if top > 0. { div().pt(z(top)).child(wrapped).into_any_element() } else { wrapped });
             }
             idx += 1;
         }
@@ -1339,7 +1808,8 @@ impl Moe {
         // not while a tool runs, thinking streams or the answer is being written.
         let busy_elsewhere = match s.t.items.last() {
             Some(Item::Tool(t)) => matches!(t.status, ToolStatus::Running | ToolStatus::Pending),
-            Some(Item::Thought { .. } | Item::Agent { .. }) => s.running || s.t.awake.is_some(),
+            Some(Item::Thought { text }) => (s.running || s.t.awake.is_some()) && !text.trim().is_empty(),
+            Some(Item::Agent { .. }) => s.running || s.t.awake.is_some(),
             Some(Item::Permission(p)) => p.answer.is_none(),
             Some(Item::Compact { done, .. }) => !done,
             _ => false,
@@ -1372,15 +1842,129 @@ impl Moe {
                 eid("working", sid),
             ));
         }
-        div()
-            .id("chat")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| this.chat_scrolled(e.delta.pixel_delta(gpui::px(16.)).y)))
-            .child(col)
+        for message in s.queued.iter().filter(|m| m.system.is_none()) {
+            let status = self.i18n.t(if message.steering { "queue-steering" } else { "queue-deferred" });
+            col = col.child(
+                v_flex().id(eid("pending-bubble", message.id)).w_full().items_end().gap(z(3.)).opacity(0.60)
+                    .child(self.user_bubble(eid("pending-text", message.id), &message.text, &message.images, p, cx))
+                    .child(div().text_size(z(12.)).text_color(p.muted).child(status)),
+            );
+        }
+        if self.force_bottom {
+            self.force_bottom = false;
+            self.scroll.scroll_to_bottom();
+        } else if self.follow {
+            if self.scroll.max_offset().y > gpui::px(1.) && !self.at_bottom_tol(gpui::px(6.)) {
+                // User moved away from the bottom (wheel over Pensou, scrollbar drag, keys):
+                // drop follow instead of yanking them back down.
+                self.follow = false;
+            } else {
+                self.scroll.scroll_to_bottom();
+            }
+        }
+        let p_copy = *p;
+        let tip_latest = self.i18n.t("chat-latest");
+        v_flex().relative().flex_1().min_h_0()
+            .child(div().id("chat").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll)
+                .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| this.chat_scrolled(e.delta.pixel_delta(gpui::px(16.)).y, cx)))
+                .child(col))
+            .when(!self.follow, |d| d.child(
+                h_flex().absolute().bottom(z(10.)).left_0().right_0().justify_center().child(
+                    div()
+                        .id("chat-latest")
+                        .size(z(30.))
+                        .rounded_full()
+                        .bg(p_copy.card)
+                        .border_1()
+                        .border_color(p_copy.border)
+                        .shadow(p_copy.card_shadow())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p_copy.hover).border_color(p_copy.subtle))
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip_latest.clone()).build(window, cx))
+                        .child(icon(ph!("arrow-down"), IC_MD, p_copy.text))
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                ),
+            ))
             .into_any_element()
+    }
+
+    fn card_popover_for(&self, id: i64) -> Option<CardPopover> {
+        let card = self.cards_by_id.get(&id)?;
+        let i = &self.i18n;
+        let lane_label = i.t(&format!("lane-{}", card.lane));
+        let project = std::path::Path::new(&card.project)
+            .file_name()
+            .map_or_else(|| card.project.clone(), |n| n.to_string_lossy().into_owned());
+        let worker = card
+            .session_key
+            .as_ref()
+            .and_then(|k| self.sessions.iter().find(|s| &s.key == k))
+            .or_else(|| self.sessions.iter().find(|s| s.card_id == Some(id) && !s.archived))
+            .map(|w| {
+                let st = if w.connecting {
+                    i.t("worker-starting")
+                } else if w.running {
+                    i.t("worker-working")
+                } else {
+                    i.t("worker-idle")
+                };
+                (w.agent.code().to_string(), st, w.running || w.connecting)
+            });
+        Some(CardPopover {
+            id: card.id,
+            title: card.title.clone(),
+            lane: card.lane.clone(),
+            lane_label,
+            urgent: card.urgent,
+            urgent_label: i.t("card-urgent"),
+            project,
+            note: card.note.clone().filter(|n| !n.trim().is_empty()),
+            spec: (!card.spec.trim().is_empty()).then(|| card.spec.trim().to_string()),
+            branch: card.branch.clone().filter(|b| !b.is_empty()),
+            external_id: card.external_id.clone().filter(|e| !e.is_empty()),
+            worker,
+            click_hint: i.t("card-click-open"),
+        })
+    }
+
+    fn md_view(&self, id: ElementId, text: &str, cx: &mut Context<Self>) -> TextView {
+        let linked = linkify_card_refs(text, &self.cards_by_id);
+        let entity = cx.entity();
+        let entity_tip = entity.clone();
+        TextView::markdown(id, linked)
+            .selectable(true)
+            .link_tooltip(move |url, window, cx| {
+                if let Some(cid) = url.strip_prefix("moe-card://").and_then(|s| s.parse::<i64>().ok())
+                    && let Some(pop) = entity_tip.read(cx).card_popover_for(cid)
+                {
+                    return cx.new(|_| pop).into();
+                }
+                gpui_component::tooltip::Tooltip::new(url.clone()).build(window, cx)
+            })
+            .on_link_click(move |url, _, _, cx| {
+                if let Some(cid) = url.strip_prefix("moe-card://").and_then(|s| s.parse::<i64>().ok()) {
+                    entity.update(cx, |m, cx| m.open_card_ref(cid, cx));
+                } else {
+                    cx.open_url(url);
+                }
+            })
+    }
+
+    fn user_bubble(&self, id: ElementId, text: &str, images: &[Img], p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .max_w(relative(0.85))
+            .min_w_0()
+            .gap(z(8.))
+            .items_end()
+            .when(!images.is_empty(), |d| d.child(h_flex().gap(z(6.)).flex_wrap().justify_end().children(images.iter().map(|im| self.thumb(im, 200., p)))))
+            .when(!text.is_empty(), |d| {
+                d.child(div().max_w_full().min_w_0().px(z(14.)).py(z(10.)).rounded(z(11.))
+                    .border_1().border_color(p.acc.opacity(0.20)).bg(p.sel).text_size(z(14.5)).line_height(z(21.))
+                    .child(self.md_view(id, text, cx)))
+            })
     }
 
     fn thumb(&self, image: &Img, max: f32, p: &Pal) -> AnyElement {
@@ -1416,14 +2000,14 @@ impl Moe {
                             .text_size(z(14.))
                             .text_color(p.subtle)
                             .when(more, |d| d.cursor_pointer().hover(move |st| st.text_color(p.muted)).on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx))))
-                            .child(icon(if kind == "note" { bx!("bolt-circle") } else { bx!("sitemap") }, 14., p.subtle))
+                            .child(icon(if kind == "note" { ph!("lightning") } else { ph!("tree-structure") }, 14., p.subtle))
                             .child(div().min_w_0().truncate().child(label))
-                            .when(more, |d| d.child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 13., p.subtle))),
+                            .when(more, |d| d.child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 13., p.subtle))),
                     )
                     .child(reveal(
                         eid("sysc", k),
                         open && more,
-                        div().ml(z(22.)).pl(z(12.)).border_l_2().border_color(p.line).text_size(z(13.)).line_height(z(19.)).text_color(p.muted).child(TextView::markdown(eid("sysmd", k), text.clone()).selectable(true)),
+                        div().ml(z(22.)).pl(z(12.)).border_l_2().border_color(p.line).text_size(z(13.)).line_height(z(19.)).text_color(p.muted).child(self.md_view(eid("sysmd", k), text, cx)),
                     ))
                     .into_any_element()
             }
@@ -1433,8 +2017,8 @@ impl Moe {
                 let act = |id: &'static str, ic: &'static str, tip: String| {
                     div()
                         .id(eid(id, k))
-                        .size(z(26.))
-                        .rounded(z(6.))
+                        .size(z(22.))
+                        .rounded(z(5.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1448,18 +2032,7 @@ impl Moe {
                     .w_full()
                     .items_end()
                     .gap(z(4.))
-                    .child(
-                        v_flex()
-                            .max_w(relative(0.85))
-                            .min_w_0()
-                            .gap(z(8.))
-                            .items_end()
-                            .when(!images.is_empty(), |d| d.child(h_flex().gap(z(6.)).flex_wrap().justify_end().children(images.iter().map(|im| self.thumb(im, 200., &p)))))
-                            .when(!text.is_empty(), |d| {
-                                // max_w_full: a long message wraps inside the column instead of growing past it.
-                                d.child(div().max_w_full().min_w_0().px(z(16.)).py(z(12.)).rounded(z(14.)).bg(p.fill).text_size(z(15.)).line_height(z(22.)).child(TextView::markdown(eid("umd", k), text.clone()).selectable(true)))
-                            }),
-                    )
+                    .child(self.user_bubble(eid("umd", k), text, images, &p, cx))
                     // Claude's footer under your message, on hover: time, fork, retry, edit, copy.
                     .child(
                         h_flex()
@@ -1469,31 +2042,47 @@ impl Moe {
                             .text_size(z(13.))
                             .text_color(p.subtle)
                             .when_some(ago_text, |d, a| d.child(div().pr(z(6.)).child(i.ta("ago", &[("t", a.into())]))))
-                            .child(act("u-fork", bx!("git-repo-forked"), i.t("u-fork")).on_click(cx.listener(move |this, _, _, cx| this.fork_at(sid, idx, cx))))
-                            .child(act("u-retry", bx!("revision"), i.t("u-retry")).on_click(cx.listener(move |this, _, _, cx| this.retry(sid, idx, cx))))
-                            .child(act("u-edit", bx!("edit"), i.t("u-edit")).on_click(cx.listener(move |this, _, window, cx| this.edit_message(sid, idx, window, cx))))
-                            .child(act("u-copy", bx!("copy"), i.t("u-copy")).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))))),
+                            .child(act("u-fork", ph!("git-fork"), i.t("u-fork")).on_click(cx.listener(move |this, _, _, cx| this.fork_at(sid, idx, cx))))
+                            .child(act("u-retry", ph!("arrow-clockwise"), i.t("u-retry")).on_click(cx.listener(move |this, _, _, cx| this.retry(sid, idx, cx))))
+                            .child(act("u-edit", ph!("pencil-simple"), i.t("u-edit")).on_click(cx.listener(move |this, _, window, cx| this.edit_message(sid, idx, window, cx))))
+                            .child(act("u-copy", ph!("copy-simple"), i.t("u-copy")).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()))))),
                     )
                     .into_any_element()
             }
             Item::Agent { text, images } => {
-                let shown = s.shown(idx, text.len());
-                let streaming = s.running && idx + 1 == s.t.items.len();
+                // Legacy sessions saved duplicate rate-limit / API error text inside Item::Agent: render them with the nice error card too.
+                if images.is_empty()
+                    && let Some(err_msg) = legacy_error_text(text)
+                {
+                    return self.error_card(s, idx, err_msg, &p, cx);
+                }
+                let copy_code = i.t("act-copy-content");
+                let streaming_last = s.running && idx + 1 == s.t.items.len();
+                let segs = self.get_cached_segments(sid, idx).unwrap_or_else(|| Arc::new(moe_core::segments(text)));
                 v_flex()
                     .w_full()
+                    .min_w_0()
                     .gap(z(8.))
-                    .text_size(z(16.))
-                    .line_height(z(25.))
-                    // Prose as Markdown; chart/svg/mermaid fences drawn natively in between.
-                    .children(moe_core::segments(&text[..shown]).into_iter().enumerate().map(|(n, seg)| match seg {
-                        Segment::Text(t) => TextView::markdown(eid("md", k * 64 + n as u64), t).selectable(true).stream_fade(streaming).into_any_element(),
-                        Segment::Chart(c) => chart_view(&c, k * 64 + n as u64, &p),
-                        Segment::Svg(svg) => svg_view(&svg, 420.),
-                        Segment::Mermaid(src) => mermaid_view(&src, &p, cx.theme().mono_font_family.clone()),
+                    .text_size(z(15.))
+                    .line_height(z(22.))
+                    // Keep rich items in the transcript while Markdown arrives in engine chunks.
+                    .children(segs.iter().enumerate().map(|(n, seg)| match seg {
+                        Segment::Text(t) => self.md_view(eid("md", k * 64 + n as u64), t, cx)
+                            .stream_fade(streaming_last)
+                            .code_block_actions({
+                                let copy_code = copy_code.clone();
+                                move |block, _, _| {
+                                    let code = block.code().to_string();
+                                    Button::new("copy-code").ghost().xsmall().icon(Icon::empty().path(ph!("copy-simple")))
+                                        .tooltip(copy_code.clone())
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone())))
+                                }
+                            })
+                            .into_any_element(),
+                        Segment::Chart(c) => chart_view(c, k * 64 + n as u64, &p),
+                        Segment::Svg(svg) => svg_view(svg, 420.),
+                        Segment::Mermaid(src) => mermaid_view(src, &p, cx.theme().mono_font_family.clone()),
                     }))
-                    .when(streaming, |d| {
-                        d.child(div().size(z(7.)).rounded_full().bg(p.text).with_animation(eid("caret", k), Animation::new(Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.2, 0.9)), |el, v| el.opacity(v)))
-                    })
                     .when(!images.is_empty(), |d| d.child(h_flex().gap(z(8.)).flex_wrap().children(images.iter().map(|im| self.thumb(im, 360., &p)))))
                     .into_any_element()
             }
@@ -1514,7 +2103,7 @@ impl Moe {
                     .gap(z(8.))
                     .text_size(z(13.))
                     .text_color(color)
-                    .child(icon(bx!("sitemap"), 14., color))
+                    .child(icon(ph!("tree-structure"), 14., color))
                     .child(div().flex_1().min_w_0().child(decision_text(i, decision)))
                     .when(matches!(decision, Decision::Continue(_)) && !*sent, |d| {
                         d.child(Button::new(eid("orch-send", k)).primary().xsmall().label(i.t("orch-send")).on_click(cx.listener(move |this, _, _, cx| this.send_suggestion(sid, idx, cx))))
@@ -1522,15 +2111,23 @@ impl Moe {
                     .into_any_element()
             }
             Item::Artifact { id, version } => self.artifact_card(s, id, *version, &p, cx),
-            Item::Compact { done: false, .. } => h_flex()
+            Item::Compact { done: false, idle, .. } => h_flex()
                 .gap(z(8.))
                 .text_size(z(15.))
                 .text_color(p.subtle)
                 .child(thinking_glyph(eid("cglyph", k), p.acc))
-                .child(ShimmerText::new(self.i18n.t("compacting")).id(eid("compact-sh", k)).highlight_color(p.text).duration(Duration::from_millis(3000)))
+                .child(ShimmerText::new(self.i18n.t(if *idle { "compacting-idle" } else { "compacting" })).id(eid("compact-sh", k)).highlight_color(p.text).duration(Duration::from_millis(3000)))
                 .into_any_element(),
-            Item::Compact { from, .. } => {
-                let label = if *from > 0 { self.i18n.ta("compacted-from", &[("tokens", tokens_text(*from).into())]) } else { self.i18n.t("compacted") };
+            Item::Compact { from, to, idle, .. } => {
+                let saved = to.and_then(|t| (*from > t).then_some(*from - t));
+                let label = match (*idle, saved, *from) {
+                    (true, Some(s), _) => self.i18n.ta("compacted-idle-saved", &[("tokens", tokens_text(s).into())]),
+                    (true, None, f) if f > 0 => self.i18n.ta("compacted-idle-from", &[("tokens", tokens_text(f).into())]),
+                    (true, None, _) => self.i18n.t("compacted-idle"),
+                    (false, Some(s), _) => self.i18n.ta("compacted-saved", &[("tokens", tokens_text(s).into())]),
+                    (false, None, f) if f > 0 => self.i18n.ta("compacted-from", &[("tokens", tokens_text(f).into())]),
+                    (false, None, _) => self.i18n.t("compacted"),
+                };
                 h_flex()
                     .gap(z(10.))
                     .py(z(4.))
@@ -1546,16 +2143,7 @@ impl Moe {
                 .child(div().text_size(z(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.subtle).child(title.clone()))
                 .child(div().flex_1().h(z(1.)).bg(p.line))
                 .into_any_element(),
-            Item::Error { text } => h_flex()
-                .gap(z(8.))
-                .p(z(10.))
-                .rounded(z(8.))
-                .bg(p.red.opacity(0.08))
-                .text_color(p.red)
-                .text_size(z(14.))
-                .child(icon(bx!("error-circle"), 16., p.red))
-                .child(div().flex_1().min_w_0().child(text.clone()))
-                .into_any_element(),
+            Item::Error { text } => self.error_card(s, idx, text, &p, cx),
             Item::TurnEnd { secs, stop } => {
                 let plan = s.t.items[..idx].iter().rev().take_while(|x| !matches!(x, Item::User { .. })).find_map(|x| if let Item::Plan(p) = x { Some(p) } else { None });
                 h_flex()
@@ -1573,54 +2161,180 @@ impl Moe {
         }
     }
 
-    /// Antigravity's lifecycle: streaming → "Thinking…" with light sweeping over it and the
-    /// text open (capped, scrolling); done → a "Thought" row, open if the setting says so.
-    fn thought(&self, s: &Session, idx: usize, text: &str, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+    /// Styled, deduplicated error callout (rate limits, connection failures, turn errors).
+    fn error_card(&self, s: &Session, idx: usize, text: &str, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let (sid, k, p) = (s.id, key(s.id, idx), *p);
-        let streaming = s.running && idx + 1 == s.t.items.len();
-        let expanded = self.thinking_expanded || self.view_mode != TranscriptView::Normal;
-        let one_line = text.trim().lines().count() <= 1 && text.trim().matches(". ").count() == 0;
-        // Open by default while streaming (or when the view says so); a click always flips it.
-        let open = !one_line && ((streaming || expanded) ^ self.open.contains(&(sid, idx)));
-        // Claude shows the thought itself as a gray line: while streaming its latest sentence
-        // (shimmering), afterwards its first one.
-        let line = |t: &str, last: bool| {
-            let mut parts = t.split(['\n', '.']).map(str::trim).filter(|x| x.len() > 3);
-            let x = if last { parts.next_back() } else { parts.next() };
-            x.map_or_else(|| i.t("thought"), str::to_string)
-        };
-        let label: AnyElement = if streaming {
-            ShimmerText::new(line(text, true)).id(eid("think-sh", k)).highlight_color(p.text).duration(Duration::from_millis(3000)).into_any_element()
+        let lower = text.to_lowercase();
+        let is_limit = lower.contains("limit") || lower.contains("credits") || lower.contains("quota") || lower.contains("rate");
+        let is_conn = lower.contains("exited") || lower.contains("connect") || lower.contains("timed out") || lower.contains("network");
+        let (headline, tone, ic) = if is_limit {
+            (i.t("err-rate-limit"), p.amber, ph!("clock"))
+        } else if is_conn {
+            (i.t("err-connection"), p.red, ph!("warning-circle"))
         } else {
-            div().min_w_0().truncate().child(line(text, false)).into_any_element()
+            (i.t("err-generic"), p.red, ph!("warning-circle"))
         };
-        v_flex()
+        let parts: Vec<&str> = text.split(" · ").map(str::trim).filter(|s| !s.is_empty()).collect();
+        let (main_msg, meta) = match parts.split_first() {
+            Some((first, rest)) if !rest.is_empty() => ((*first).to_string(), rest.iter().map(|x| (*x).to_string()).collect::<Vec<_>>()),
+            _ => (text.trim().to_string(), vec![]),
+        };
+        let retry_idx = (!s.running).then(|| {
+            s.t.items[..idx].iter().rposition(|it| matches!(it, Item::User { system: None, .. }))
+        }).flatten();
+        let copy_str = text.trim().to_string();
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap(z(12.))
+            .px(z(14.))
+            .py(z(12.))
+            .rounded(z(12.))
+            .border_1()
+            .border_color(tone.opacity(0.32))
+            .bg(tone.opacity(if p.dark { 0.09 } else { 0.06 }))
             .child(
-                h_flex()
-                    .id(eid("th", k))
-                    .gap(z(6.))
+                div()
+                    .size(z(28.))
+                    .flex_none()
+                    .rounded(z(8.))
+                    .bg(tone.opacity(0.16))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(ic, IC_SM, tone)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
                     .min_w_0()
-                    .text_size(z(15.))
-                    .text_color(p.subtle)
-                    .child(label)
-                    // One line (or nothing, e.g. thinking the agent did not send) has no more to show.
-                    .when(!one_line, |d| {
-                        d.cursor_pointer()
-                            .hover(move |st| st.text_color(p.muted))
-                            .child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx)))
+                    .gap(z(5.))
+                    .child(div().text_size(z(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(tone).child(headline))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(z(14.))
+                            .line_height(z(20.))
+                            .text_color(p.text)
+                            .child(TextView::markdown(eid("errmsg", k), main_msg).selectable(true)),
+                    )
+                    .when(!meta.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .pt(z(2.))
+                                .gap(z(6.))
+                                .flex_wrap()
+                                .children(meta.into_iter().map(|tag| {
+                                    div()
+                                        .px(z(8.))
+                                        .py(z(2.))
+                                        .rounded(z(6.))
+                                        .bg(tone.opacity(0.13))
+                                        .text_size(z(12.))
+                                        .text_color(p.muted)
+                                        .child(tag)
+                                })),
+                        )
                     }),
             )
             .child(
-                // Trimmed: thinking ends with blank lines that would pad the block.
-                reveal(eid("thc", k), open, div().id(eid("thb", k)).mt(z(6.)).pl(z(12.)).border_l_2().border_color(p.line).text_size(z(14.)).line_height(z(20.)).text_color(p.muted).child(TextView::markdown(eid("thmd", k), text.trim().to_string()).selectable(true).stream_fade(streaming))),
+                h_flex()
+                    .flex_none()
+                    .gap(z(2.))
+                    .when_some(retry_idx, |d, uidx| {
+                        d.child(
+                            cds_icon_btn(eid("err-retry", k), ph!("arrow-clockwise"), IC_SM, false, true, i.t("u-retry"), p)
+                                .size(z(24.))
+                                .on_click(cx.listener(move |this, _, _, cx| this.retry(sid, uidx, cx))),
+                        )
+                    })
+                    .child(
+                        cds_icon_btn(eid("err-copy", k), ph!("copy-simple"), IC_SM, false, true, i.t("u-copy"), p)
+                            .size(z(24.))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_str.clone()));
+                            })),
+                    ),
             )
             .into_any_element()
     }
 
-    /// One "Worked for Ns · N steps ›" row for items `from..to` (tools, answered permissions).
-    /// Live while the turn runs: the label is the current step, shimmering.
+    /// Thought disclosure: hidden when empty & settled (cleans up legacy empty thoughts),
+    /// shimmering live while streaming, and always expandable with selectable Markdown body.
+    fn thought(&self, s: &Session, idx: usize, text: &str, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        let i = &self.i18n;
+        let (sid, k, p) = (s.id, key(s.id, idx), *p);
+        let trimmed = text.trim();
+        let streaming = s.running && idx + 1 == s.t.items.len();
+        if trimmed.is_empty() && !streaming {
+            return div().into_any_element();
+        }
+        let expanded = self.thinking_expanded || self.view_mode != TranscriptView::Normal;
+        let open = !trimmed.is_empty() && ((streaming || expanded) ^ self.open.contains(&(sid, idx)));
+        let preview = |t: &str, last: bool| {
+            let mut parts = t.split('\n').map(str::trim).filter(|x| !x.is_empty());
+            let x = if last { parts.next_back() } else { parts.next() };
+            x.map_or_else(|| i.t(if last { "thinking" } else { "thought" }), str::to_string)
+        };
+        let label: AnyElement = if streaming {
+            div()
+                .min_w_0()
+                .truncate()
+                .child(ShimmerText::new(preview(trimmed, true)).id(eid("think-sh", k)).highlight_color(p.text).duration(Duration::from_millis(3000)))
+                .into_any_element()
+        } else if open {
+            div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(i.t("thought")).into_any_element()
+        } else {
+            h_flex()
+                .min_w_0()
+                .gap(z(6.))
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(p.muted).child(i.t("thought")))
+                .child(div().min_w_0().truncate().text_color(p.subtle).child(preview(trimmed, false)))
+                .into_any_element()
+        };
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .id(eid("th", k))
+                    .gap(z(6.))
+                    .py(z(2.))
+                    .min_w_0()
+                    .text_size(z(14.))
+                    .line_height(z(20.))
+                    .text_color(p.subtle)
+                    .child(label)
+                    .when(!trimmed.is_empty(), |d| {
+                        d.cursor_pointer()
+                            .hover(move |st| st.text_color(p.text))
+                            .child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, IC_SM, p.subtle))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx)))
+                    }),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .id(eid("thb", k))
+                        .mt(z(4.))
+                        .ml(z(4.))
+                        .pl(z(12.))
+                        .max_h(z(260.))
+                        .overflow_y_scroll()
+                        .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| this.chat_scrolled(e.delta.pixel_delta(gpui::px(16.)).y, cx)))
+                        .border_l_2()
+                        .border_color(p.line)
+                        .text_size(z(13.5))
+                        .line_height(z(20.))
+                        .text_color(p.muted)
+                        .child(self.md_view(eid("thmd", k), trimmed, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A disclosure for consecutive tool calls. The live group shows its current step.
     fn steps(&self, s: &Session, from: usize, to: usize, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let (sid, k, p) = (s.id, key(s.id, from), *p);
@@ -1630,33 +2344,23 @@ impl Moe {
         let ended = s.t.items[to..].iter().take_while(|x| !matches!(x, Item::User { .. })).find_map(|x| if let Item::TurnEnd { secs, .. } = x { Some(*secs) } else { None });
         // Only the newest group is live; earlier ones in a running turn are settled.
         let live = ended.is_none() && s.running && to == s.t.items.len();
-        let failed = tools.iter().any(|t| t.status == ToolStatus::Failed);
-        let open = self.open.contains(&(sid, from)) ^ (failed || self.view_mode == TranscriptView::Verbose);
+        // Groups share the first row's transcript index, but disclosure states are independent.
+        let group = usize::MAX - 4 - from;
+        let open = self.open.contains(&(sid, group)) ^ (self.view_mode == TranscriptView::Verbose);
         let base = format!("{}/", s.cwd.display());
         // Claude: live → the current step, shimmering; settled → a summary of what was done
-        // ("Ran 4 commands, read icon.png, Used backboard"). Time only past a minute.
+        // ("Ran 4 commands, read 2 files, used backboard"). Time only past a minute.
         let label: AnyElement = if live {
-            let current = tools.last().map(|t| tool_text(i, t, &base)).unwrap_or_default();
+            let current = tools.last().map(|t| tool_label(i, t, &base, &p, &eid("steps-sh", k)));
             let secs = s.turn_started.map_or(0, |t| t.elapsed().as_secs());
             h_flex()
                 .gap(z(6.))
                 .min_w_0()
-                .child(div().min_w_0().truncate().child(ShimmerText::new(current).id(eid("steps-sh", k)).highlight_color(p.text).duration(Duration::from_millis(3000))))
+                .children(current)
                 .when(secs >= 60, |d| d.child(div().text_color(p.subtle).child(secs_text(secs))))
                 .into_any_element()
-        } else if let ([t], None | Some(0..60)) = (tools.as_slice(), ended) {
-            // One read or edit: "Leu icon.png" with the verb quiet and the file in full ink.
-            match t.kind.as_str() {
-                "read" | "edit" => {
-                    let file = t.title.replace(&base, "");
-                    let file = file.split_once(' ').map_or(file.as_str(), |(_, r)| r).to_string();
-                    let verb = i.t(if t.kind == "read" { "verb-read" } else { "verb-edited" });
-                    h_flex().gap(z(5.)).min_w_0().child(div().text_color(p.subtle).child(verb)).child(div().min_w_0().truncate().text_color(p.text).child(file)).into_any_element()
-                }
-                _ => div().min_w_0().truncate().child(tool_text(i, t, &base)).into_any_element(),
-            }
         } else {
-            let mut text = steps_summary(i, &tools, &base);
+            let mut text = steps_summary(i, &tools);
             if let Some(secs) = ended.filter(|s| *s >= 60) {
                 text = format!("{text} · {}", secs_text(secs));
             }
@@ -1665,52 +2369,44 @@ impl Moe {
         let header = h_flex()
             .id(eid("steps", k))
             .gap(z(6.))
+            .rounded(z(5.))
+            .py(z(2.))
             .cursor_pointer()
-            .text_size(z(15.))
-            .line_height(z(21.))
+            .text_size(z(14.))
+            .line_height(z(20.))
             .text_color(if open { p.text } else { p.muted })
-            .hover(move |st| st.text_color(p.text))
-            .when(failed, |d| d.child(icon(bx!("error"), 14., p.red)))
+            .hover(move |st| st.bg(p.hover).text_color(p.text))
             .child(label)
-            .child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, from, cx)));
-        let mut list = v_flex().pt(z(3.)).gap(z(2.));
+            .child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 14., p.subtle))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, group, cx)));
+        let mut list = v_flex().pt(z(4.)).pl(z(10.)).gap(z(2.)).border_l_1().border_color(p.line);
         if open {
             for (n, it) in items.iter().enumerate() {
-                list = list.child(match it {
-                    Item::Tool(t) => self.tool(s, from + n, t, &p, cx),
-                    Item::Permission(perm) if self.view_mode == TranscriptView::Verbose => self.permission(sid, from + n, perm, &p, cx),
-                    _ => div().into_any_element(),
-                });
+                if let Item::Tool(t) = it {
+                    list = list.child(self.tool(s, from + n, t, &p, cx));
+                }
             }
         }
         v_flex().w_full().child(header).child(reveal(eid("stepsc", key(sid, from)), open, list)).into_any_element()
     }
 
+    /// One step like Claude Code's: no icon, the label shimmering while it runs, "Failed" in red
+    /// when it failed; open, it shows Input and Output.
     fn tool(&self, s: &Session, idx: usize, t: &Tool, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let (sid, k, p) = (s.id, key(s.id, idx), *p);
         let base = format!("{}/", s.cwd.display());
         let rel = |x: &str| x.replace(&base, "");
-        let default_open = t.status == ToolStatus::Failed;
-        let open = self.open.contains(&(sid, idx)) ^ default_open;
+        let open = self.open.contains(&(sid, idx));
         let mono = cx.theme().mono_font_family.clone();
-        let status: AnyElement = match t.status {
-            ToolStatus::Pending | ToolStatus::Running => ispinner(eid("tool-sp", k), 14., p.muted).into_any_element(),
-            ToolStatus::Done => icon(bx!("check"), 14., p.green)
-                .with_animation(eid("check", k), Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()), |el, v| el.opacity(v))
-                .into_any_element(),
-            ToolStatus::Failed => icon(bx!("error"), 14., p.red).into_any_element(),
-        };
+        let live = matches!(t.status, ToolStatus::Pending | ToolStatus::Running);
         let (rem, add) = t.diffs.iter().map(Diff::stats).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        // Claude says "finished" only for commands.
-        let suffix = match t.status {
-            // An MCP row already says it ("Failed to use …").
-            _ if t.server.is_some() => String::new(),
-            ToolStatus::Done if t.kind == "execute" => i.t("tool-done"),
-            ToolStatus::Failed => i.t("tool-failed"),
-            _ => String::new(),
-        };
+        let label = tool_label(i, t, &base, &p, &eid("tool-sh", k));
+        // A running subagent: "<latest tool> · <count>", the name cut at 24 characters like Claude's.
+        let activity = t.activity.as_ref().filter(|_| live).map(|(name, n)| {
+            let name = if name.chars().count() > 24 { name.chars().take(23).collect::<String>() + "…" } else { name.clone() };
+            format!("{name} · {n}")
+        });
         let header = h_flex()
             .id(eid("tool", k))
             .gap(z(8.))
@@ -1720,47 +2416,50 @@ impl Moe {
             .line_height(z(20.))
             .text_color(p.muted)
             .hover(move |st| st.text_color(p.text))
-            .child(status)
-            .child(div().min_w_0().truncate().child(format!("{} {suffix}", tool_text(i, t, &base))))
+            .child(label)
+            .when(t.status == ToolStatus::Failed, |d| d.child(div().flex_none().text_color(p.red).child(i.t("tool-failed"))))
+            .when_some(activity, |d, a| d.child(div().flex_none().text_color(p.subtle).child(a)))
             .when(add + rem > 0, |d| {
                 d.child(h_flex().gap(z(4.)).text_size(z(12.)).font_family(mono.clone()).child(div().text_color(p.green).child(format!("+{add}"))).child(div().text_color(p.red).child(format!("−{rem}"))))
             })
-            .child(icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 14., p.subtle))
+            .child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 14., p.subtle))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx)));
+        if !open {
+            return v_flex().w_full().child(header).into_any_element();
+        }
         let folder = format!("~/…/{} $", s.folder());
         let out_tail: String = {
             let lines: Vec<&str> = t.output.lines().collect();
             let from = lines.len().saturating_sub(400);
             lines[from..].join("\n")
         };
-        let has_body = t.command.is_some() || !t.output.is_empty() || !t.diffs.is_empty() || !t.images.is_empty();
-        // Claude's command card: 8 px radius, 12×8 header, output on an ink-5% block.
+        let heading = |key: &str| div().text_size(z(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(i.t(key));
+        let card = || v_flex().w_full().min_w_0().rounded(z(8.)).border_1().border_color(p.border).overflow_hidden().font_family(mono.clone()).text_size(z(13.)).line_height(z(19.));
+        let has_output = !out_tail.is_empty() || !t.diffs.is_empty() || !t.images.is_empty();
+        // Claude's result: "Input" (max-h-40) only when there is one, then "Output" (max-h 400 px).
         let body = v_flex()
             .w_full()
             .min_w_0()
-            .mt(z(8.))
-            .rounded(z(8.))
-            .border_1()
-            .border_color(p.border)
-            .overflow_hidden()
-            .font_family(mono)
-            .text_size(z(13.))
-            .line_height(z(19.))
+            .mt(z(6.))
+            .gap(z(6.))
             .when_some(t.command.clone(), |d, c| {
-                d.child(h_flex().gap(z(8.)).px(z(12.)).py(z(8.)).border_b_1().border_color(p.line).child(div().flex_none().text_color(p.subtle).child(folder)).child(div().min_w_0().child(c)))
+                d.child(heading("tool-input"))
+                    .child(card().child(h_flex().id(eid("in", k)).max_h(z(160.)).overflow_y_scroll().items_start().gap(z(8.)).px(z(12.)).py(z(8.)).child(div().flex_none().text_color(p.subtle).child(folder)).child(div().min_w_0().child(c))))
             })
+            .child(heading("tool-output"))
+            .when(!has_output, |d| d.child(div().text_size(z(13.)).text_color(p.subtle).child(i.t(if live { "tool-waiting" } else { "tool-no-output" }))))
             .when(!out_tail.is_empty() && t.diffs.is_empty(), |d| {
-                // Selectable, like Claude's output block (scrolls past 200px).
-                d.child(div().id(eid("out", k)).max_h(z(200.)).overflow_y_scroll().px(z(12.)).py(z(10.)).bg(p.code_bg).text_color(p.muted).child(TextView::markdown(eid("outmd", k), format!("```text\n{out_tail}\n```")).selectable(true)))
+                let output = out_tail.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                let mut block = gpui::StyleRefinement::default().rounded(z(8.)).max_h(z(400.));
+                block.overflow.y = Some(gpui::Overflow::Scroll);
+                d.child(TextView::html(eid("out", k), format!("<pre>{output}</pre>"))
+                    .style(TextViewStyle::default().code_block(block)).selectable(true))
             })
-            .children(t.diffs.iter().map(|df| diff_view(df, rel(&df.path), &p)))
-            .when(!t.images.is_empty(), |d| d.child(h_flex().p(z(10.)).gap(z(8.)).flex_wrap().children(t.images.iter().map(|im| self.thumb(im, 320., &p)))));
-        v_flex()
-            .w_full()
-            .child(header)
-            // Indent through a wrapper: a margin on a full-width card would push it past the column.
-            .when(has_body, |d| d.child(reveal(eid("toolc", k), open, div().w_full().min_w_0().pl(z(22.)).child(body))))
-            .into_any_element()
+            .when(!t.diffs.is_empty() || !t.images.is_empty(), |d| {
+                d.child(card().children(t.diffs.iter().map(|df| diff_view(df, rel(&df.path), &p)))
+                    .when(!t.images.is_empty(), |d| d.child(h_flex().p(z(10.)).gap(z(8.)).flex_wrap().children(t.images.iter().map(|im| self.thumb(im, 320., &p))))))
+            });
+        v_flex().w_full().child(header).child(body).into_any_element()
     }
 
     /// The plan card with a progress ring like Antigravity's, steps like Claude's task list.
@@ -1782,7 +2481,7 @@ impl Moe {
                     .gap(z(8.))
                     .text_size(z(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(icon(bx!("list-check"), 15., p.muted))
+                    .child(icon(ph!("list-checks"), 15., p.muted))
                     .child(i.t("plan"))
                     .child(div().flex_1())
                     .child(div().text_color(p.subtle).font_weight(FontWeight::NORMAL).child(i.ta("steps", &[("done", done.into()), ("total", steps.len().into())]))),
@@ -1796,7 +2495,7 @@ impl Moe {
             )
             .children(steps.iter().enumerate().map(|(n, st)| {
                 let marker: AnyElement = match st.status {
-                    StepStatus::Done => icon(bx!("check-circle"), 15., p.green).into_any_element(),
+                    StepStatus::Done => icon(ph!("check-circle"), 15., p.green).into_any_element(),
                     StepStatus::Running => ispinner(eid("stepsp", k * 100 + n as u64), 15., p.muted).into_any_element(),
                     StepStatus::Pending => div().size(z(13.)).m(z(1.)).rounded_full().border_1().border_color(p.subtle).into_any_element(),
                 };
@@ -1825,7 +2524,7 @@ impl Moe {
                 .gap(z(8.))
                 .text_size(z(13.))
                 .text_color(p.subtle)
-                .child(icon(bx!("shield-quarter"), 13., p.subtle))
+                .child(icon(ph!("shield"), 13., p.subtle))
                 .child(div().min_w_0().truncate().child(format!("{a} · {}", one_line(&perm.title.replace(&base, "")))))
                 .into_any_element();
         }
@@ -1840,7 +2539,7 @@ impl Moe {
                 h_flex()
                     .gap(z(8.))
                     .text_size(z(14.))
-                    .child(icon(bx!("shield-quarter"), 16., p.amber))
+                    .child(icon(ph!("shield"), 16., p.amber))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(i.t("permission")))
                     .child(div().min_w_0().truncate().text_color(p.muted).child(one_line(&perm.title.replace(&base, "")))),
             )
@@ -1873,7 +2572,7 @@ impl Moe {
                 .gap(z(8.))
                 .text_size(z(13.))
                 .text_color(p.subtle)
-                .child(icon(bx!("chat"), 13., p.subtle))
+                .child(icon(ph!("chat-circle"), 13., p.subtle))
                 .child(div().min_w_0().truncate().child(a.clone()))
                 .into_any_element();
         }
@@ -1890,7 +2589,7 @@ impl Moe {
             let d = if multi { d.rounded(z(4.)) } else { d.rounded_full() };
             match (on, multi) {
                 (false, _) => d.border_color(p.subtle),
-                (true, true) => d.border_color(p.acc).bg(p.acc).child(icon(bx!("check"), 12., gpui::white())),
+                (true, true) => d.border_color(p.acc).bg(p.acc).child(icon(ph!("check"), 12., gpui::white())),
                 (true, false) => d.border_color(p.acc).child(div().size(z(8.)).rounded_full().bg(p.acc)),
             }
         };
@@ -1931,9 +2630,9 @@ impl Moe {
                 .gap(z(4.))
                 .text_size(z(12.))
                 .text_color(p.muted)
-                .child(caret("askprev", bx!("chevron-left"), page.saturating_sub(1), page == 0, i.t("ask-prev-q")))
+                .child(caret("askprev", ph!("caret-left"), page.saturating_sub(1), page == 0, i.t("ask-prev-q")))
                 .child(i.ta("ask-of", &[("position", (page + 1).into()), ("count", total.into())]))
-                .child(caret("asknext", bx!("chevron-right"), page + 1, last, i.t("ask-next-q")))
+                .child(caret("asknext", ph!("caret-right"), page + 1, last, i.t("ask-next-q")))
         });
         v_flex()
             .id(eid("askcard", k))
@@ -1978,7 +2677,7 @@ impl Moe {
                     .child(div().flex_1().min_w_0().text_size(z(14.)).text_color(p.text).child(x.question.clone()))
                     .children(pager)
                     .when_some(dismiss, |d, o| {
-                        d.child(Button::new(eid("askx", k)).ghost().xsmall().icon(Icon::empty().path(bx!("x"))).tooltip(i.t("ask-dismiss")).on_click(cx.listener(move |this, _, _, cx| this.answer_permission(sid, idx, o, cx))))
+                        d.child(Button::new(eid("askx", k)).ghost().xsmall().icon(Icon::empty().path(ph!("x"))).tooltip(i.t("ask-dismiss")).on_click(cx.listener(move |this, _, _, cx| this.answer_permission(sid, idx, o, cx))))
                     }),
             )
             .children(rows)
@@ -2008,19 +2707,23 @@ impl Moe {
         let i = &self.i18n;
         let p = *p;
         let (sid, id2) = (s.id, id.to_string());
-        let open = self.artifact_open.as_ref().is_some_and(|(o, oid, _)| *o == sid && oid == id);
+        let open = self.layout_of(sid).is_some_and(|layout| {
+            layout.shows(crate::tiles::Pane::Artifact)
+                && self.selected_artifact(s).is_some_and(|a| a.id == id && a.version == version)
+        });
         h_flex()
             .id(SharedString::from(format!("art-{sid}-{id}-{version}")))
-            .w(z(360.))
-            .p(z(12.))
-            .gap(z(12.))
-            .rounded(z(12.))
+            .w(z(332.))
+            .max_w_full()
+            .p(z(10.))
+            .gap(z(10.))
+            .rounded(z(8.))
             .border_1()
             .border_color(if open { p.acc } else { p.border })
             .bg(p.card)
             .cursor_pointer()
             .hover(move |st| st.border_color(p.subtle))
-            .child(div().size(z(36.)).flex_none().rounded(z(8.)).bg(p.fill).flex().items_center().justify_center().child(icon(artifact_icon(&a.kind), 18., p.muted)))
+            .child(div().size(z(31.)).flex_none().rounded(z(6.)).bg(p.sel).flex().items_center().justify_center().child(icon(artifact_icon(&a.kind), 16., p.acc)))
             .child(
                 v_flex()
                     .min_w_0()
@@ -2029,19 +2732,25 @@ impl Moe {
                     .child(div().text_size(z(13.)).text_color(p.subtle).child(format!("{} · v{}", i.t(&format!("art-{}", a.kind)), a.version))),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.artifact_open = Some((sid, id2.clone(), Some(version)));
-                this.inspector_open = true;
-                cx.notify();
+                this.show_artifact(sid, id2.clone(), Some(version), cx);
             }))
             .into_any_element()
     }
 
-    /// The open artifact, in place of the Overview.
-    fn artifact_panel(&self, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (sid, id, version) = self.artifact_open.clone()?;
+    fn selected_artifact<'a>(&self, session: &'a Session) -> Option<&'a Artifact> {
+        self.layout_of(session.id).and_then(|l| l.artifact.as_ref())
+            .and_then(|(id, v)| session.t.artifact(id, *v))
+            .or_else(|| session.t.artifacts.last())
+    }
+
+    /// The session artifact inside the same resizable dock as the other panes.
+    pub(crate) fn artifact_panel(&self, sid: u64, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.sessions.iter().find(|s| s.id == sid)?;
-        let a = s.t.artifact(&id, version)?.clone();
-        let versions: Vec<u32> = s.t.artifacts.iter().filter(|x| x.id == id).map(|x| x.version).collect();
+        let a = self.selected_artifact(s)?;
+        let versions: Vec<u32> = s.t.artifacts.iter().filter(|x| x.id == a.id).map(|x| x.version).collect();
+        let mut seen = std::collections::HashSet::new();
+        let artifacts: Vec<_> = s.t.artifacts.iter().rev().filter(|x| seen.insert(&x.id))
+            .map(|x| (x.id.clone(), x.title.clone(), x.id == a.id)).collect();
         let i = &self.i18n;
         let p = *p;
         let mono = cx.theme().mono_font_family.clone();
@@ -2062,53 +2771,57 @@ impl Moe {
         };
         let (cid, copy_text) = (a.id.clone(), a.content.clone());
         let html = (a.kind == "html" || a.kind == "svg").then(|| (a.content.clone(), a.kind.clone()));
+        let active_version = a.version;
+        let artifact_entity = cx.entity();
+        let version_entity = artifact_entity.clone();
         Some(
             v_flex()
-                .w(z(ARTIFACT_W))
-                .h_full()
-                .flex_none()
-                .bg(p.content)
-                .border_l_1()
-                .border_color(p.line)
+                .size_full()
+                .min_w_0()
+                .min_h_0()
                 .child(
                     h_flex()
-                        .h(z(48.))
-                        .px(z(16.))
-                        .gap(z(8.))
+                        .h(z(35.))
+                        .flex_none()
+                        .px(z(10.))
+                        .gap(z(6.))
                         .border_b_1()
                         .border_color(p.line)
-                        .child(icon(artifact_icon(&a.kind), 16., p.muted))
-                        .child(div().flex_1().min_w_0().truncate().text_size(z(15.)).font_weight(FontWeight::MEDIUM).child(a.title.clone()))
-                        .children(versions.into_iter().map(|v| {
-                            let on = v == a.version;
-                            let cid = cid.clone();
-                            div()
-                                .id(SharedString::from(format!("ver-{v}")))
-                                .px(z(6.))
-                                .rounded(z(6.))
-                                .text_size(z(12.))
-                                .cursor_pointer()
-                                .when(on, |d| d.bg(p.sel))
-                                .text_color(if on { p.text } else { p.subtle })
-                                .child(format!("v{v}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.artifact_open = Some((sid, cid.clone(), Some(v)));
-                                    cx.notify();
-                                }))
-                        }))
+                        .child(div().flex_1().min_w_0().truncate().text_size(z(14.)).font_weight(FontWeight::MEDIUM).child(a.title.clone()))
+                        .when(artifacts.len() > 1, |d| d.child(
+                            Button::new("art-switch").ghost().xsmall().icon(Icon::empty().path(ph!("caret-down")))
+                                .tooltip(i.t("art-switch"))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (id, title, checked) in &artifacts {
+                                        let (e, id) = (artifact_entity.clone(), id.clone());
+                                        menu = menu.item(PopupMenuItem::new(title.clone()).checked(*checked).on_click(move |_, _, cx| {
+                                            e.update(cx, |m, cx| m.show_artifact(sid, id.clone(), None, cx));
+                                        }));
+                                    }
+                                    menu
+                                }),
+                        ))
+                        .when(versions.len() > 1, |d| d.child(
+                            Button::new("art-versions").ghost().xsmall().label(format!("v{active_version}"))
+                                .tooltip(i.t("art-versions"))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for &v in versions.iter().rev() {
+                                        let (e, id) = (version_entity.clone(), cid.clone());
+                                        menu = menu.item(PopupMenuItem::new(format!("v{v}")).checked(v == active_version).on_click(move |_, _, cx| {
+                                            e.update(cx, |m, cx| m.show_artifact(sid, id.clone(), Some(v), cx));
+                                        }));
+                                    }
+                                    menu
+                                }),
+                        ))
                         .when_some(html, |d, (content, kind)| {
-                            d.child(Button::new("art-browser").ghost().small().icon(Icon::empty().path(bx!("globe"))).tooltip(i.t("art-open-browser")).on_click(move |_, _, _| open_in_browser(&content, &kind)))
+                            d.child(Button::new("art-browser").ghost().xsmall().icon(Icon::empty().path(ph!("globe-simple"))).tooltip(i.t("art-open-browser")).on_click(move |_, _, _| open_in_browser(&content, &kind)))
                         })
-                        .child(Button::new("art-copy").ghost().small().icon(Icon::empty().path(bx!("copy"))).tooltip(i.t("act-copy-content")).on_click(cx.listener(move |_, _, _, cx| {
+                        .child(Button::new("art-copy").ghost().xsmall().icon(Icon::empty().path(ph!("copy-simple"))).tooltip(i.t("act-copy-content")).on_click(move |_, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-                        })))
-                        .child(Button::new("art-close").ghost().small().icon(Icon::empty().path(bx!("x"))).on_click(cx.listener(|this, _, _, cx| {
-                            this.artifact_open = None;
-                            cx.notify();
-                        }))),
+                        })),
                 )
-                .child(div().id("art-body").flex_1().min_h_0().overflow_y_scroll().p(z(20.)).text_size(z(15.)).child(body))
-                .with_animation(SharedString::from(format!("art-in-{sid}-{id}")), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, v| el.opacity(v))
+                .child(div().id("art-body").flex_1().min_h_0().overflow_y_scroll().p(z(16.)).text_size(z(14.)).child(body))
                 .into_any_element(),
         )
     }
@@ -2118,18 +2831,18 @@ impl Moe {
     /// Bands plugins drew (chips, buttons, metrics, notice), above the composer.
     /// The agent's plugin band, drawn from the tree Claude Code's engine renders for
     /// Claude Desktop (Box / Text / Button / Svg); presses go back by handle.
-    fn agent_band(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
-        let Some(tree) = self.cur().and_then(|s| s.t.above_prompt.clone()) else { return div().into_any_element() };
+    fn agent_band(&self, p: &Pal, gutter: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let Some(tree) = self.cur().and_then(|s| s.t.above_prompt.as_ref()) else { return div().into_any_element() };
         let mut n = 0;
-        let Some(body) = self.ui_node(&tree, &mut n, p, cx) else { return div().into_any_element() };
+        let Some(body) = self.ui_node(tree, &mut n, p, cx) else { return div().into_any_element() };
         div()
             .w_full()
-            .max_w(z(COLUMN + 2. * GUTTER))
+            .max_w(z(COLUMN) + gutter * 2.)
             .mx_auto()
-            .px(z(GUTTER))
+            .px(gutter)
             .pb(z(6.))
             // Desktop: body 0.875rem, at most 11 lines + 40px tall, scrolling past that.
-            .child(div().id("agent-band").rounded(z(14.)).bg(p.fill).px(z(10.)).py(z(10.)).max_h(z(11. * 20. + 40.)).overflow_y_scroll().text_size(z(14.)).text_color(p.text).child(body))
+            .child(div().id("agent-band").w_full().min_w_0().rounded(z(10.)).border_1().border_color(p.line).bg(p.fill).px(z(12.)).py(z(8.)).max_h(z(11. * 20. + 40.)).overflow_y_scroll().text_size(z(14.)).line_height(z(20.)).text_color(p.text).child(body))
             .into_any_element()
     }
 
@@ -2140,7 +2853,7 @@ impl Moe {
     /// into a ⋯ menu and the first word run becomes the title line above text-secondary copy.
     fn ui_note(&self, node: &serde_json::Value, n: &mut u64, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
         use serde_json::Value;
-        let (column, copy, btns) = note_split(node)?;
+        let (copy, btns) = note_split(node)?;
         let keeps = btns.iter().any(|b| b["press"]["plugin"].as_str().is_some_and(|s| s.contains("you-should-know")));
         let dismiss = btns.iter().find(|b| b["props"]["role"] == "dismiss");
         let (more, acts): (Vec<&Value>, Vec<&Value>) = btns.iter().filter(|b| b["props"]["role"] != "dismiss").partition(|b| keeps && b["props"]["dimColor"] == true);
@@ -2151,7 +2864,7 @@ impl Moe {
             *n += 1;
             let entity = cx.entity();
             let items: Vec<(String, String, u64)> = more.iter().filter_map(|b| Some((ui_text(b), b["press"]["plugin"].as_str()?.to_string(), b["press"]["handle"].as_u64()?))).collect();
-            actions = actions.child(Button::new(eid("agent-more", *n)).ghost().xsmall().icon(Icon::empty().path(bx!("dots-horizontal-rounded"))).tooltip(self.i18n.t("band-more")).dropdown_menu(move |mut menu, _, _| {
+            actions = actions.child(Button::new(eid("agent-more", *n)).ghost().xsmall().icon(Icon::empty().path(ph!("dots-three"))).tooltip(self.i18n.t("band-more")).dropdown_menu(move |mut menu, _, _| {
                 for (label, plugin, h) in &items {
                     let (e, plugin, h) = (entity.clone(), plugin.clone(), *h);
                     menu = menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| e.read(cx).agent_ui_press(&plugin, h)));
@@ -2160,22 +2873,18 @@ impl Moe {
             }));
         }
 
-        let titled = (keeps && column).then(|| note_title(copy[0])).flatten();
-
-        let inner = if column {
-            let mut body = v_flex().flex_1().min_w_0().gap(gap);
-            let from = if let Some((title, rest)) = &titled {
-                let line = div().w_full().min_w_0().text_color(p.muted).child(ui_paragraph(&[rest], p));
-                body = body.child(div().whitespace_nowrap().text_color(p.text).child(title.clone())).child(line);
-                1
-            } else {
-                0
-            };
-            body.children(copy[from..].iter().map(|c| ui_paragraph(&[c], p))).child(actions).into_any_element()
+        let titled = keeps.then(|| note_title(copy[0])).flatten();
+        let mut inner = v_flex().flex_1().min_w_0().gap(z(5.));
+        if let Some((title, first)) = titled {
+            inner = inner
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                .child(div().id(eid("note-copy", *n)).w_full().min_w_0().max_h(z(140.)).overflow_y_scroll().text_color(p.muted)
+                    .child(ui_paragraph(&[&first], p))
+                    .children(copy[1..].iter().map(|c| ui_paragraph(&[c], p))));
         } else {
-            // shortcut: the actions always sit under the copy; Desktop keeps them beside a short one.
-            v_flex().flex_1().min_w_0().gap(gap).child(ui_paragraph(&copy, p)).child(actions).into_any_element()
-        };
+            inner = inner.child(ui_paragraph(&copy, p));
+        }
+        let inner = inner.child(actions).into_any_element();
         Some(match dismiss {
             Some(x) => h_flex().w_full().items_start().gap(z(5.)).child(inner).child(div().flex_none().ml(z(5.)).children(self.ui_node(x, n, p, cx))).into_any_element(),
             None => inner,
@@ -2188,7 +2897,6 @@ impl Moe {
         }
         let props = &node["props"];
         let kids = |me: &Self, n: &mut u64, cx: &mut Context<Self>| -> Vec<AnyElement> { node["children"].as_array().into_iter().flatten().filter_map(|c| me.ui_node(c, n, p, cx)).collect() };
-        let tone = |c: &serde_json::Value| ui_tone(c, p);
         if node["type"] == "Box"
             && let Some(note) = self.ui_note(node, n, p, cx)
         {
@@ -2212,16 +2920,9 @@ impl Moe {
                     .into_any_element()
             }
             "Text" => {
-                // Unset colour inherits, as nested Text does in Ink (the note copy is text-secondary).
-                let color = tone(&props["color"]).or((props["dimColor"] == true).then_some(p.subtle));
-                // Desktop's copyLine: wraps, truncates only when the plugin asks for truncate-end.
-                let d = if props["wrap"] == "truncate-end" {
-                    h_flex().min_w_0().truncate().children(kids(self, n, cx))
-                } else {
-                    // Desktop's copyLine wraps; one paragraph so nested runs flow inline too.
-                    return Some(div().w_full().min_w_0().when_some(color, Styled::text_color).child(ui_paragraph(&[node], p)).into_any_element());
-                };
-                d.when_some(color, Styled::text_color).when(props["bold"] == true, |d| d.font_weight(FontWeight::SEMIBOLD)).into_any_element()
+                // Shape styled runs together so even truncate-end stays one continuous line.
+                let truncate = props["wrap"] == "truncate-end";
+                return Some(div().min_w_0().w_full().when(truncate, |d| d.truncate()).child(ui_paragraph(&[node], p)).into_any_element());
             }
             "Button" if props["role"] == "dismiss" => {
                 *n += 1;
@@ -2229,7 +2930,7 @@ impl Moe {
                 Button::new(eid("agent-x", *n))
                     .ghost()
                     .xsmall()
-                    .icon(Icon::empty().path(bx!("x")))
+                    .icon(Icon::empty().path(ph!("x")))
                     .tooltip(ui_text(node))
                     .when_some(handle, |b, h| b.on_click(cx.listener(move |this, _, _, _| this.agent_ui_press(&plugin, h))))
                     .into_any_element()
@@ -2269,7 +2970,7 @@ impl Moe {
         Some(el)
     }
 
-    fn bands(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+    fn bands(&self, p: &Pal, gutter: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let bands: Vec<((String, String), moe_plugins::wit_ui::Band)> = self.plugins.shared.lock().unwrap().bands.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         if bands.is_empty() {
             return div().into_any_element();
@@ -2281,9 +2982,9 @@ impl Moe {
         };
         v_flex()
             .w_full()
-            .max_w(z(COLUMN + 2. * GUTTER))
+            .max_w(z(COLUMN) + gutter * 2.)
             .mx_auto()
-            .px(z(GUTTER))
+            .px(gutter)
             .gap(z(6.))
             .children(bands.into_iter().map(|((plugin, id), b)| {
                 let mut top = h_flex().flex_wrap().gap(z(10.)).font_family(mono.clone()).text_size(z(12.5));
@@ -2326,26 +3027,33 @@ impl Moe {
             .into_any_element()
     }
 
-    /// The model picker: agent (before the session starts), model and effort in one menu.
+    /// The model picker: engine (before the first turn), model and effort in one menu.
     fn model_picker(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let i = &self.i18n;
         let entity = cx.entity();
         let (agent, models, model, effort, locked) = match self.cur() {
-            Some(s) => (s.agent, s.models.clone(), s.model.clone(), s.effort.clone(), true),
+            Some(s) => {
+                let locked = s.client.is_some() || s.acp_id.is_some() || s.running || s.t.usage.turns > 0;
+                (s.agent, s.models.clone(), s.model.clone(), s.effort.clone(), locked)
+            }
             None => (self.agent, crate::session::default_models(self.agent), self.new_model.clone(), self.new_effort.clone(), false),
         };
         let current = model.as_ref().and_then(|id| models.iter().find(|m| &m.id == id)).or(models.first()).cloned();
-        // Claude shows "Opus 5.5 Alto": the model, then the effort; the agent only in the menu.
+        // Claude shows "Opus 5.5 Alto": engine icon + model + effort; engine switcher inside the menu.
         let model_name = current.as_ref().map_or_else(|| agent.name().to_string(), |m| m.name.clone());
         let label = match &effort {
             Some(e) => format!("{model_name}  {}", i.t(&format!("effort-{e}"))),
             None => model_name,
         };
-        let _ = p;
         let (agents_t, model_t, effort_t) = (i.t("pick-agent"), i.t("pick-model"), i.t("pick-effort"));
         let effort_names: std::collections::HashMap<String, String> = ["low", "medium", "high", "xhigh", "max", "minimal", "none"].iter().map(|e| ((*e).to_string(), i.t(&format!("effort-{e}")))).collect();
-        let _ = p;
-        Button::new("model-picker").ghost().small().label(label).dropdown_menu(move |menu, _, _| {
+        Button::new("model-picker").ghost().small().child(
+            h_flex()
+                .gap(z(5.))
+                .items_center()
+                .child(img(format!("agents/{}.svg", agent.code())).size(z(13.)).flex_none())
+                .child(div().text_color(p.text).child(label)),
+        ).dropdown_menu(move |menu, _, _| {
             let mut menu = menu.min_w(z(220.));
             if !locked {
                 menu = menu.label(agents_t.clone());
@@ -2354,6 +3062,8 @@ impl Moe {
                     menu = menu.item(PopupMenuItem::new(a.name()).checked(a == agent).on_click(move |_, _, cx| e.update(cx, |m, cx| m.set_agent(a, cx))));
                 }
                 menu = menu.separator();
+            } else {
+                menu = menu.label(agent.name()).separator();
             }
             menu = menu.label(model_t.clone());
             for m in &models {
@@ -2378,24 +3088,95 @@ impl Moe {
         })
     }
 
-    fn composer(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+    fn queue_band(&self, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let s = self.cur()?;
+        let sid = s.id;
+        let messages: Vec<_> = [true, false].into_iter().flat_map(|steering| {
+            s.queued.iter().filter(move |m| m.steering == steering && m.system.is_none())
+        }).collect();
+        let first = messages.first()?;
+        let i = &self.i18n;
+        let header = h_flex().w_full().justify_between().gap(z(8.))
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(i.ta("queue-count", &[("n", (messages.len() as u64).into())])))
+            .when(s.queue_collapsed, |d| d.child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(queue_preview(first, i))))
+            .child(Button::new("queue-toggle").ghost().xsmall()
+                .icon(Icon::empty().path(if s.queue_collapsed { ph!("caret-down") } else { ph!("caret-up") }))
+                .tooltip(i.t(if s.queue_collapsed { "queue-expand" } else { "queue-collapse" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.session_mut(sid) {
+                        s.queue_collapsed = !s.queue_collapsed;
+                        cx.notify();
+                    }
+                })));
+        let entity = cx.entity();
+        let labels = [(QueueAction::Edit, i.t("queue-edit")), (QueueAction::SendNow, i.t("queue-now")), (QueueAction::Remove, i.t("queue-remove"))];
+        let rows = div().id("queue-rows").w_full().max_h(z(168.)).overflow_y_scroll().children(messages.iter().map(|m| {
+            let mid = m.id;
+            let entity = entity.clone();
+            let labels = labels.clone();
+            h_flex().id(eid("queue-row", mid)).items_center().w_full().gap(z(8.)).py(z(5.)).border_t_1().border_color(p.line)
+                .child(icon(if m.steering { ph!("lightning") } else { ph!("clock") }, 15., if m.steering { p.acc } else { p.subtle }))
+                .child(div().flex_1().min_w_0().line_clamp(2).child(queue_preview(m, i)))
+                .when(m.steering, |d| d.child(Button::new(eid("queue-now", mid)).ghost().xsmall().icon(Icon::empty().path(ph!("paper-plane-tilt")))
+                    .tooltip(i.t("queue-now")).disabled(m.changing)
+                    .on_click(cx.listener(move |this, _, window, cx| this.queue_action(sid, mid, QueueAction::SendNow, window, cx)))))
+                .child(Button::new(eid("queue-actions", mid)).ghost().xsmall().icon(Icon::empty().path(ph!("dots-three")))
+                    .tooltip(i.t("queue-actions")).disabled(m.changing)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (action, label) in &labels {
+                            let entity = entity.clone();
+                            let action = *action;
+                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.queue_action(sid, mid, action, window, cx));
+                            }));
+                        }
+                        menu
+                    }))
+        }));
+        Some(v_flex().mb(z(7.)).px(z(11.)).py(z(4.)).rounded(z(10.)).border_1().border_color(p.line).bg(p.fill)
+            .text_size(z(13.)).child(header).when(!s.queue_collapsed, |d| d.child(rows)).into_any_element())
+    }
+
+    fn composer(&self, p: &Pal, gutter: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let p = *p;
         let running = self.cur().is_some_and(|s| s.running);
         let empty = self.composer.read(cx).value().trim().is_empty() && self.attachments.is_empty();
-        let send = div()
-            .id("send")
-            .size(z(32.))
+        let send_tip = i.t(if running { "queue-send" } else { "u-send" });
+        let stop_tip = i.t("m-stop");
+        let stop = div()
+            .id("stop")
+            .size(z(28.))
             .flex_none()
-            .rounded_full()
+            .rounded(z(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.hover)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(running || !empty, |d| d.bg(p.text))
-            .child(icon(if running { bx!("stop") } else { bx!("up-arrow-alt") }, 18., if running || !empty { p.card } else { p.subtle }))
-            .on_click(cx.listener(move |this, _, window, cx| if running { this.stop(cx) } else { this.submit(window, cx) }))
-            .with_animation(eid("send-morph", u64::from(running) * 2 + u64::from(empty)), Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()), |el, v| el.opacity(0.5 + 0.5 * v));
+            .hover(move |st| st.bg(p.fill).border_color(p.subtle))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(stop_tip.clone()).build(window, cx))
+            .child(icon(ph!("stop"), IC_SM, p.text))
+            .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)));
+        let send = div()
+            .id("send")
+            .size(z(28.))
+            .flex_none()
+            .rounded(z(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!empty, |d| {
+                d.bg(p.text)
+                    .cursor_pointer()
+                    .hover(move |st| st.opacity(0.88))
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+            })
+            .when(empty, |d| d.bg(p.hover.opacity(0.5)))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(send_tip.clone()).build(window, cx))
+            .child(icon(ph!("arrow-up"), IC_SM, if empty { p.subtle.opacity(0.55) } else { p.content }));
         let mut atts = h_flex().gap(z(8.)).flex_wrap();
         for (n, im) in self.attachments.iter().enumerate() {
             atts = atts.child(
@@ -2415,7 +3196,7 @@ impl Moe {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .child(icon(bx!("x"), 13., p.card))
+                            .child(icon(ph!("x"), IC_XS, p.card))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if n < this.attachments.len() {
                                     this.attachments.remove(n);
@@ -2464,72 +3245,254 @@ impl Moe {
             }
             list
         });
-        // Messages waiting for the turn to end, each removable.
-        let queued: Vec<String> = self.cur().map(|s| s.queued.iter().map(|(t, im)| if im.is_empty() { t.clone() } else { format!("[{} img] {t}", im.len()) }).collect()).unwrap_or_default();
-        let queue = (!queued.is_empty()).then(|| {
-            v_flex().mb(z(6.)).gap(z(4.)).children(queued.into_iter().enumerate().map(|(n, t)| {
-                h_flex()
-                    .gap(z(8.))
-                    .px(z(12.))
-                    .py(z(6.))
-                    .rounded(z(10.))
-                    .border_1()
-                    .border_color(p.border)
-                    .text_size(z(13.5))
-                    .child(icon(bx!("time"), 13., p.subtle))
-                    .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(t.lines().next().unwrap_or_default().to_string()))
-                    .child(div().id(eid("unq", n as u64)).cursor_pointer().child(icon(bx!("x"), 13., p.subtle)).on_click(cx.listener(move |this, _, _, cx| this.unqueue(n, cx))))
-            }))
-        });
-        // Claude's composer: 14 px radius, 1 px ring, soft shadow, 32 px controls.
+        let cur_folder = self.cur().map_or_else(
+            || self.cwd.file_name().map_or_else(|| self.cwd.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            Session::folder,
+        );
+        let cur_branch = self.cur().and_then(|s| s.branch_name.clone());
+        let can_pick_folder = self.cur().is_none();
+        let attach_btn = cds_icon_btn("attach", ph!("plus"), IC_MD, false, true, i.t("attach"), p)
+            .size(z(28.))
+            .rounded(z(8.))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)));
+        // New Claude Code composer: clean floating rounded input pill + external chin bar beneath.
         div()
             .w_full()
-            .max_w(z(COLUMN + 2. * GUTTER))
+            .max_w(z(COLUMN) + gutter * 2.)
             .mx_auto()
-            .px(z(GUTTER))
-            .pt(z(8.))
+            .px(gutter)
+            .pt(z(6.))
             .pb(z(10.))
             .when_some(slash_list, |d, l| d.child(l))
-            .children(queue)
+            .children(self.queue_band(&p, cx))
             .child(
                 v_flex()
                     .id("composer")
+                    .key_context("Composer")
                     .rounded(z(14.))
                     .border_1()
                     .border_color(p.border)
                     .bg(p.card)
                     .shadow(p.card_shadow())
-                    // Claude's Code composer is one row while short: + · text · send, 6/8 px in.
-                    .py(z(6.))
-                    .px(z(8.))
-                    .gap(z(6.))
+                    .overflow_hidden()
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths(), cx)))
                     .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                         if this.paste_image(cx) {
                             cx.stop_propagation();
                         }
                     }))
-                    .when(!self.attachments.is_empty(), |d| d.child(atts))
+                    .when(!self.attachments.is_empty(), |d| d.child(atts.px(z(12.)).pt(z(10.)).pb(z(4.))))
                     .child(
                         h_flex()
-                            .items_end()
-                            .gap(z(4.))
-                            .child(row_box().child(Button::new("attach").ghost().icon(Icon::empty().path(bx!("plus"))).tooltip(i.t("attach")).on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)))))
-                            .child(div().flex_1().min_w_0().text_size(z(15.)).child(Textarea::new(&self.composer).appearance(false)))
-                            .child(row_box().child(send)),
+                            .w_full()
+                            .min_w_0()
+                            .when(typed.contains('\n'), |d| d.items_end())
+                            .when(!typed.contains('\n'), |d| d.items_center())
+                            .gap(z(6.))
+                            .px(z(8.))
+                            .py(z(7.))
+                            .child(attach_btn)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(z(15.))
+                                    .child(Textarea::new(&self.composer).appearance(false)),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(z(4.))
+                                    .when(running, |d| d.child(stop))
+                                    .when(!running || !empty, |d| d.child(send)),
+                            ),
                     ),
             )
-            // Under the box, right-aligned like Claude: model + effort, permission mode, context ring.
             .child(
+                // External chin row below the composer card, matching Claude Desktop's new Code composer.
                 h_flex()
-                    .pt(z(8.))
-                    .gap(z(6.))
-                    .justify_end()
-                    .text_size(z(14.))
-                    .child(self.model_picker(&p, cx))
-                    .child(self.mode_picker(&p, cx))
-                    .child(context_ring(self.cur().map_or(0., |s| if s.t.usage.ctx_size > 0 { s.t.usage.ctx_used as f32 / s.t.usage.ctx_size as f32 } else { 0. }), &p)),
+                    .w_full()
+                    .min_w_0()
+                    .h(z(28.))
+                    .items_center()
+                    .justify_between()
+                    .gap(z(8.))
+                    .px(z(4.))
+                    .pt(z(4.))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(z(12.))
+                            .text_size(z(12.5))
+                            .text_color(p.muted)
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(z(5.))
+                                    .child(icon(ph!("laptop"), IC_SM, p.muted))
+                                    .child(i.t("this-computer")),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("chin-folder")
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(z(5.))
+                                    .px(z(4.))
+                                    .py(z(2.))
+                                    .rounded(z(6.))
+                                    .when(can_pick_folder, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |st| st.bg(p.hover).text_color(p.text))
+                                            .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))
+                                    })
+                                    .child(icon(ph!("folder-simple"), IC_SM, p.muted))
+                                    .child(div().min_w_0().truncate().child(cur_folder)),
+                            )
+                            .when_some(cur_branch, |d, b| {
+                                d.child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(z(5.))
+                                        .text_color(p.subtle)
+                                        .child(icon(ph!("git-branch"), IC_SM, p.subtle))
+                                        .child(div().min_w_0().truncate().max_w(z(140.)).child(b)),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(z(4.))
+                            .child(self.model_picker(&p, cx))
+                            .child(self.mode_picker(&p, cx))
+                            .child(self.composer_context_ring(&p, cx)),
+                    ),
             )
+            .into_any_element()
+    }
+
+    fn idle_compact_row(&self, s: &Session) -> Option<(String, String, bool)> {
+        use crate::session::IdleCompactState;
+        let i = &self.i18n;
+        let now = std::time::SystemTime::now();
+        let label = i.t("idle-compact-label");
+        match s.idle_compact_state(self.idle_compaction_enabled, self.claude_limits.as_ref(), now) {
+            IdleCompactState::Scheduled(at) => {
+                let rem = at.duration_since(now).unwrap_or_default().as_secs();
+                let val = if rem < 60 {
+                    i.t("idle-compact-soon")
+                } else {
+                    let mins = (rem + 30) / 60;
+                    i.ta("idle-compact-in", &[("t", format!("{mins}m").into())])
+                };
+                Some((label, val, true))
+            }
+            IdleCompactState::Running => Some((label, i.t("idle-compact-running"), true)),
+            IdleCompactState::BelowThreshold { min_tokens } => {
+                Some((label, i.ta("idle-compact-at", &[("tokens", tokens_text(min_tokens).into())]), false))
+            }
+            IdleCompactState::NearLimit => Some((label, i.t("idle-compact-near-limit"), false)),
+            IdleCompactState::Done => Some((label, i.t("idle-compact-done"), false)),
+            IdleCompactState::Disabled => Some((label, i.t("idle-compact-off"), false)),
+            IdleCompactState::Inactive => None,
+        }
+    }
+
+    fn limit_rows(&self) -> Option<Vec<LimitRow>> {
+        let lim = self.claude_limits.as_ref()?;
+        let i = &self.i18n;
+        let now = crate::limits::now_secs();
+        let make = |label: String, w: &crate::limits::LimitWindow| LimitRow {
+            label,
+            pct: w.utilization.clamp(0., 1.),
+            reset: w
+                .resets_at
+                .and_then(|ts| crate::limits::format_reset_in(ts, now))
+                .map(|t| i.ta("limits-resets-in", &[("t", t.into())])),
+        };
+        let mut rows = vec![];
+        if let Some(w) = &lim.five_hour {
+            rows.push(make(i.t("limits-5h"), w));
+        }
+        if let Some(w) = &lim.seven_day {
+            rows.push(make(i.t("limits-7d"), w));
+        }
+        if let Some(w) = &lim.seven_day_opus
+            && w.utilization > 0.0
+        {
+            rows.push(make(i.t("limits-7d-opus"), w));
+        }
+        if let Some(w) = &lim.seven_day_sonnet
+            && w.utilization > 0.0
+        {
+            rows.push(make(i.t("limits-7d-sonnet"), w));
+        }
+        (!rows.is_empty()).then_some(rows)
+    }
+
+    /// Composer context ring with Claude Desktop-style hover popover (percentage, progress bar,
+    /// category breakdown, usage limits, stats). Hover-only — clicking does not open the inspector.
+    fn composer_context_ring(&self, p: &Pal, _cx: &mut Context<Self>) -> AnyElement {
+        let i = &self.i18n;
+        let p = *p;
+        let (pct, ctx_used, ctx_size, ctx_detail, cost, tokens, turns, elapsed_secs) = match self.cur() {
+            Some(s) => {
+                let u = &s.t.usage;
+                let (used, size, pct) = session_context_usage(s);
+                let cost = u.cost.as_ref().map(|(a, c)| if c == "USD" { format!("{}{a:.2}", '$') } else { format!("{a:.2} {c}") });
+                let elapsed = u.agent_secs + s.turn_started.map_or(0, |t| t.elapsed().as_secs());
+                (pct, used, size, s.t.context.clone(), cost, u.tokens, u.turns, elapsed)
+            }
+            None => (0., 0, 0, None, None, 0, 0, 0),
+        };
+        let categories: Vec<(String, u64, String, String)> = ctx_detail
+            .as_ref()
+            .map(|c| {
+                c.categories
+                    .iter()
+                    .map(|(name, tok, kind)| {
+                        let key = format!("ctx-{}", name.to_lowercase().replace([' ', '(', ')'], "-").trim_end_matches('-'));
+                        (name.clone(), *tok, kind.clone(), i.t_or(&key, name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let idle_compact = self.cur().and_then(|s| self.idle_compact_row(s));
+        let popover = ContextPopover {
+            pct,
+            ctx_used,
+            ctx_size,
+            categories,
+            idle_compact,
+            limits: self.limit_rows().unwrap_or_default(),
+            limits_title: i.t("limits-title"),
+            cost,
+            tokens,
+            turns,
+            elapsed_secs,
+            title: i.t("ctx-window"),
+            send_hint: i.t("ctx-send-hint"),
+            used_label: i.ta("ctx-used", &[("pct", format!("{:.0}", pct * 100.).into())]),
+            tokens_label: i.t("st-tokens"),
+            turns_label: i.ta("st-turns", &[("n", turns.into())]),
+        };
+        div()
+            .id("composer-ctx-ring")
+            .size(z(26.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |st| st.bg(p.hover))
+            .tooltip(move |_, cx| cx.new(|_| popover.clone()).into())
+            .child(img(context_ring_img(pct, &p)).size(z(16.)))
             .into_any_element()
     }
 
@@ -2614,12 +3577,6 @@ impl Render for DragSession {
     }
 }
 
-/// A box as tall as one composer row (gpui-component's 1.25rem line + 6 px above and below),
-/// so + and send stay centered on the first line and pinned to the bottom as it grows.
-fn row_box() -> gpui::Div {
-    div().h(z(20.) + gpui::px(12.)).flex().items_center()
-}
-
 /// Claude Code's working glyph: ·✢✳✶✻✽ and back, 120 ms a frame.
 fn glyph_n(id: &'static str, n: u64, color: Hsla) -> impl IntoElement {
     thinking_glyph(eid(id, n), color)
@@ -2637,26 +3594,408 @@ fn thinking_glyph(id: ElementId, color: Hsla) -> impl IntoElement {
     })
 }
 
-/// A small progress ring for context use (Claude's indicator right of the composer).
-fn context_ring(pct: f32, p: &Pal) -> AnyElement {
-    let pct = pct.clamp(0., 1.);
-    let len = 2. * std::f32::consts::PI * 7.;
-    let hex = |h: Hsla| {
-        let c = gpui::Rgba::from(h);
-        format!("#{:02x}{:02x}{:02x}", (c.r * 255.) as u8, (c.g * 255.) as u8, (c.b * 255.) as u8)
-    };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-opacity="0.18" stroke-width="2.4"/><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="{:.2} {:.2}" transform="rotate(-90 10 10)"/></svg>"##,
-        hex(p.text),
-        hex(p.acc),
-        (len * pct).max(0.5),
-        len
-    );
-    let image = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.into_bytes()));
-    div().size(z(28.)).flex().items_center().justify_center().child(img(image).size(z(18.))).into_any_element()
+/// Authoritative context window usage: prefers `get_context_usage` (`s.t.context`) over raw
+/// `usage_update` so the ring percentage and token breakdown never disagree.
+fn session_context_usage(s: &Session) -> (u64, u64, f32) {
+    if let Some(c) = &s.t.context
+        && c.max > 0
+    {
+        return (c.total, c.max, (c.total as f32 / c.max as f32).clamp(0., 1.));
+    }
+    let u = &s.t.usage;
+    let pct = if u.ctx_size > 0 { (u.ctx_used as f32 / u.ctx_size as f32).clamp(0., 1.) } else { 0. };
+    (u.ctx_used, u.ctx_size, pct)
 }
 
-/// "Ran 2 commands, read calc.py, Used backboard" for a settled group of steps.
+#[derive(Clone)]
+struct LimitRow {
+    label: String,
+    pct: f32,
+    reset: Option<String>,
+}
+
+fn render_limit_rows(rows: &[LimitRow], p: &Pal) -> impl IntoElement {
+    v_flex().gap(z(7.)).children(rows.iter().map(|r| {
+        let pct = r.pct.clamp(0., 1.);
+        let bar_color = if pct >= 0.90 { p.red } else if pct >= 0.70 { p.amber } else { p.acc };
+        v_flex()
+            .gap(z(3.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(z(6.))
+                    .text_size(z(11.5))
+                    .child(div().text_color(p.muted).child(r.label.clone()))
+                    .child(
+                        h_flex()
+                            .gap(z(6.))
+                            .items_center()
+                            .when_some(r.reset.clone(), |d, rs| d.child(div().text_size(z(11.)).text_color(p.subtle).child(rs)))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(bar_color).child(format!("{:.0}%", pct * 100.))),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(z(4.))
+                    .rounded_full()
+                    .bg(p.fill)
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(pct)).rounded_full().bg(bar_color)),
+            )
+    }))
+}
+
+/// Rich hover popover for the composer's context ring (mirrors Claude Desktop's Context window + Usage limits popover).
+#[derive(Clone)]
+struct ContextPopover {
+    pct: f32,
+    ctx_used: u64,
+    ctx_size: u64,
+    categories: Vec<(String, u64, String, String)>,
+    idle_compact: Option<(String, String, bool)>,
+    limits: Vec<LimitRow>,
+    limits_title: String,
+    cost: Option<String>,
+    tokens: u64,
+    turns: u32,
+    elapsed_secs: u64,
+    title: String,
+    send_hint: String,
+    used_label: String,
+    tokens_label: String,
+    turns_label: String,
+}
+
+impl Render for ContextPopover {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Pal::of(cx);
+        let pct = self.pct.clamp(0., 1.);
+        let bar_color = if pct > 0.8 { p.red } else if pct > 0.6 { p.amber } else { p.acc };
+        let cat_color = |name: &str| match name {
+            "Messages" => p.acc,
+            "MCP tools" => gpui::hsla(0.06, 0.75, 0.55, 1.),
+            "System tools" => p.green,
+            "Skills" => p.amber,
+            _ => p.subtle,
+        };
+        let has_data = self.ctx_size > 0 || !self.categories.is_empty();
+        let max = self.ctx_size.max(1) as f64;
+        let summary = if self.ctx_size > 0 {
+            format!("{} / {}", tokens_text(self.ctx_used), tokens_text(self.ctx_size))
+        } else {
+            String::new()
+        };
+        let stats = [
+            self.cost.clone(),
+            (self.tokens > 0).then(|| format!("{} {}", tokens_text(self.tokens), self.tokens_label)),
+            (self.turns > 0).then(|| self.turns_label.clone()),
+            (self.elapsed_secs > 0).then(|| secs_text(self.elapsed_secs)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+        let mut bar = h_flex().w_full().h(z(5.)).rounded_full().bg(p.fill).overflow_hidden();
+        if !self.categories.is_empty() {
+            for (name, tok, kind, _) in &self.categories {
+                if kind == "used" && *tok > 0 {
+                    bar = bar.child(div().h_full().w(relative((*tok as f64 / max) as f32)).bg(cat_color(name)));
+                }
+            }
+        } else if pct > 0. {
+            bar = bar.child(div().h_full().w(relative(pct)).bg(bar_color));
+        }
+
+        v_flex()
+            .w(z(268.))
+            .p(z(12.))
+            .gap(z(8.))
+            .rounded(z(12.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card)
+            .shadow(p.card_shadow())
+            .text_color(p.text)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(z(8.))
+                    .child(div().text_size(z(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(self.title.clone()))
+                    .when(has_data, |d| {
+                        d.child(
+                            h_flex()
+                                .gap(z(6.))
+                                .text_size(z(12.))
+                                .child(div().font_weight(FontWeight::MEDIUM).text_color(bar_color).child(self.used_label.clone()))
+                                .when(!summary.is_empty(), |d| d.child(div().text_color(p.subtle).child(summary))),
+                        )
+                    }),
+            )
+            .when(has_data, |d| d.child(bar))
+            .when(!has_data, |d| {
+                d.child(div().text_size(z(12.5)).text_color(p.muted).child(self.send_hint.clone()))
+            })
+            .when(!self.categories.is_empty(), |d| {
+                d.child(v_flex().gap(z(4.)).pt(z(2.)).children(self.categories.iter().map(|(name, tok, kind, label)| {
+                    let pct_s = if kind == "deferred" { "—".to_string() } else { format!("{:.1}%", *tok as f64 / max * 100.) };
+                    h_flex()
+                        .gap(z(7.))
+                        .text_size(z(12.))
+                        .child(div().size(z(8.)).rounded(z(2.)).flex_none().bg(if kind == "free" { p.fill } else { cat_color(name) }))
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(label.clone()))
+                        .child(div().text_color(p.subtle).child(tokens_text(*tok)))
+                        .child(div().w(z(38.)).text_right().text_color(p.subtle).child(pct_s))
+                })))
+            })
+            .when_some(self.idle_compact.clone(), |d, (lbl, val, accent)| {
+                d.child(
+                    h_flex()
+                        .pt(z(2.))
+                        .gap(z(8.))
+                        .text_size(z(12.))
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.subtle).child(lbl))
+                        .child(div().text_color(if accent { p.acc } else { p.muted }).child(val)),
+                )
+            })
+            .when(!self.limits.is_empty(), |d| {
+                d.child(div().h(z(1.)).bg(p.line))
+                    .child(div().text_size(z(12.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(self.limits_title.clone()))
+                    .child(render_limit_rows(&self.limits, &p))
+            })
+            .when(!stats.is_empty(), |d| {
+                d.child(div().h(z(1.)).bg(p.line))
+                    .child(div().text_size(z(11.5)).text_color(p.subtle).child(stats))
+            })
+    }
+}
+
+/// Rich hover popover for `#<id>` task/card references in chat, sidebar, and title bar.
+#[derive(Clone)]
+struct CardPopover {
+    id: i64,
+    title: String,
+    lane: String,
+    lane_label: String,
+    urgent: bool,
+    urgent_label: String,
+    project: String,
+    note: Option<String>,
+    spec: Option<String>,
+    branch: Option<String>,
+    external_id: Option<String>,
+    worker: Option<(String, String, bool)>,
+    click_hint: String,
+}
+
+impl Render for CardPopover {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Pal::of(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let lane_color = match self.lane.as_str() {
+            "building" => p.acc,
+            "validating" => p.acc.opacity(0.85),
+            "needs_you" => p.amber,
+            "ready" => p.green,
+            "done" => p.green.opacity(0.8),
+            _ => p.subtle,
+        };
+        let body_spec = if self.note.is_none() { self.spec.clone() } else { None };
+        v_flex()
+            .w(z(316.))
+            .p(z(12.))
+            .gap(z(8.))
+            .rounded(z(11.))
+            .bg(p.card)
+            .border_1()
+            .border_color(if self.urgent { p.red.opacity(0.45) } else { p.border })
+            .shadow(p.card_shadow())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(z(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(mono.clone())
+                            .text_size(z(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.acc)
+                            .child(format!("#{}", self.id)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px(z(7.))
+                            .py(z(1.5))
+                            .gap(z(5.))
+                            .items_center()
+                            .rounded_full()
+                            .bg(lane_color.opacity(if p.dark { 0.16 } else { 0.12 }))
+                            .child(div().size(z(6.)).rounded_full().bg(lane_color))
+                            .child(
+                                div()
+                                    .text_size(z(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(lane_color)
+                                    .child(self.lane_label.clone()),
+                            ),
+                    )
+                    .when(self.urgent, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(z(6.))
+                                .py(z(1.5))
+                                .rounded_full()
+                                .bg(p.red.opacity(if p.dark { 0.16 } else { 0.12 }))
+                                .text_size(z(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.red)
+                                .child(self.urgent_label.clone()),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .max_w(z(100.))
+                            .truncate()
+                            .text_size(z(11.))
+                            .text_color(p.subtle)
+                            .child(self.project.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(z(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(z(18.5))
+                    .text_color(p.text)
+                    .line_clamp(2)
+                    .child(self.title.clone()),
+            )
+            .when_some(self.note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .pl(z(8.))
+                        .border_l_2()
+                        .border_color(lane_color.opacity(0.55))
+                        .text_size(z(12.))
+                        .line_height(z(16.5))
+                        .text_color(p.muted)
+                        .line_clamp(3)
+                        .child(note),
+                )
+            })
+            .when_some(body_spec, |d, spec| {
+                d.child(
+                    div()
+                        .text_size(z(12.))
+                        .line_height(z(16.5))
+                        .text_color(p.subtle)
+                        .line_clamp(3)
+                        .child(spec),
+                )
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .pt(z(6.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .items_center()
+                    .gap(z(8.))
+                    .when_some(self.branch.clone(), |d, br| {
+                        d.child(
+                            h_flex()
+                                .min_w_0()
+                                .px(z(6.))
+                                .py(z(1.5))
+                                .gap(z(4.))
+                                .items_center()
+                                .rounded(z(5.))
+                                .bg(p.fill)
+                                .child(icon(ph!("git-branch"), 11., p.subtle))
+                                .child(
+                                    div()
+                                        .max_w(z(110.))
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(z(10.5))
+                                        .text_color(p.muted)
+                                        .child(br),
+                                ),
+                        )
+                    })
+                    .when_some(self.worker.clone(), |d, (code, st, active)| {
+                        d.child(
+                            h_flex()
+                                .flex_none()
+                                .gap(z(4.))
+                                .items_center()
+                                .child(img(format!("agents/{code}.svg")).size(z(12.)).flex_none())
+                                .when(active, |d| d.child(div().size(z(5.)).rounded_full().bg(p.acc)))
+                                .child(div().text_size(z(11.)).text_color(if active { p.text } else { p.subtle }).child(st)),
+                        )
+                    })
+                    .when_some(self.external_id.clone(), |d, ext| {
+                        d.child(
+                            h_flex()
+                                .flex_none()
+                                .gap(z(3.))
+                                .items_center()
+                                .child(icon(ph!("bookmark-simple"), 11., p.subtle))
+                                .child(div().font_family(mono.clone()).text_size(z(10.5)).text_color(p.subtle).child(ext)),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(div().flex_none().text_size(z(10.5)).text_color(p.subtle).child(self.click_hint.clone())),
+            )
+    }
+}
+
+/// Cached SVG progress ring for context use (zero per-frame string formatting or resvg re-rasterization).
+fn context_ring_img(pct: f32, p: &Pal) -> Arc<gpui::Image> {
+    let pct_u8 = (pct.clamp(0., 1.) * 100.).round() as u8;
+    let key = (pct_u8, p.dark);
+    thread_local! {
+        static RING_CACHE: RefCell<HashMap<(u8, bool), Arc<gpui::Image>>> = RefCell::new(HashMap::new());
+    }
+    RING_CACHE.with(|cache| {
+        if let Some(img) = cache.borrow().get(&key) {
+            return img.clone();
+        }
+        let f = f32::from(pct_u8) / 100.;
+        let color = if f > 0.8 { p.red } else if f > 0.6 { p.amber } else { p.acc };
+        let len = 2. * std::f32::consts::PI * 7.;
+        let hex = |h: Hsla| {
+            let c = gpui::Rgba::from(h);
+            format!("#{:02x}{:02x}{:02x}", (c.r * 255.) as u8, (c.g * 255.) as u8, (c.b * 255.) as u8)
+        };
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-opacity="0.22" stroke-width="2.4"/><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="{:.2} {:.2}" transform="rotate(-90 10 10)"/></svg>"##,
+            hex(p.text),
+            hex(color),
+            len * f,
+            len
+        );
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.into_bytes()));
+        cache.borrow_mut().insert(key, image.clone());
+        image
+    })
+}
+
+/// A small progress ring for context use (inspector & composer).
+fn context_ring(pct: f32, p: &Pal) -> AnyElement {
+    div().size(z(26.)).flex().items_center().justify_center().child(img(context_ring_img(pct, p)).size(z(16.))).into_any_element()
+}
+
 /// A tool's one-line text; an MCP call reads like Claude's: "Used backboard: list tasks".
 fn tool_text(i: &moe_i18n::I18n, t: &Tool, base: &str) -> String {
     let title = one_line(&t.title.replace(base, ""));
@@ -2671,57 +4010,76 @@ fn tool_text(i: &moe_i18n::I18n, t: &Tool, base: &str) -> String {
     i.ta(key, &[("label", title.into())])
 }
 
-fn steps_summary(i: &moe_i18n::I18n, tools: &[&Tool], base: &str) -> String {
-    let name = |t: &Tool| {
-        let s = t.title.replace(base, "");
-        let s = s.split_once(' ').map_or(s.as_str(), |(_, r)| r).to_string();
-        s.rsplit('/').next().unwrap_or(&s).to_string()
-    };
-    let mut parts: Vec<String> = vec![];
-    let ran = tools.iter().filter(|t| t.kind == "execute").count();
-    if ran > 0 {
-        parts.push(i.ta("sum-ran", &[("n", ran.into())]));
-    }
-    let list = |kind: &str| tools.iter().filter(|t| t.kind == kind).map(|t| name(t)).collect::<Vec<_>>();
-    for (kind, key) in [("read", "sum-read"), ("edit", "sum-edited")] {
-        let v = list(kind);
-        if !v.is_empty() {
-            let shown = if v.len() > 2 { format!("{}, {} +{}", v[0], v[1], v.len() - 2) } else { v.join(", ") };
-            parts.push(i.ta(key, &[("files", shown.into())]));
+/// A step's label like Claude Code's: a quiet verb ("Ran", "Read", "Failed to read"; shimmering
+/// while it runs) and the subject in full ink: a command's description or the command, a file, a
+/// subagent's description. Other tools (MCP calls say "Used …" themselves) are one text.
+fn tool_label(i: &moe_i18n::I18n, t: &Tool, base: &str, p: &Pal, id: &ElementId) -> AnyElement {
+    let text = tool_text(i, t, base);
+    let agent = t.title.strip_prefix("Agent: ");
+    let (verb, meta) = match t.kind.as_str() {
+        _ if t.server.is_some() => (None, text),
+        _ if let Some(d) = agent => (Some("verb-agent"), one_line(d)),
+        "execute" => (Some("verb-ran"), text),
+        "read" | "edit" => {
+            let meta = text.split_once(' ').map_or(text.as_str(), |(_, r)| r).to_string();
+            (Some(if t.kind == "read" { "verb-read" } else { "verb-edited" }), meta)
         }
-    }
-    if tools.iter().any(|t| t.kind == "search") {
-        parts.push(i.t("sum-searched"));
-    }
-    if tools.iter().any(|t| t.kind == "fetch") {
-        parts.push(i.t("sum-fetched"));
-    }
-    if tools.iter().any(|t| t.title.contains("ToolSearch")) {
-        parts.push(i.t("sum-tools"));
-    }
-    let mut servers: Vec<String> = tools.iter().filter_map(|t| t.server.clone()).collect();
-    servers.dedup();
-    for s in servers {
-        parts.push(i.ta("sum-used", &[("name", s.into())]));
-    }
-    let other = tools.iter().filter(|t| t.kind == "other" && t.server.is_none() && !t.title.contains("ToolSearch")).count();
-    if other > 0 {
-        parts.push(i.ta("sum-other", &[("n", other.into())]));
-    }
-    let mut s = parts.join(", ");
-    if let Some(f) = s.get(..1) {
-        s = f.to_uppercase() + &s[1..];
-    }
-    s
+        _ => (None, text),
+    };
+    let live = matches!(t.status, ToolStatus::Pending | ToolStatus::Running);
+    let shimmer = |s: String| ShimmerText::new(s).id(id.clone()).highlight_color(p.text).duration(Duration::from_millis(3000));
+    let Some(verb) = verb else {
+        return div().min_w_0().truncate().when(live, |d| d.child(shimmer(meta.clone()))).when(!live, |d| d.child(meta.clone())).into_any_element();
+    };
+    let verb = i.t(&match t.status {
+        ToolStatus::Failed => format!("{verb}-failed"),
+        ToolStatus::Pending | ToolStatus::Running => format!("{verb}-live"),
+        ToolStatus::Done => verb.to_string(),
+    });
+    h_flex()
+        .gap(z(5.))
+        .min_w_0()
+        .child(div().flex_none().text_color(p.subtle).when(live, |d| d.child(shimmer(verb.clone()))).when(!live, |d| d.child(verb.clone())))
+        .child(div().min_w_0().truncate().text_color(p.text).child(meta))
+        .into_any_element()
+}
+
+/// Claude Code's caption for a settled group of steps: "Ran 3 commands, read 2 files, used a tool",
+/// a failure as "(1 failed)" on its part, past 3 parts "and 4 more actions".
+fn steps_summary(i: &moe_i18n::I18n, tools: &[&Tool]) -> String {
+    use moe_core::StepWork as W;
+    let failed = |meta: String, n: usize| if n == 0 { meta } else { i.ta("sum-failed", &[("meta", meta.into()), ("n", n.into())]) };
+    let (parts, more) = moe_core::step_counts(tools);
+    let mut words: Vec<String> = parts
+        .iter()
+        .map(|c| {
+            let n = ("n", c.n.into());
+            let meta = match &c.work {
+                W::Commands => i.ta("sum-ran", &[n]),
+                W::Reads => i.ta("sum-read", &[n]),
+                W::Edits => i.ta("sum-edited", &[n]),
+                W::Searches => i.t("sum-searched"),
+                W::Fetches => i.ta("sum-fetched", &[n]),
+                W::Subagents => i.ta("sum-agents", &[n]),
+                W::Server(s) => i.ta("sum-used", &[n, ("name", s.clone().into())]),
+                W::Tools => i.ta("sum-other", &[n]),
+            };
+            failed(meta, c.failed)
+        })
+        .collect();
+    words.extend(more.map(|m| failed(i.ta("sum-more", &[("n", m.n.into())]), m.failed)));
+    let s = words.join(", ");
+    let mut c = s.chars();
+    c.next().map_or(s.clone(), |f| f.to_uppercase().chain(c).collect())
 }
 
 fn artifact_icon(kind: &str) -> &'static str {
     match kind {
-        "chart" => bx!("data"),
-        "svg" | "mermaid" => bx!("sitemap"),
-        "diff" => bx!("git-merge"),
-        "code" | "html" => bx!("terminal"),
-        _ => bx!("file"),
+        "chart" => ph!("database"),
+        "svg" | "mermaid" => ph!("tree-structure"),
+        "diff" => ph!("git-merge"),
+        "code" | "html" => ph!("terminal-window"),
+        _ => ph!("file-text"),
     }
 }
 
@@ -2780,10 +4138,34 @@ fn svg_for_theme(src: &str, dark: bool) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn legacy_error_text_deduplicates_and_preserves_normal_text() {
+        let dup = "You've hit your 5-hour limit · resets 9pm\n\n**Error:** You've hit your 5-hour limit · resets 9pm";
+        assert_eq!(super::legacy_error_text(dup), Some("You've hit your 5-hour limit · resets 9pm"));
+        assert_eq!(super::legacy_error_text("**Error:** Connection lost"), Some("Connection lost"));
+        assert_eq!(super::legacy_error_text("Normal answer\n\n**Error:** Different"), None);
+        assert_eq!(super::legacy_error_text("Just normal markdown"), None);
+    }
+
+    #[test]
     fn svg_dark_rules_only_in_dark() {
         let s = "<style>.v{fill:#000}@media (prefers-color-scheme:dark){.v{fill:#fff}.d{stroke:#fff}}</style>";
         assert_eq!(super::svg_for_theme(s, false), "<style>.v{fill:#000}</style>");
         assert_eq!(super::svg_for_theme(s, true), "<style>.v{fill:#000}.v{fill:#fff}.d{stroke:#fff}</style>");
+    }
+
+    #[test]
+    fn steps_summary_reads_like_claude() {
+        use moe_core::{Tool, ToolStatus};
+        use moe_i18n::{I18n, Lang};
+        let t = |kind: &str, status| Tool { id: String::new(), title: "x".into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, activity: None };
+        let ok = ToolStatus::Done;
+        let ts = [t("execute", ok), t("read", ok), t("execute", ToolStatus::Failed), t("read", ok), t("execute", ok), t("other", ok)];
+        let refs: Vec<&Tool> = ts.iter().collect();
+        assert_eq!(super::steps_summary(&I18n::new(Lang::En), &refs), "Ran 3 commands (1 failed), read 2 files, used a tool");
+        assert_eq!(super::steps_summary(&I18n::new(Lang::PtBr), &refs), "Executou 3 comandos (1 com falha), leu 2 arquivos, usou 1 ferramenta");
+        let many = [t("execute", ok), t("read", ok), t("edit", ok), t("search", ok), t("fetch", ok)];
+        let refs: Vec<&Tool> = many.iter().collect();
+        assert_eq!(super::steps_summary(&I18n::new(Lang::PtBr), &refs), "Executou 1 comando, leu 1 arquivo, editou 1 arquivo, e mais 2 ações");
     }
 }
 
@@ -2843,15 +4225,35 @@ impl Render for Moe {
             self.texture(&im);
         }
         let board = self.board.clone();
+        let viewport = window.viewport_size().width;
+        let mut chat_width = viewport;
+        if self.sidebar_open {
+            chat_width -= z(SIDEBAR_W);
+        }
+        if let (Some(sid), None) = (self.current, &board) {
+            if self.inspector_open {
+                chat_width -= Self::inspector_width(viewport);
+            }
+            let layout = self.layout_mut(sid);
+            if layout.side_open()
+                && let Some(flex) = layout.side_flex()
+            {
+                chat_width = (chat_width - gpui::px(crate::panels::SPLITTER_HIT)) / (1. + flex);
+            }
+        }
+        let gutter = z(if chat_width <= z(560.) { 16. } else { GUTTER });
         let chat = match &board {
             Some(project) => self.board_view(project, &p, cx),
-            None => self.chat(&p, cx),
+            None => self.chat(&p, gutter, cx),
         };
         // The chat column is the session's main tile; panes open beside it (crate::tiles).
-        let chat_col = v_flex().size_full().min_w_0().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, cx)).child(self.agent_band(&p, cx)).child(self.composer(&p, cx))).into_any_element();
+        let chat_col = v_flex().size_full().min_w_0().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, gutter, cx)).child(self.agent_band(&p, gutter, cx)).child(self.composer(&p, gutter, cx))).into_any_element();
         let main_area = match (self.current, &board) {
             (Some(sid), None) => div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(self.tiles_view(sid, chat_col, &p, window, cx)).into_any_element(),
-            _ => div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(chat_col).into_any_element(),
+            _ => {
+                self.hide_browser();
+                div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(chat_col).into_any_element()
+            }
         };
         let booting = self.booting;
         v_flex()
@@ -2861,7 +4263,7 @@ impl Render for Moe {
             .track_focus(&self.focus)
             .text_color(p.text)
             .on_action(cx.listener(|this, _: &NewSession, window, cx| this.new_session(window, cx)))
-            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &Stop, window, cx| this.stop(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_inspector(cx)))
             .on_action(cx.listener(|this, _: &ToggleLang, window, cx| this.toggle_lang(window, cx)))
@@ -2874,7 +4276,7 @@ impl Render for Moe {
             .on_action(cx.listener(|this, _: &ShowBrowser, window, cx| this.toggle_pane(crate::tiles::Pane::Browser, window, cx)))
             .on_action(cx.listener(|this, _: &ShowSide, window, cx| this.toggle_pane(crate::tiles::Pane::Side, window, cx)))
             .on_action(cx.listener(|this, _: &ShowChanges, window, cx| this.toggle_pane(crate::tiles::Pane::Changes, window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleSideArea, _, cx| this.toggle_side_area(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSideArea, window, cx| this.toggle_side_area(window, cx)))
             .on_action(cx.listener(|this, _: &OpenBoard, _, cx| {
                 let project = this.cur().map_or_else(|| this.cwd.clone(), |s| s.card_id.and_then(|c| crate::store::with("card", |db| db.card(c))).map_or_else(|| s.cwd.clone(), |c| PathBuf::from(c.project)));
                 this.open_board(project, cx);
@@ -2883,17 +4285,16 @@ impl Render for Moe {
             .on_action(cx.listener(|_, _: &Zoom, window, _| window.zoom_window()))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go(false, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.composer.update(cx, |s, cx| s.focus(window, cx))))
-            // The bar floats over the top strip: the chat and panes start below it, and the
-            // sidebar runs up under it (no root fill, so the window's blur shows).
+            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| this.clear_session_selection(cx)))
+            // The workspace bar stays above the scrollable columns.
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(&p, cx))
                     .child(main_area)
-                    .when(self.current.is_some(), |d| match self.artifact_panel(&p, cx) {
-                        Some(panel) => d.child(div().h_full().pt(z(BAR_H)).child(div().h_full().bg(p.content).child(panel))),
-                        None => d.child(div().h_full().pt(z(BAR_H)).child(div().h_full().bg(p.content).child(self.inspector(&p, cx)))),
+                    .when(self.current.is_some() && board.is_none(), |d| {
+                        d.child(div().h_full().pt(z(BAR_H)).child(div().h_full().bg(p.content).child(self.inspector(&p, viewport, cx))))
                     }),
             )
             .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(&p, cx)))
@@ -2918,8 +4319,7 @@ mod note_tests {
         let buttons = json!({"type": "Box", "props": {"gap": 1}, "children": [btn("Learn more", &json!({})), " ", btn("Dismiss", &json!({"role": "dismiss"}))]});
         let note = json!({"type": "Box", "props": {"flexDirection": "column"}, "children": [{"type": "Box", "children": [text]}, buttons]});
 
-        let (column, copy, btns) = note_split(&note).unwrap();
-        assert!(column);
+        let (copy, btns) = note_split(&note).unwrap();
         assert_eq!(copy.len(), 1);
         assert_eq!(btns.iter().map(|b| ui_text(b)).collect::<Vec<_>>(), ["Learn more", "Dismiss"]);
 
@@ -2930,14 +4330,84 @@ mod note_tests {
     }
 
     #[test]
+    fn heads_up_leading_box_keeps_copy_below_the_title() {
+        let note = json!({
+            "type": "Box", "props": {"flexDirection": "column"},
+            "children": [{
+                "type": "Box", "props": {"alignItems": "flex-start"},
+                "children": [
+                    {"type": "Box", "props": {"flexShrink": 0}, "children": [
+                        {"type": "Svg"}, {"type": "Text", "children": ["Heads up · "]}
+                    ]},
+                    {"type": "Text", "props": {"wrap": "truncate-end"}, "children": ["Long copy that wraps below the heading."]}
+                ]
+            }, {"type": "Box", "children": [{"type": "Box", "children": [
+                btn("Learn more", &json!({})),
+                btn("Dismiss", &json!({"role": "dismiss"})),
+                {"type": "Text", "children": ["Hint"]}
+            ]}]}]
+        });
+
+        let (copy, buttons) = note_split(&note).unwrap();
+        let (title, body) = note_title(copy[0]).unwrap();
+        assert_eq!(title, "Heads up");
+        assert_eq!(ui_text(&body), "Long copy that wraps below the heading.");
+        assert_eq!(ui_text(copy[1]), "Hint");
+        assert_eq!(buttons[1]["props"]["role"], "dismiss");
+    }
+
+    #[test]
     fn row_of_texts_then_buttons_splits_and_others_do_not() {
         let row = json!({"type": "Box", "children": [{"type": "Text", "children": ["hi"]}, btn("Go", &json!({}))]});
-        let (column, copy, btns) = note_split(&row).unwrap();
-        assert!(!column && copy.len() == 1 && btns.len() == 1);
+        let (copy, btns) = note_split(&row).unwrap();
+        assert!(copy.len() == 1 && btns.len() == 1);
 
         let buttons_first = json!({"type": "Box", "children": [btn("Go", &json!({})), {"type": "Text", "children": ["hi"]}]});
         assert!(note_split(&buttons_first).is_none());
         let no_buttons = json!({"type": "Box", "props": {"flexDirection": "column"}, "children": [{"type": "Text", "children": ["a"]}, {"type": "Text", "children": ["b"]}]});
         assert!(note_split(&no_buttons).is_none());
+    }
+
+    #[test]
+    fn linkify_card_refs_rewrites_known_cards_and_skips_code_and_links() {
+        let mut cards = std::collections::HashMap::new();
+        for id in [12, 16, 28] {
+            cards.insert(
+                id,
+                moe_db::Card {
+                    id,
+                    project: "/tmp/moe".into(),
+                    title: format!("Card {id}"),
+                    spec: String::new(),
+                    lane: "done".into(),
+                    urgent: false,
+                    session_key: None,
+                    branch: None,
+                    worktree: None,
+                    lease_epoch: 0,
+                    lease_until: None,
+                    heartbeat_at: None,
+                    attempts: 0,
+                    budget_tokens: None,
+                    spent_tokens: 0,
+                    external_id: None,
+                    note: None,
+                    created_at: 0,
+                    updated_at: 0,
+                },
+            );
+        }
+        assert_eq!(
+            super::linkify_card_refs("A regra do #28 continua (#16) e **#12**.", &cards),
+            "A regra do [#28](moe-card://28) continua ([#16](moe-card://16)) e **[#12](moe-card://12)**."
+        );
+        assert_eq!(
+            super::linkify_card_refs("Ignore `#28`, #999, foo#16, https://a.b/#12 and [#16](https://x).", &cards),
+            "Ignore `#28`, #999, foo#16, https://a.b/#12 and [#16](https://x)."
+        );
+        assert_eq!(
+            super::linkify_card_refs("```\n#28\n```\nFora #28", &cards),
+            "```\n#28\n```\nFora [#28](moe-card://28)"
+        );
     }
 }

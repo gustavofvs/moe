@@ -1,15 +1,12 @@
-//! Claude Desktop's palette (cds tokens, from its CSS: gray-0 #fff, gray-20 #f9f9f9,
-//! border #00000014, text #000000e6 / #000000bf / #0009) mapped onto gpui-component.
-//! `ZOOM` reproduces the 1.2× zoom the user runs Claude at, so CSS pixel values from
-//! the reverse-engineering notes can be used as-is through `z()`.
+//! Moe’s workspace palette and shared scale for native controls.
 
 use gpui::{App, BoxShadow, Hsla, Window, point, px, rgb};
 use gpui_component::{ActiveTheme, Theme};
 
-/// Claude's page zoom on this machine (Electron zoom 1.2: 288 px sidebar → 345.6 pt).
+/// Workspace zoom, shared by the chat, sidebar, and native panels.
 pub const ZOOM: f32 = 1.2;
 
-/// A CSS pixel value from Claude's stylesheet, at Claude's zoom.
+/// Scales workspace spacing and type consistently.
 pub fn z(v: f32) -> gpui::Pixels {
     gpui::px(v * ZOOM)
 }
@@ -18,7 +15,7 @@ pub fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-/// `chrome` is translucent so the window blur shows through the sidebar and title bar.
+/// `chrome` is the surface shared by the sidebar, title bar, and panel headers.
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub chrome: Hsla,
@@ -43,24 +40,32 @@ pub struct Pal {
 
 impl Pal {
     pub fn new(dark: bool) -> Self {
-        // Dark: surface-1 #191919, surface-2 #1f1f1f, popover #303030, text #ffffffed / #ffffff91.
-        if dark {
-            let acc = c(0x4A9DF8);
-            Pal {
-                chrome: c(0x1F1F1F), content: c(0x191919), card: c(0x202020), hover: c(0xFFFFFF).opacity(0.05),
-                fill: c(0xFFFFFF).opacity(0.07), sel: c(0xFFFFFF).opacity(0.12), border: c(0xFFFFFF).opacity(0.10), line: c(0xFFFFFF).opacity(0.08),
-                text: c(0xFFFFFF).opacity(0.93), muted: c(0xFFFFFF).opacity(0.57), subtle: c(0xFFFFFF).opacity(0.40), acc, red: c(0xFA8080), amber: c(0xF2A600),
-                green: c(0x72D071), code_bg: c(0xFFFFFF).opacity(0.05), shadow: c(0x000000).opacity(0.35), dark,
-            }
+        let (chrome, content, card, text, muted, subtle, acc, ink) = if dark {
+            (0x292522, 0x1C1A18, 0x26221F, 0xF4ECE3, 0xCABEB3, 0xA89A8E, 0xE2A486, 0xF2D9C3)
         } else {
-            // Light: surface-1 #fff (content), sidebar #f9f9f9, alpha-1 5%, alpha-2 10%.
-            let acc = c(0x257DE0);
-            Pal {
-                chrome: c(0xF9F9F9), content: c(0xFFFFFF), card: c(0xFFFFFF), hover: c(0x0B0B0B).opacity(0.05),
-                fill: c(0x0B0B0B).opacity(0.05), sel: c(0x0B0B0B).opacity(0.10), border: c(0x000000).opacity(0.08), line: c(0x000000).opacity(0.08),
-                text: c(0x000000).opacity(0.90), muted: c(0x000000).opacity(0.75), subtle: c(0x000000).opacity(0.60), acc, red: c(0xA42528), amber: c(0xE49C06),
-                green: c(0x10A122), code_bg: c(0x0B0B0B).opacity(0.05), shadow: c(0x000000).opacity(0.035), dark,
-            }
+            (0xEEE7DD, 0xFBF8F2, 0xFFFCF6, 0x30251E, 0x5F5147, 0x77645A, 0x9C4C34, 0x432A1A)
+        };
+        let ink = c(ink);
+        let acc = c(acc);
+        Pal {
+            chrome: c(chrome),
+            content: c(content),
+            card: c(card),
+            hover: ink.opacity(0.06),
+            fill: ink.opacity(0.08),
+            sel: acc.opacity(if dark { 0.15 } else { 0.12 }),
+            border: ink.opacity(0.15),
+            line: ink.opacity(0.10),
+            text: c(text),
+            muted: c(muted),
+            subtle: c(subtle),
+            acc,
+            red: c(if dark { 0xF08C83 } else { 0x9F3933 }),
+            amber: c(if dark { 0xE9B261 } else { 0x895B18 }),
+            green: c(if dark { 0x93BD8D } else { 0x3D704A }),
+            code_bg: ink.opacity(0.07),
+            shadow: c(0x1E120A).opacity(if dark { 0.28 } else { 0.08 }),
+            dark,
         }
     }
 
@@ -68,10 +73,14 @@ impl Pal {
         Self::new(cx.theme().mode.is_dark())
     }
 
+    /// Solid fixed color for the left session rail / sidebar (no window vibrancy).
+    pub fn rail(self) -> Hsla {
+        self.chrome
+    }
+
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
         vec![
-            // Claude's composer: 0 4px 20px rgba(0,0,0,.035).
-            BoxShadow { color: self.shadow, offset: point(px(0.), px(4.)), blur_radius: px(20.), spread_radius: px(0.), inset: false },
+            BoxShadow { color: self.shadow, offset: point(px(0.), px(3.)), blur_radius: px(12.), spread_radius: px(0.), inset: false },
         ]
     }
 }
@@ -88,14 +97,14 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         if let Some(m) = mono {
             t.mono_font_family = m.into();
         }
-        // Claude body .9375rem at its zoom.
-        t.font_size = z(15.);
+        t.font_size = z(14.);
         t.radius = z(8.);
         t.radius_lg = z(14.);
         // Code blocks follow light/dark (syntect highlighting).
         t.highlight_theme = if p.dark { gpui_component::highlighter::HighlightTheme::default_dark() } else { gpui_component::highlighter::HighlightTheme::default_light() };
+        let button_ink = c(if p.dark { 0x2A1B14 } else { 0xFFF9F2 });
         let k = &mut t.colors;
-        k.background = gpui::transparent_black();
+        k.background = p.content;
         k.foreground = p.text;
         k.border = p.border;
         k.input = p.border;
@@ -108,13 +117,13 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         k.accent_foreground = p.text;
         k.primary = p.acc;
         k.primary_hover = p.acc.opacity(0.88);
-        k.primary_foreground = c(0xFFFFFF);
+        k.primary_foreground = button_ink;
         k.button_primary = p.acc;
         k.button_primary_hover = p.acc.opacity(0.88);
         k.button_primary_active = p.acc.opacity(0.78);
-        k.button_primary_foreground = c(0xFFFFFF);
-        k.title_bar = gpui::transparent_black();
-        k.title_bar_border = gpui::transparent_black();
+        k.button_primary_foreground = button_ink;
+        k.title_bar = p.chrome;
+        k.title_bar_border = p.line;
         k.popover = p.card;
         k.popover_foreground = p.text;
         k.success = p.green;
@@ -124,5 +133,12 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         k.list_hover = p.hover;
         k.selection = p.acc.opacity(0.30);
         k.ring = p.acc;
+        k.sidebar = p.chrome;
+        k.sidebar_foreground = p.text;
+        k.sidebar_border = p.line;
+        k.sidebar_accent = p.sel;
+        k.sidebar_accent_foreground = p.text;
+        k.sidebar_primary = p.acc;
+        k.sidebar_primary_foreground = button_ink;
     });
 }

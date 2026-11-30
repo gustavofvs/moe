@@ -8,18 +8,20 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnimationExt as _, AnyElement, Bounds, Context, CursorStyle, DragMoveEvent, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{AnimationExt as _, AnyElement, Bounds, Context, CursorStyle, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, Pixels, Point, SharedString, Window, div, prelude::*, px};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::menu::DropdownMenu as _;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use moe_core::{BgTask, Item, TaskStatus};
 
 use crate::app::Moe;
-use crate::bx;
+use crate::ph;
 use crate::theme::{Pal, z};
 use crate::tiles::{Dir, Layout, Node, Pane};
+
+pub(crate) const SPLITTER_HIT: f32 = 10.;
 
 /// State the panes keep across renders.
 pub struct Panels {
@@ -30,6 +32,7 @@ pub struct Panels {
     next_tab: u32,
     /// Pane → how many times it was opened (keys its entrance animation).
     pub opened: HashMap<Pane, u64>,
+    split_drag: Option<SplitDrag>,
     pub term_focus: FocusHandle,
     pub term_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub ticking: bool,
@@ -42,6 +45,7 @@ pub struct Panels {
     /// Alterações: (when read, files with +/−), and the file whose diff is open.
     pub changes: Option<(Instant, Vec<(String, u64, u64)>)>,
     pub change_open: Option<String>,
+    changes_scope: Option<(u64, std::path::PathBuf)>,
     last_save: Option<Instant>,
     /// Tarefas: background tasks expanded to their summary, and "Concluído" folded.
     pub tasks_open: HashSet<String>,
@@ -57,6 +61,7 @@ impl Panels {
             term_tab: HashMap::new(),
             next_tab: 1,
             opened: HashMap::new(),
+            split_drag: None,
             term_focus: cx.focus_handle(),
             term_bounds: Rc::new(Cell::new(Bounds::default())),
             ticking: false,
@@ -67,6 +72,7 @@ impl Panels {
             side_input: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder(placeholder)),
             changes: None,
             change_open: None,
+            changes_scope: None,
             last_save: None,
             tasks_open: HashSet::new(),
             tasks_done_closed: false,
@@ -86,17 +92,14 @@ pub struct TermTab {
     size: (u16, u16),
 }
 
-/// A splitter being dragged: which stack, after which child.
-#[derive(Clone)]
-pub struct SplitDrag {
+/// The divider's initial position and the pointer position when pressed.
+#[derive(Clone, Copy)]
+struct SplitDrag {
+    session: u64,
     stack: u64,
     index: usize,
-}
-
-impl Render for SplitDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
+    start: Pixels,
+    fraction: f32,
 }
 
 /// flex-grow with a weight (GPUI only has flex_grow() = 1).
@@ -109,14 +112,53 @@ fn rgb(c: moe_term::Rgb) -> Hsla {
     gpui::Rgba { r: f32::from(c.r) / 255., g: f32::from(c.g) / 255., b: f32::from(c.b) / 255., a: 1. }.into()
 }
 
+pub fn plugin_icon_path(name: Option<&str>) -> &'static str {
+    match name.unwrap_or("lightning") {
+        "arrow-clockwise" => ph!("arrow-clockwise"),
+        "arrow-down" => ph!("arrow-down"),
+        "arrow-up" => ph!("arrow-up"),
+        "bookmark-simple" => ph!("bookmark-simple"),
+        "chat-circle" => ph!("chat-circle"),
+        "check-circle" => ph!("check-circle"),
+        "check" => ph!("check"),
+        "clock" => ph!("clock"),
+        "columns" => ph!("columns"),
+        "copy-simple" => ph!("copy-simple"),
+        "database" => ph!("database"),
+        "file-text" => ph!("file-text"),
+        "folder-simple" => ph!("folder-simple"),
+        "gear-six" => ph!("gear-six"),
+        "git-branch" => ph!("git-branch"),
+        "git-fork" => ph!("git-fork"),
+        "git-merge" => ph!("git-merge"),
+        "globe-simple" => ph!("globe-simple"),
+        "house" => ph!("house"),
+        "laptop" => ph!("laptop"),
+        "list-checks" => ph!("list-checks"),
+        "paper-plane-tilt" => ph!("paper-plane-tilt"),
+        "pencil-simple" => ph!("pencil-simple"),
+        "plus" => ph!("plus"),
+        "shield" => ph!("shield"),
+        "stop" => ph!("stop"),
+        "terminal-window" => ph!("terminal-window"),
+        "tree-structure" => ph!("tree-structure"),
+        "warning-circle" => ph!("warning-circle"),
+        "wrench" => ph!("wrench"),
+        "x" => ph!("x"),
+        _ => ph!("lightning"),
+    }
+}
+
 pub fn pane_icon(p: Pane) -> &'static str {
     match p {
-        Pane::Changes => bx!("git-branch"),
-        Pane::Browser => bx!("globe"),
-        Pane::Terminal => bx!("terminal"),
-        Pane::Side => bx!("chat"),
-        Pane::Tasks => bx!("list-check"),
-        Pane::Chat | Pane::Picker => bx!("columns"),
+        Pane::Changes => ph!("git-branch"),
+        Pane::Browser => ph!("globe-simple"),
+        Pane::Terminal => ph!("terminal-window"),
+        Pane::Side => ph!("chat-circle"),
+        Pane::Tasks => ph!("list-checks"),
+        Pane::Artifact => ph!("file-text"),
+        Pane::Plugin => ph!("lightning"),
+        Pane::Chat | Pane::Picker => ph!("columns"),
     }
 }
 
@@ -127,6 +169,8 @@ pub fn pane_key(p: Pane) -> &'static str {
         Pane::Terminal => "panel-terminal",
         Pane::Side => "panel-side",
         Pane::Tasks => "panel-tasks",
+        Pane::Artifact => "panel-artifact",
+        Pane::Plugin => "panel-plugin",
         Pane::Chat | Pane::Picker => "panel-pick",
     }
 }
@@ -142,16 +186,17 @@ pub fn pane_shortcut(p: Pane) -> &'static str {
 }
 
 impl Moe {
-    /// The current session's layout (loaded from the database the first time).
-    pub fn layout_of(&self, sid: u64) -> Layout {
-        self.layouts.get(&sid).cloned().unwrap_or_default()
+    pub fn layout_of(&self, sid: u64) -> Option<&Layout> {
+        self.layouts.get(&sid)
     }
 
-    fn layout_mut(&mut self, sid: u64) -> &mut Layout {
+    pub(crate) fn layout_mut(&mut self, sid: u64) -> &mut Layout {
         if !self.layouts.contains_key(&sid) {
             let key = self.sessions.iter().find(|s| s.id == sid).map(|s| s.key.clone()).unwrap_or_default();
             let saved = crate::store::with("tiles", |db| db.setting(&format!("tiles:{key}"))).flatten().and_then(|t| serde_json::from_str::<Layout>(&t).ok());
-            self.layouts.insert(sid, saved.unwrap_or_default());
+            let mut layout = saved.unwrap_or_default();
+            layout.alloc_ids();
+            self.layouts.insert(sid, layout);
         }
         self.layouts.get_mut(&sid).expect("inserted above")
     }
@@ -191,30 +236,93 @@ impl Moe {
         cx.notify();
     }
 
-    /// The title bar's side-area button: open it (with the pane list) or close every pane.
-    pub fn toggle_side_area(&mut self, cx: &mut Context<Self>) {
+    /// Hides or restores the whole dock for the selected session.
+    pub fn toggle_side_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sid) = self.current else { return };
         let flex = self.pane_flex;
-        let l = self.layout_mut(sid);
-        if l.side_open() {
-            l.close_side();
-        } else {
-            l.open_picker(flex);
+        let layout = self.layout_mut(sid);
+        layout.toggle_side(flex);
+        if !layout.side_open() {
+            self.composer.update(cx, |s, cx| s.focus(window, cx));
         }
         self.save_layout(sid, true);
         cx.notify();
     }
 
-    /// The session's tiles, with `chat` as the chat tile.
-    pub fn tiles_view(&mut self, sid: u64, chat: AnyElement, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut layout = self.layout_of(sid);
-        layout.alloc_ids();
-        let browsing = layout.has(Pane::Browser);
-        if !browsing && let Some(w) = &self.panels.web {
-            w.set_visible(false);
+    pub fn show_artifact(&mut self, sid: u64, id: String, version: Option<u32>, cx: &mut Context<Self>) {
+        let flex = self.pane_flex;
+        let layout = self.layout_mut(sid);
+        layout.artifact = Some((id, version));
+        if !layout.shows(Pane::Artifact) {
+            layout.toggle(Pane::Artifact, flex);
+            *self.panels.opened.entry(Pane::Artifact).or_default() += 1;
         }
-        let mut chat = Some(chat);
-        self.node(sid, &layout.root, &mut chat, p, window, cx)
+        self.save_layout(sid, true);
+        cx.notify();
+    }
+
+    pub fn show_plugin_view(&mut self, sid: u64, plugin: String, id: String, cx: &mut Context<Self>) {
+        let flex = self.pane_flex;
+        let layout = self.layout_mut(sid);
+        layout.plugin_view = Some((plugin, id));
+        if !layout.shows(Pane::Plugin) {
+            layout.toggle(Pane::Plugin, flex);
+            *self.panels.opened.entry(Pane::Plugin).or_default() += 1;
+        }
+        self.save_layout(sid, true);
+        cx.notify();
+    }
+
+    pub fn toggle_plugin_view(&mut self, sid: u64, plugin: String, id: String, cx: &mut Context<Self>) {
+        let already_active = self.layout_of(sid).is_some_and(|l| {
+            if !l.shows(Pane::Plugin) {
+                return false;
+            }
+            match &l.plugin_view {
+                Some((p, v)) => p == &plugin && v == &id,
+                None => self.plugins.shared.lock().unwrap().views.keys().next().is_some_and(|(p, v)| p == &plugin && v == &id),
+            }
+        });
+        if already_active {
+            let flex = self.pane_flex;
+            self.layout_mut(sid).toggle(Pane::Plugin, flex);
+            self.save_layout(sid, true);
+            cx.notify();
+        } else {
+            self.show_plugin_view(sid, plugin, id, cx);
+        }
+    }
+
+    fn plugin_views_snapshot(&self) -> Vec<((String, String), moe_plugins::wit_ui::View)> {
+        self.plugins.shared.lock().unwrap().views.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn active_plugin_view<'a>(
+        &self,
+        sid: u64,
+        views: &'a [((String, String), moe_plugins::wit_ui::View)],
+    ) -> Option<&'a ((String, String), moe_plugins::wit_ui::View)> {
+        let wanted = self.layout_of(sid).and_then(|l| l.plugin_view.as_ref());
+        wanted.and_then(|k| views.iter().find(|(vk, _)| vk == k)).or_else(|| views.first())
+    }
+
+    pub fn hide_browser(&mut self) {
+        if let Some(w) = &self.panels.web {
+            w.set_visible(false);
+            self.panels.web_bounds.set(Bounds::default());
+        }
+    }
+
+    /// Loads saved panes before drawing a session for the first time.
+    pub fn tiles_view(&mut self, sid: u64, chat: AnyElement, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let layout = self.layout_mut(sid).clone();
+        if !layout.shows(Pane::Browser) {
+            self.hide_browser();
+        }
+        if !layout.side_open() {
+            return chat;
+        }
+        self.node(sid, &layout.root, &mut Some(chat), p, window, cx)
     }
 
     fn node(&mut self, sid: u64, n: &Node, chat: &mut Option<AnyElement>, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -225,36 +333,66 @@ impl Moe {
             Node::Stack { id, dir, children, .. } => {
                 let stack = *id;
                 let row = *dir == Dir::Row;
-                // The chat's colour shows between the pane cards (no band in the window's chrome colour).
-                let mut el = if row { h_flex() } else { v_flex() }.size_full().min_w_0().min_h_0().bg(p.content);
+                let handles = children.len().saturating_sub(1);
+                let frame = Rc::new(Cell::new(Bounds::default()));
+                let measured = frame.clone();
+                let mut el = if row { h_flex() } else { v_flex() }.relative().size_full().min_w_0().min_h_0().bg(p.content)
+                    .child(gpui::canvas(move |b, _, _| measured.set(b), |_, (), _, _| {}).absolute().inset_0());
+                let axis = move |position: Point<Pixels>| if row { position.x } else { position.y };
+                let total = children.iter().map(Node::flex).sum::<f32>();
+                let mut before = 0.;
                 for (i, c) in children.iter().enumerate() {
                     if i > 0 {
-                        // The splitter between child i-1 and i: an invisible strip that grabs a few px
-                        // (the pane cards' outlines already mark the edge).
+                        let fraction = before / total;
                         let handle = div()
                             .id(SharedString::from(format!("split-{stack}-{i}")))
                             .flex_none()
-                            .when(row, |d| d.w(px(6.)).h_full().cursor(CursorStyle::ResizeLeftRight))
-                            .when(!row, |d| d.h(px(6.)).w_full().cursor(CursorStyle::ResizeUpDown))
-                            .on_drag(SplitDrag { stack, index: i - 1 }, |d, _, _, cx| cx.new(|_| d.clone()));
+                            .self_stretch()
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(row, |d| d.w(px(SPLITTER_HIT)).cursor(CursorStyle::ResizeLeftRight)
+                                .child(div().w(px(1.)).h_full().bg(p.line)))
+                            .when(!row, |d| d.h(px(SPLITTER_HIT)).cursor(CursorStyle::ResizeUpDown))
+                            .hover(move |d| d.bg(p.acc.opacity(0.24)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                this.panels.split_drag = Some(SplitDrag { session: sid, stack, index: i - 1, start: axis(event.position), fraction });
+                                cx.stop_propagation();
+                            }));
                         el = el.child(handle);
                     }
                     let inner = self.node(sid, c, chat, &p, window, cx);
-                    el = el.child(grow(div().flex_shrink(1.).flex_basis(px(0.)).min_w_0().min_h_0().h_full(), c.flex()).child(inner));
+                    let tile = div().flex_shrink(1.).flex_basis(px(0.)).min_w_0().min_h_0().overflow_hidden();
+                    el = el.child(grow(if row { tile.h_full() } else { tile.w_full() }, c.flex()).child(inner));
+                    before += c.flex();
                 }
-                el.on_drag_move::<SplitDrag>(cx.listener(move |this, ev: &DragMoveEvent<SplitDrag>, _, cx| {
-                    let d = ev.drag(cx).clone();
-                    if d.stack != stack {
+                let resize = move |this: &mut Self, point, done, cx: &mut Context<Self>| {
+                    let Some(d) = this.panels.split_drag else { return };
+                    if d.session != sid || d.stack != stack || this.current != Some(sid) {
                         return;
                     }
-                    let b = ev.bounds;
-                    let frac = if row { (ev.event.position.x - b.left()) / b.size.width } else { (ev.event.position.y - b.top()) / b.size.height };
-                    if let Some(s) = this.current {
-                        this.layout_mut(s).drag(stack, d.index, frac);
-                        this.save_layout(s, false);
-                        cx.notify();
+                    if done {
+                        this.panels.split_drag = None;
+                    }
+                    let size = frame.get().size;
+                    let usable = (if row { size.width } else { size.height }) - px(SPLITTER_HIT) * handles as f32;
+                    if usable <= px(0.) {
+                        return;
+                    }
+                    let fraction = d.fraction + (axis(point) - d.start) / usable;
+                    this.layout_mut(sid).drag(stack, d.index, fraction);
+                    this.save_layout(sid, done);
+                    cx.notify();
+                };
+                let (on_move, on_up) = (resize.clone(), resize.clone());
+                el.on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        on_move(this, event.position, false, cx);
                     }
                 }))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| on_up(this, event.position, true, cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| resize(this, event.position, true, cx)))
                 .into_any_element()
             }
         }
@@ -263,66 +401,193 @@ impl Moe {
     /// A pane in its tile: a header (what it is, close) over its content.
     fn pane_tile(&mut self, sid: u64, pane: Pane, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
-        let title = self.i18n.t(pane_key(pane));
+        let plugin_views = self.plugin_views_snapshot();
+        let active_pv = (pane == Pane::Plugin).then(|| self.active_plugin_view(sid, &plugin_views).cloned()).flatten();
+        let title = match &active_pv {
+            Some((_, v)) => v.title.clone(),
+            None => self.i18n.t(pane_key(pane)),
+        };
+        let header_icon = match &active_pv {
+            Some((_, v)) => plugin_icon_path(v.icon.as_deref()),
+            None => pane_icon(pane),
+        };
         let body = match pane {
-            Pane::Picker => self.picker(&p, cx),
+            Pane::Picker => self.picker(sid, &plugin_views, &p, cx),
             Pane::Terminal => self.terminal_panel(sid, &p, window, cx),
             Pane::Browser => self.browser_panel(&p, window, cx),
             Pane::Side => self.side_panel(sid, &p, cx),
             Pane::Changes => self.changes_panel(sid, &p, cx),
             Pane::Tasks => self.tasks_panel(sid, &p, cx),
+            Pane::Artifact => self.artifact_panel(sid, &p, cx).unwrap_or_else(|| div().into_any_element()),
+            Pane::Plugin => self.plugin_view_panel(sid, &plugin_views, &p, cx),
             Pane::Chat => div().into_any_element(),
         };
         let menu_entity = cx.entity();
-        let open_now = self.layout_of(sid).panes();
-        let items: Vec<(Pane, String, bool)> = Pane::MENU.iter().map(|q| (*q, self.i18n.t(pane_key(*q)), open_now.contains(q))).collect();
-        // A card, like Claude Desktop's tiles: 1px outline, rounded, content clipped, room around it.
+        let items: Vec<(Pane, String, bool)> = self.pane_choices(sid).into_iter()
+            .map(|q| (q, self.i18n.t(pane_key(q)), self.layout_of(sid).is_some_and(|l| l.shows(q))))
+            .collect();
+        let active_key_for_menu = self.layout_of(sid).and_then(|l| {
+            l.shows(Pane::Plugin).then(|| {
+                l.plugin_view.clone().or_else(|| plugin_views.first().map(|(k, _)| k.clone()))
+            }).flatten()
+        });
+        let plugin_menu_items: Vec<(String, String, String, bool)> = plugin_views
+            .iter()
+            .map(|((pl, id), v)| {
+                let on = active_key_for_menu.as_ref().is_some_and(|k| k.0 == *pl && k.1 == *id);
+                (pl.clone(), id.clone(), v.title.clone(), on)
+            })
+            .collect();
+        let header_left: AnyElement = if pane == Pane::Plugin && !plugin_views.is_empty() {
+            let active_key = active_pv.as_ref().map(|(k, _)| k);
+            if plugin_views.len() > 1 {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(z(4.))
+                    .overflow_hidden()
+                    .children(plugin_views.iter().enumerate().map(|(idx, ((pl, id), v))| {
+                        let is_active = active_key.is_some_and(|k| k.0 == *pl && k.1 == *id);
+                        let (pl_c, id_c) = (pl.clone(), id.clone());
+                        h_flex()
+                            .id(SharedString::from(format!("pv-tab-{idx}-{pl}-{id}")))
+                            .h(z(24.))
+                            .px(z(8.))
+                            .gap(z(5.))
+                            .rounded(z(6.))
+                            .cursor_pointer()
+                            .text_size(z(12.5))
+                            .when(is_active, |d| d.bg(p.fill).text_color(p.text).font_weight(FontWeight::MEDIUM))
+                            .when(!is_active, |d| d.text_color(p.muted).hover(move |st| st.bg(p.hover).text_color(p.text)))
+                            .child(crate::view::icon(plugin_icon_path(v.icon.as_deref()), crate::view::IC_SM, if is_active { p.text } else { p.muted }))
+                            .child(div().max_w(z(130.)).truncate().child(v.title.clone()))
+                            .when_some(v.badge.as_ref(), |d, b| {
+                                d.child(div().size(z(5.5)).flex_none().rounded_full().bg(crate::view::color_of(&p, b.color)))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.show_plugin_view(sid, pl_c.clone(), id_c.clone(), cx)))
+                    }))
+                    .into_any_element()
+            } else if let Some((_, v)) = &active_pv {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(z(6.))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .h(z(24.))
+                            .px(z(8.))
+                            .gap(z(6.))
+                            .rounded(z(6.))
+                            .bg(p.fill)
+                            .text_color(p.text)
+                            .text_size(z(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(crate::view::icon(header_icon, crate::view::IC_SM, p.text))
+                            .child(div().min_w_0().truncate().child(v.title.clone())),
+                    )
+                    .when_some(v.badge.as_ref(), |d, b| d.child(plugin_badge(b, &p)))
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(z(7.))
+                    .items_center()
+                    .child(crate::view::icon(header_icon, crate::view::IC_MD, p.muted))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .into_any_element()
+            }
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(z(7.))
+                .items_center()
+                .child(crate::view::icon(header_icon, crate::view::IC_MD, p.muted))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .into_any_element()
+        };
+        let header_actions: Vec<AnyElement> = match &active_pv {
+            Some(((pl, _), v)) => v
+                .header_actions
+                .iter()
+                .enumerate()
+                .map(|(idx, bt)| {
+                    let pl_c = pl.clone();
+                    let act = bt.action.clone();
+                    let disabled = bt.disabled;
+                    let tip = bt.label.clone();
+                    let ic = plugin_icon_path(bt.icon.as_deref());
+                    gpui_component::button::Button::new(SharedString::from(format!("pv-ha-{pl}-{idx}")))
+                        .ghost()
+                        .small()
+                        .icon(gpui_component::Icon::empty().path(ic))
+                        .tooltip(tip)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if !disabled {
+                                this.plugin_action(&pl_c, act.clone());
+                            }
+                        }))
+                        .into_any_element()
+                })
+                .collect(),
+            None => vec![],
+        };
         let card = v_flex()
             .size_full()
             .min_w_0()
-            .bg(p.content)
-            .rounded(z(12.))
+            .bg(p.card)
+            .rounded(z(8.))
             .border_1()
             .border_color(p.border)
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(z(36.))
+                    .h(z(34.))
                     .flex_none()
-                    .px(z(10.))
-                    .gap(z(8.))
+                    .px(z(8.))
+                    .gap(z(4.))
+                    .bg(p.chrome)
+                    .font_weight(FontWeight::MEDIUM)
                     .border_b_1()
                     .border_color(p.line)
                     .text_size(z(13.))
                     .text_color(p.muted)
-                    .when(pane != Pane::Picker, |d| d.child(crate::view::icon(pane_icon(pane), 14., p.muted)).child(div().flex_1().min_w_0().truncate().child(title)))
-                    .when(pane == Pane::Picker, |d| d.child(div().flex_1()))
-                    // Claude's "+": every pane as a checkbox item.
+                    .child(header_left)
+                    .children(header_actions)
+                    // Claude's "+": every pane + plugin views as checkbox items.
                     .child(
                         gpui_component::button::Button::new(SharedString::from(format!("pane-add-{pane:?}")))
                             .ghost()
-                            .xsmall()
-                            .icon(gpui_component::Icon::empty().path(bx!("plus")))
+                            .small()
+                            .icon(gpui_component::Icon::empty().path(ph!("plus")))
+                            .tooltip(self.i18n.t("panel-add"))
                             .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu.min_w(z(240.));
                                 for (q, label, on) in &items {
                                     let (e, q) = (menu_entity.clone(), *q);
                                     menu = menu.item(gpui_component::menu::PopupMenuItem::new(format!("{label}   {}", pane_shortcut(q))).checked(*on).on_click(move |_, window, cx| e.update(cx, |m, cx| m.toggle_pane(q, window, cx))));
                                 }
+                                if !plugin_menu_items.is_empty() {
+                                    menu = menu.separator();
+                                    for (pl, vid, label, on) in &plugin_menu_items {
+                                        let (e, pl, vid) = (menu_entity.clone(), pl.clone(), vid.clone());
+                                        menu = menu.item(gpui_component::menu::PopupMenuItem::new(label.clone()).checked(*on).on_click(move |_, _, cx| {
+                                            e.update(cx, |m, cx| m.toggle_plugin_view(sid, pl.clone(), vid.clone(), cx));
+                                        }));
+                                    }
+                                }
                                 menu
                             }),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("pane-x-{pane:?}")))
-                            .size(z(22.))
-                            .rounded(z(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |st| st.bg(p.hover))
-                            .child(crate::view::icon(bx!("x"), 13., p.subtle))
+                        gpui_component::button::Button::new(SharedString::from(format!("pane-x-{pane:?}")))
+                            .ghost()
+                            .small()
+                            .icon(gpui_component::Icon::empty().path(ph!("x")))
+                            .tooltip(self.i18n.t("panel-close"))
                             .on_click(cx.listener(move |this, _, window, cx| this.toggle_pane(pane, window, cx))),
                     ),
             )
@@ -332,14 +597,22 @@ impl Moe {
                 gpui::Animation::new(Duration::from_millis(300)).with_easing(ease_out_quart),
                 |el, t| el.opacity(t).relative().left(px((1. - t) * 24.)),
             );
-        div().size_full().min_w_0().min_h_0().p(z(6.)).child(card).into_any_element()
+        div().size_full().min_w_0().min_h_0().p(z(4.)).child(card).into_any_element()
     }
 
-    /// No pane chosen: the list, centered, with shortcuts (Claude's empty side pane).
-    fn picker(&self, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+    fn pane_choices(&self, sid: u64) -> Vec<Pane> {
+        let mut panes = Pane::MENU.to_vec();
+        if self.sessions.iter().any(|s| s.id == sid && !s.t.artifacts.is_empty()) {
+            panes.push(Pane::Artifact);
+        }
+        panes
+    }
+
+    /// No pane chosen: the list, centered, with shortcuts.
+    fn picker(&self, sid: u64, plugin_views: &[((String, String), moe_plugins::wit_ui::View)], p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         let mut list = v_flex().gap(z(4.)).w_full().max_w(z(340.)).px(z(12.));
-        for q in Pane::MENU {
+        for q in self.pane_choices(sid) {
             let label = self.i18n.t(pane_key(q));
             list = list.child(
                 h_flex()
@@ -356,7 +629,47 @@ impl Moe {
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_pane(q, window, cx))),
             );
         }
-        div().size_full().flex().items_center().justify_center().child(list).into_any_element()
+        if !plugin_views.is_empty() {
+            list = list
+                .child(div().h(z(1.)).my(z(8.)).bg(p.line))
+                .child(
+                    div()
+                        .px(z(10.))
+                        .pb(z(2.))
+                        .text_size(z(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.subtle)
+                        .child(self.i18n.t("panel-plugins-section")),
+                );
+            for (idx, ((pl, id), v)) in plugin_views.iter().enumerate() {
+                let (pl_c, id_c) = (pl.clone(), id.clone());
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("pick-pl-{idx}-{pl}-{id}")))
+                        .h(z(38.))
+                        .px(z(10.))
+                        .gap(z(12.))
+                        .rounded(z(8.))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p.hover))
+                        .child(crate::view::icon(plugin_icon_path(v.icon.as_deref()), 18., p.muted))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_size(z(14.)).text_color(p.text).truncate().child(v.title.clone()))
+                                .when_some(v.subtitle.clone(), |d, sub| {
+                                    d.child(div().text_size(z(11.5)).text_color(p.subtle).truncate().child(sub))
+                                }),
+                        )
+                        .when_some(v.badge.as_ref(), |d, b| d.child(plugin_badge(b, &p)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_plugin_view(sid, pl_c.clone(), id_c.clone(), cx))),
+                );
+            }
+        }
+        div().id("pane-picker").size_full().overflow_y_scroll()
+            .child(div().min_h_full().flex().items_center().justify_center().child(list))
+            .into_any_element()
     }
 
     // ---- Terminal -----------------------------------------------------------------------
@@ -614,7 +927,7 @@ impl Moe {
             loop {
                 cx.background_executor().timer(Duration::from_millis(33)).await;
                 let go = this.update(cx, |this, cx| {
-                    let open = this.current.is_some_and(|s| this.layout_of(s).has(Pane::Terminal));
+                    let open = this.board.is_none() && this.current.and_then(|s| this.layout_of(s)).is_some_and(|l| l.shows(Pane::Terminal));
                     if !open {
                         this.panels.ticking = false;
                         return false;
@@ -683,9 +996,9 @@ impl Moe {
                     .gap(z(4.))
                     .border_b_1()
                     .border_color(p.line)
-                    .child(nav("web-back", bx!("chevron-left"), cx, moe_web::Web::back))
-                    .child(nav("web-fwd", bx!("chevron-right"), cx, moe_web::Web::forward))
-                    .child(nav("web-reload", bx!("revision"), cx, moe_web::Web::reload))
+                    .child(nav("web-back", ph!("caret-left"), cx, moe_web::Web::back))
+                    .child(nav("web-fwd", ph!("caret-right"), cx, moe_web::Web::forward))
+                    .child(nav("web-reload", ph!("arrow-clockwise"), cx, moe_web::Web::reload))
                     .child(div().flex_1().child(Input::new(&self.panels.web_url).small())),
             )
             // The native WKWebView sits over this area. Its frame is set after the frame is
@@ -725,6 +1038,12 @@ impl Moe {
     fn changes_panel(&mut self, sid: u64, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         let cwd = self.sessions.iter().find(|s| s.id == sid).map_or_else(|| self.cwd.clone(), |s| s.cwd.clone());
+        let scope = (sid, cwd.clone());
+        if self.panels.changes_scope.as_ref() != Some(&scope) {
+            self.panels.changes_scope = Some(scope);
+            self.panels.changes = None;
+            self.panels.change_open = None;
+        }
         let stale = self.panels.changes.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(3));
         if stale {
             let out = std::process::Command::new("git").arg("-C").arg(&cwd).args(["diff", "--numstat", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
@@ -807,7 +1126,7 @@ impl Moe {
         // "Running" and a foldable "Finished", each task followed by its children.
         let now = moe_core::now_ms();
         let tree = task_tree(&tasks);
-        let mut sections = v_flex().min_w(z(220.)).px(z(12.)).py(z(12.)).gap(z(32.));
+        let mut sections = v_flex().min_w_0().px(z(12.)).py(z(12.)).gap(z(32.));
         for running in [true, false] {
             let mut rows: Vec<(usize, &BgTask)> = vec![];
             let mut in_section = false;
@@ -825,7 +1144,7 @@ impl Moe {
             let closed = !running && self.panels.tasks_done_closed;
             let mut head = h_flex().id(if running { "bg-running" } else { "bg-finished" }).h(z(24.)).px(z(6.)).gap(z(4.)).text_size(z(12.)).font_weight(FontWeight::MEDIUM).text_color(p.subtle).child(self.i18n.t(if running { "tasks-running" } else { "tasks-finished" }));
             if !running {
-                head = head.cursor_pointer().child(crate::view::icon(if closed { bx!("chevron-right") } else { bx!("chevron-down") }, 12., p.subtle)).on_click(cx.listener(|this, _, _, cx| {
+                head = head.cursor_pointer().child(crate::view::icon(if closed { ph!("caret-right") } else { ph!("caret-down") }, 12., p.subtle)).on_click(cx.listener(|this, _, _, cx| {
                     this.panels.tasks_done_closed = !this.panels.tasks_done_closed;
                     cx.notify();
                 }));
@@ -877,7 +1196,7 @@ impl Moe {
             .hover(move |st| st.bg(p.hover))
             .text_size(z(if top { 14. } else { 12. }))
             .text_color(if top { p.text } else { p.subtle })
-            .child(crate::view::icon(if open { bx!("chevron-down") } else { bx!("chevron-right") }, 12., p.subtle))
+            .child(crate::view::icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 12., p.subtle))
             .child(div().flex_1().min_w_0().truncate().child(moe_core::one_line(&t.title)))
             .child(
                 h_flex()
@@ -988,6 +1307,530 @@ impl Moe {
         self.send_user(id, text, vec![], cx);
         cx.notify();
     }
+
+    // ---- Plugin UI views ----------------------------------------------------------------
+
+    fn plugin_view_panel(
+        &self,
+        sid: u64,
+        plugin_views: &[((String, String), moe_plugins::wit_ui::View)],
+        p: &Pal,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *p;
+        let mono = cx.theme().mono_font_family.clone();
+        let Some(((plugin, view_id), view)) = self.active_plugin_view(sid, plugin_views) else {
+            return div()
+                .id("plugin-view-empty")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(z(24.))
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap(z(8.))
+                        .child(crate::view::icon(ph!("lightning"), 26., p.subtle))
+                        .child(div().text_size(z(13.)).text_color(p.subtle).child(self.i18n.t("panel-plugin-empty"))),
+                )
+                .into_any_element();
+        };
+
+        let mut body = v_flex().w_full().min_w_0().p(z(12.)).gap(z(14.));
+
+        if let Some(sub) = &view.subtitle {
+            body = body.child(
+                div()
+                    .px(z(2.))
+                    .text_size(z(12.))
+                    .text_color(p.subtle)
+                    .child(sub.clone()),
+            );
+        }
+
+        for (si, section) in view.sections.iter().enumerate() {
+            let mut sec_el = v_flex().w_full().min_w_0().gap(z(8.));
+            if section.title.is_some() || section.meta.is_some() {
+                sec_el = sec_el.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px(z(2.))
+                        .gap(z(8.))
+                        .items_center()
+                        .when_some(section.title.clone(), |d, t| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(z(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.subtle)
+                                    .child(t),
+                            )
+                        })
+                        .when_some(section.meta.clone(), |d, m| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono.clone())
+                                    .text_size(z(11.))
+                                    .text_color(p.subtle)
+                                    .child(m),
+                            )
+                        }),
+                );
+            }
+
+            for (bi, block) in section.blocks.iter().enumerate() {
+                let bkey = format!("pv-{plugin}-{view_id}-s{si}-b{bi}");
+                sec_el = sec_el.child(self.plugin_view_block(plugin, &bkey, block, &p, &mono, cx));
+            }
+            body = body.child(sec_el);
+        }
+
+        div()
+            .id(SharedString::from(format!("plugin-view-{plugin}-{view_id}")))
+            .size_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .child(body)
+            .into_any_element()
+    }
+
+    fn plugin_view_block(
+        &self,
+        plugin: &str,
+        bkey: &str,
+        block: &moe_plugins::wit_ui::Block,
+        p: &Pal,
+        mono: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use moe_plugins::wit_ui::Block;
+        let p = *p;
+        match block {
+            Block::Chips(chips) => h_flex()
+                .flex_wrap()
+                .gap(z(6.))
+                .children(chips.iter().enumerate().map(|(ci, ch)| {
+                    let pl = plugin.to_string();
+                    let act = ch.action.clone();
+                    let on = ch.on;
+                    div()
+                        .id(SharedString::from(format!("{bkey}-ch{ci}")))
+                        .px(z(10.))
+                        .py(z(4.))
+                        .rounded(z(7.))
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(z(12.))
+                        .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .when(on, |d| d.bg(p.sel).border_color(p.acc.opacity(0.45)).text_color(p.acc))
+                        .when(!on, |d| {
+                            d.bg(p.chrome)
+                                .border_color(p.line)
+                                .text_color(p.muted)
+                                .hover(move |st| st.bg(p.hover).text_color(p.text))
+                        })
+                        .child(ch.label.clone())
+                        .on_click(cx.listener(move |this, _, _, _| this.plugin_action(&pl, act.clone())))
+                }))
+                .into_any_element(),
+
+            Block::Banner(bn) => {
+                let c = crate::view::color_of(&p, bn.color);
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p(z(10.))
+                    .gap(z(8.))
+                    .rounded(z(8.))
+                    .bg(c.opacity(if p.dark { 0.11 } else { 0.08 }))
+                    .border_1()
+                    .border_color(c.opacity(if p.dark { 0.34 } else { 0.28 }))
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap(z(8.))
+                            .child(div().mt(z(5.)).size(z(7.)).flex_none().rounded_full().bg(c))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(z(3.))
+                                    .child(
+                                        div()
+                                            .text_size(z(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child(bn.title.clone()),
+                                    )
+                                    .when_some(bn.detail.clone(), |d, det| {
+                                        d.child(div().text_size(z(12.)).text_color(p.muted).child(det))
+                                    }),
+                            ),
+                    )
+                    .when(!bn.buttons.is_empty(), |d| {
+                        d.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap(z(6.))
+                                .pl(z(15.))
+                                .children(bn.buttons.iter().enumerate().map(|(bi, bt)| {
+                                    plugin_view_btn(plugin, format!("{bkey}-bb{bi}"), bt, false, &p, cx)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+
+            Block::Stats(stats) => {
+                let mut grid = v_flex().w_full().min_w_0().gap(z(6.));
+                for pair in stats.chunks(2) {
+                    let mut row = h_flex().w_full().min_w_0().gap(z(6.));
+                    for st in pair {
+                        let val_color = st.color.map_or(p.text, |c| crate::view::color_of(&p, c));
+                        row = row.child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .px(z(10.))
+                                .py(z(8.))
+                                .gap(z(2.))
+                                .rounded(z(8.))
+                                .bg(p.chrome)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(
+                                    div()
+                                        .text_size(z(11.))
+                                        .text_color(p.subtle)
+                                        .truncate()
+                                        .child(st.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(z(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(val_color)
+                                        .truncate()
+                                        .child(st.value.clone()),
+                                )
+                                .when_some(st.sub.clone(), |d, sub| {
+                                    d.child(div().text_size(z(11.)).text_color(p.muted).truncate().child(sub))
+                                }),
+                        );
+                    }
+                    grid = grid.child(row);
+                }
+                grid.into_any_element()
+            }
+
+            Block::Actions(buttons) => h_flex()
+                .flex_wrap()
+                .gap(z(6.))
+                .children(buttons.iter().enumerate().map(|(bi, bt)| {
+                    plugin_view_btn(plugin, format!("{bkey}-ab{bi}"), bt, false, &p, cx)
+                }))
+                .into_any_element(),
+
+            Block::Rows(rows) => v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(z(5.))
+                .children(rows.iter().enumerate().map(|(ri, r)| {
+                    let pl = plugin.to_string();
+                    let act = r.action.clone();
+                    let clickable = act.is_some();
+                    let sel = r.selected;
+                    let mut card = h_flex()
+                        .id(SharedString::from(format!("{bkey}-r{ri}")))
+                        .w_full()
+                        .min_w_0()
+                        .px(z(10.))
+                        .py(z(8.))
+                        .gap(z(9.))
+                        .items_center()
+                        .rounded(z(8.))
+                        .border_1()
+                        .when(sel, |d| d.bg(p.sel).border_color(p.acc.opacity(0.45)))
+                        .when(!sel, |d| d.bg(p.chrome).border_color(p.line))
+                        .when(clickable, |d| {
+                            d.cursor_pointer().when(!sel, |d| d.hover(move |st| st.bg(p.hover).border_color(p.border)))
+                        })
+                        .when_some(r.dot, |d, c| {
+                            d.child(div().size(z(7.)).flex_none().rounded_full().bg(crate::view::color_of(&p, c)))
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(z(2.))
+                                .child(
+                                    div()
+                                        .text_size(z(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(r.title.clone()),
+                                )
+                                .when_some(r.subtitle.clone(), |d, sub| {
+                                    d.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(z(11.))
+                                            .text_color(p.muted)
+                                            .truncate()
+                                            .child(sub),
+                                    )
+                                }),
+                        )
+                        .when_some(r.meta.clone(), |d, m| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono.clone())
+                                    .text_size(z(11.))
+                                    .text_color(p.subtle)
+                                    .child(m),
+                            )
+                        })
+                        .when_some(r.badge.as_ref(), |d, b| d.child(plugin_badge(b, &p)))
+                        .when(!r.actions.is_empty(), |d| {
+                            d.child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap(z(4.))
+                                    .children(r.actions.iter().enumerate().map(|(ai, bt)| {
+                                        plugin_view_btn(plugin, format!("{bkey}-r{ri}-a{ai}"), bt, true, &p, cx)
+                                    })),
+                            )
+                        });
+                    if let Some(a) = act {
+                        card = card.on_click(cx.listener(move |this, _, _, _| this.plugin_action(&pl, a.clone())));
+                    }
+                    card
+                }))
+                .into_any_element(),
+
+            Block::Kvs(kvs) => v_flex()
+                .w_full()
+                .min_w_0()
+                .rounded(z(8.))
+                .bg(p.chrome)
+                .border_1()
+                .border_color(p.line)
+                .overflow_hidden()
+                .children(kvs.iter().enumerate().map(|(ki, kv)| {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px(z(10.))
+                        .py(z(6.))
+                        .gap(z(10.))
+                        .items_center()
+                        .when(ki > 0, |d| d.border_t_1().border_color(p.line))
+                        .child(div().flex_none().text_size(z(11.5)).text_color(p.subtle).child(kv.key.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .truncate()
+                                .text_size(z(12.))
+                                .text_color(p.text)
+                                .when(kv.mono, |d| d.font_family(mono.clone()))
+                                .child(kv.value.clone()),
+                        )
+                }))
+                .into_any_element(),
+
+            Block::Code(cb) => v_flex()
+                .w_full()
+                .min_w_0()
+                .rounded(z(8.))
+                .bg(p.code_bg)
+                .border_1()
+                .border_color(p.line)
+                .overflow_hidden()
+                .when_some(cb.title.clone(), |d, t| {
+                    d.child(
+                        div()
+                            .px(z(10.))
+                            .py(z(5.))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .text_size(z(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.subtle)
+                            .child(t),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px(z(10.))
+                        .py(z(8.))
+                        .gap(z(2.))
+                        .font_family(mono.clone())
+                        .text_size(z(11.5))
+                        .text_color(p.text)
+                        .children(cb.text.lines().map(|line| {
+                            let color = if line.starts_with("retagged") || line.starts_with('+') {
+                                p.green
+                            } else if line.starts_with("changed") || line.starts_with('~') {
+                                p.amber
+                            } else if line.starts_with("removed") || line.starts_with('-') {
+                                p.red
+                            } else {
+                                p.text
+                            };
+                            div().w_full().min_w_0().text_color(color).child(line.to_string())
+                        })),
+                )
+                .into_any_element(),
+
+            Block::Text(t) => div()
+                .w_full()
+                .min_w_0()
+                .px(z(2.))
+                .text_size(z(12.5))
+                .text_color(p.muted)
+                .child(t.clone())
+                .into_any_element(),
+
+            Block::Empty(em) => v_flex()
+                .w_full()
+                .py(z(36.))
+                .px(z(16.))
+                .items_center()
+                .justify_center()
+                .gap(z(8.))
+                .when_some(em.icon.as_deref(), |d, ic| {
+                    d.child(crate::view::icon(plugin_icon_path(Some(ic)), 28., p.subtle))
+                })
+                .child(
+                    div()
+                        .text_size(z(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .text_center()
+                        .child(em.title.clone()),
+                )
+                .when_some(em.body.clone(), |d, b| {
+                    d.child(
+                        div()
+                            .max_w(z(280.))
+                            .text_size(z(12.5))
+                            .text_color(p.muted)
+                            .text_center()
+                            .child(b),
+                    )
+                })
+                .when_some(em.status.clone(), |d, st| {
+                    d.child(
+                        h_flex()
+                            .mt(z(4.))
+                            .gap(z(6.))
+                            .items_center()
+                            .child(div().size(z(6.)).rounded_full().bg(p.subtle))
+                            .child(div().text_size(z(12.)).text_color(p.subtle).child(st)),
+                    )
+                })
+                .when(!em.actions.is_empty(), |d| {
+                    d.child(
+                        h_flex()
+                            .mt(z(8.))
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(z(6.))
+                            .children(em.actions.iter().enumerate().map(|(ai, bt)| {
+                                plugin_view_btn(plugin, format!("{bkey}-ea{ai}"), bt, false, &p, cx)
+                            })),
+                    )
+                })
+                .into_any_element(),
+        }
+    }
+}
+
+fn plugin_badge(b: &moe_plugins::wit_ui::Badge, p: &Pal) -> AnyElement {
+    let c = crate::view::color_of(p, b.color);
+    div()
+        .flex_none()
+        .px(z(7.))
+        .py(z(1.5))
+        .rounded_full()
+        .bg(c.opacity(if p.dark { 0.16 } else { 0.12 }))
+        .text_size(z(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c)
+        .child(b.text.clone())
+        .into_any_element()
+}
+
+fn plugin_view_btn(
+    plugin: &str,
+    id: String,
+    bt: &moe_plugins::wit_ui::ViewButton,
+    compact: bool,
+    p: &Pal,
+    cx: &mut Context<Moe>,
+) -> AnyElement {
+    use moe_plugins::wit_ui::ButtonStyle;
+    let p = *p;
+    let pl = plugin.to_string();
+    let act = bt.action.clone();
+    let disabled = bt.disabled;
+    let (bg, hover_bg, fg, border) = match bt.style {
+        ButtonStyle::Primary => (
+            p.acc,
+            p.acc.opacity(0.88),
+            if p.dark { gpui::rgb(0x1C1A18).into() } else { gpui::rgb(0xFFFCF6).into() },
+            p.acc,
+        ),
+        ButtonStyle::Danger => (
+            p.red.opacity(if p.dark { 0.16 } else { 0.11 }),
+            p.red.opacity(if p.dark { 0.25 } else { 0.18 }),
+            p.red,
+            p.red.opacity(0.35),
+        ),
+        ButtonStyle::Secondary => (p.chrome, p.hover, p.text, p.border),
+        ButtonStyle::Ghost => (gpui::transparent_black(), p.hover, p.muted, gpui::transparent_black()),
+    };
+    let mut el = h_flex()
+        .id(SharedString::from(id))
+        .flex_none()
+        .h(z(if compact { 24. } else { 28. }))
+        .px(z(if compact { 8. } else { 10. }))
+        .gap(z(5.))
+        .items_center()
+        .rounded(z(6.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(z(if compact { 11.5 } else { 12. }))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| d.cursor_pointer().hover(move |st| st.bg(hover_bg)))
+        .when_some(bt.icon.as_deref(), |d, ic| {
+            d.child(crate::view::icon(plugin_icon_path(Some(ic)), if compact { 12. } else { crate::view::IC_SM }, fg))
+        })
+        .child(bt.label.clone());
+
+    if !disabled {
+        el = el.on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.plugin_action(&pl, act.clone());
+        }));
+    }
+    el.into_any_element()
 }
 
 /// Tasks depth-first under their parents, as (depth, index); a task whose parent isn't listed

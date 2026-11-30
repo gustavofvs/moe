@@ -1,6 +1,6 @@
 # Moe — Português (Brasil)
 
-composer-placeholder = Descreva o resultado que você quer. Cole ou arraste imagens.
+composer-placeholder = Descreva uma tarefa ou faça uma pergunta
 pick-folder = Escolha a pasta do projeto
 attach = Anexar imagens (⇧⌘A)
 connect-hint = Se o agente pedir login, rode ele uma vez no terminal (claude, codex ou agy) e tente de novo.
@@ -17,8 +17,11 @@ connecting = Iniciando { $name }…
 working = Trabalhando… { $secs }
 worked-for = Trabalhou por { $secs }
 steps = { $done }/{ $total } etapas
-tool-done = concluído
-tool-failed = falhou
+tool-failed = Falhou
+tool-input = Entrada
+tool-output = Saída
+tool-no-output = Sem saída
+tool-waiting = Aguardando o resultado
 # An MCP tool row, as Claude says it; label is "server: tool".
 mcp-used = Usou { $label }
 mcp-using = Usando { $label }
@@ -35,6 +38,27 @@ ask-next-q = Mostrar próxima pergunta
 ask-skipped = Ignorado
 ask-dismiss = Dispensar pergunta
 band-more = Mais opções
+u-send = Enviar
+queue-send = Enviar ao turno atual · ⌘↵ para enfileirar
+queue-count = { $n ->
+    [one] Uma mensagem pendente
+   *[other] { $n } mensagens pendentes
+    }
+queue-steering = Aguardando a próxima etapa
+queue-deferred = Aguardando o fim do turno
+queue-images = { $n ->
+    [one] [Imagem]
+   *[other] [{ $n } imagens]
+    }
+queue-actions = Ações da mensagem pendente
+queue-edit = Editar no campo de mensagem
+queue-now = Enviar agora
+queue-remove = Remover da fila
+queue-expand = Expandir mensagens pendentes
+queue-collapse = Recolher mensagens pendentes
+queue-change-failed = Não foi possível alterar a mensagem. Ela pode já estar a caminho.
+queue-take-back-failed = Não foi possível retirar a mensagem. Pressione Parar ou Esc novamente para interromper o turno.
+chat-latest = Ir para o fim da conversa
 ask-unanswered = A pergunta { $n } não foi respondida
 ask-choose = Escolha uma opção ou pule esta pergunta
 permission = Permissão
@@ -169,19 +193,39 @@ art-open-browser = Abrir no navegador
 act-copy-content = Copiar
 artifacts-n = Artefatos · { $n }
 sum-ran = { $n ->
-    [one] executou um comando
+    [one] executou { $n } comando
    *[other] executou { $n } comandos
 }
-sum-read = leu { $files }
-sum-edited = editou { $files }
+sum-read = { $n ->
+    [one] leu { $n } arquivo
+   *[other] leu { $n } arquivos
+}
+sum-edited = { $n ->
+    [one] editou { $n } arquivo
+   *[other] editou { $n } arquivos
+}
 sum-searched = pesquisou no código
-sum-fetched = pesquisou na web
-sum-tools = carregou ferramentas
-sum-used = usou { $name }
+sum-fetched = { $n ->
+    [one] buscou { $n } página
+   *[other] buscou { $n } páginas
+}
+sum-agents = { $n ->
+    [one] executou { $n } subagente
+   *[other] executou { $n } subagentes
+}
+sum-used = { $n ->
+    [one] usou { $name }
+   *[other] usou { $name } { $n } vezes
+}
 sum-other = { $n ->
-    [one] usou uma ferramenta
+    [one] usou { $n } ferramenta
    *[other] usou { $n } ferramentas
 }
+sum-more = { $n ->
+    [one] e mais { $n } ação
+   *[other] e mais { $n } ações
+}
+sum-failed = { $meta } ({ $n } com falha)
 perm-default = Manual
 perm-acceptEdits = Aceitar edições
 perm-plan = Planejamento
@@ -193,7 +237,17 @@ u-retry = Tentar de novo
 u-edit = Editar
 u-copy = Copiar
 verb-read = Leu
+verb-read-live = Lendo
+verb-read-failed = Falha ao ler
 verb-edited = Editou
+verb-edited-live = Editando
+verb-edited-failed = Falha ao editar
+verb-ran = Executou
+verb-ran-live = Executando
+verb-ran-failed = Falha ao executar
+verb-agent = Executou subagente
+verb-agent-live = Executando subagente
+verb-agent-failed = Falha ao executar o subagente
 m-go = Ir
 m-back = Voltar
 m-forward = Avançar
@@ -204,8 +258,21 @@ m-help = Ajuda
 m-logs = Abrir Logs
 m-plugins-dir = Abrir Pasta de Plugins
 compacting = Compactando sessão…
+compacting-idle = Compactando sessão ociosa…
 compacted = Sessão compactada
 compacted-from = Sessão compactada · de { $tokens } tokens
+compacted-saved = Sessão compactada · economizou { $tokens } tokens
+compacted-idle = Compactada enquanto ociosa
+compacted-idle-from = Compactada enquanto ociosa · de { $tokens } tokens
+compacted-idle-saved = Compactada enquanto ociosa · economizou { $tokens } tokens
+idle-compact-label = Compactação ociosa
+idle-compact-in = em { $t }
+idle-compact-soon = em instantes
+idle-compact-running = compactando…
+idle-compact-at = a partir de { $tokens }
+idle-compact-near-limit = pausada (limite)
+idle-compact-done = concluída
+idle-compact-off = desativada
 mode = Modo
 perm-auto-d = O Claude gerencia decisões de permissão
 perm-default-d = Sempre perguntar antes de fazer alterações
@@ -233,6 +300,7 @@ lane-done = Feito
 card-urgent = Urgente
 card-attempt = tentativa { $n }
 card-move = Mover para
+card-click-open = Clique para abrir
 m-board = Quadro do Projeto
 m-restart = Reiniciar o Moe
 sys-orchestrator = Instruções do orquestrador
@@ -245,6 +313,7 @@ orch-off-hint = liga sozinho quando você pedir algo
 orch-starting = Ligando o orquestrador…
 orch-working = Orquestrador trabalhando
 orch-idle = Orquestrador esperando
+orch-error = Erro no orquestrador
 lane-empty-inbox = O orquestrador põe aqui o que decidir fazer.
 lane-empty-building = Workers trabalhando aparecem aqui.
 lane-empty-validating = O Moe roda os testes do projeto aqui.
@@ -305,10 +374,21 @@ side-empty = Uma conversa ao lado da principal: pergunte sobre ela, explore, sem
 side-placeholder = Pergunte algo sem interromper a conversa principal
 panel-tasks = Tarefas em segundo plano
 panel-pick = Painéis
+session-menu = Opções da sessão
+panel-artifact = Artefatos
+panel-plugin = Plugin
+panel-plugins-section = Plugins
+panel-plugin-empty = Nenhuma visualização de plugin disponível.
+panel-add = Adicionar painel
+panel-close = Fechar painel
+panel-show = Mostrar painéis
+panel-hide = Ocultar painéis
+art-switch = Trocar artefato
+art-versions = Versões do artefato
 panes = Painéis
 activity-panel = Painel de atividades
 changes-none = Nenhuma alteração em relação ao último commit.
-tasks-none = As tarefas em segundo plano aparecem aqui
+tasks-none = Nenhuma tarefa em segundo plano
 tasks-running = Em execução
 tasks-finished = Concluído
 tasks-failed = Falhou
@@ -318,5 +398,38 @@ tasks-no-output = Nenhuma saída capturada.
 term-exited = [o shell terminou: tecle algo para abrir outro]
 orch-agent = Agente principal
 orch-agent-next = Vale na próxima vez que o orquestrador ligar
+orch-restart = Reiniciar orquestrador agora
 orch-workers = Workers
+orch-workers-auto = Igual ao orquestrador
+set-default-engine = Engine padrão do chat
+set-default-engine-hint = Engine usada ao abrir novas conversas.
+set-role-engines = Papéis e modelos
+set-role-engines-hint = Engine e modelo padrão de cada papel (pode ser sobrescrito por projeto no board).
+set-cli-status = CLIs instalados
+set-cli-found = Instalado
+set-cli-missing = Não encontrado
 model-default = Escolha do orquestrador
+ctx-window = Janela de contexto
+ctx-send-hint = Envie uma mensagem para ver o uso de contexto.
+limits-title = Limites de uso
+limits-5h = Sessão (5h)
+limits-7d = Semanal (7d)
+limits-7d-opus = Semanal · Opus
+limits-7d-sonnet = Semanal · Sonnet
+limits-resets-in = renova em { $t }
+err-rate-limit = Limite de uso atingido
+err-connection = Erro de conexão
+err-generic = Algo deu errado
+sel-count = { $n ->
+    [one] 1 selecionado
+   *[other] { $n } selecionados
+    }
+sel-clear = Limpar seleção
+set-copy-cmd = Copiar comando
+set-perm-ui = UI
+set-perm-board = Quadro
+set-perm-copy = Área de transferência
+set-perm-read = Leitura
+set-perm-mcp = MCP
+set-perm-open = Abrir
+set-perm-exec = Executar

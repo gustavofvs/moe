@@ -4,6 +4,8 @@
 //! (`last_flex`), splitters move flex between neighbours, and every session keeps its own
 //! layout.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17,6 +19,8 @@ pub enum Pane {
     Terminal,
     Side,
     Tasks,
+    Artifact,
+    Plugin,
 }
 
 impl Pane {
@@ -59,11 +63,21 @@ pub const MIN_FLEX: f32 = 0.15;
 pub struct Layout {
     pub root: Node,
     next_id: u64,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    last_slots: HashMap<Pane, (usize, f32)>,
+    #[serde(default)]
+    last_side: Option<f32>,
+    #[serde(default)]
+    pub artifact: Option<(String, Option<u32>)>,
+    #[serde(default)]
+    pub plugin_view: Option<(String, String)>,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Layout { root: Node::Stack { id: 1, dir: Dir::Row, flex: 1., children: vec![Node::Tile { pane: Pane::Chat, flex: 1. }] }, next_id: 2 }
+        Layout { root: Node::Stack { id: 1, dir: Dir::Row, flex: 1., children: vec![Node::Tile { pane: Pane::Chat, flex: 1. }] }, next_id: 2, hidden: false, last_slots: HashMap::new(), last_side: None, artifact: None, plugin_view: None }
     }
 }
 
@@ -84,10 +98,13 @@ impl Layout {
         self.panes().contains(&p)
     }
 
-    /// Opens `p` (replacing the picker if it is showing) or closes it when open.
-    /// Side panes go in one column to the right of the chat, like Claude's.
+    /// Shows a hidden pane, opens a closed pane, or closes an already visible pane.
     pub fn toggle(&mut self, p: Pane, last_flex: f32) -> bool {
+        let was_hidden = std::mem::take(&mut self.hidden);
         if self.has(p) {
+            if was_hidden {
+                return true;
+            }
             self.remove(p);
             return false;
         }
@@ -95,69 +112,80 @@ impl Layout {
             self.replace(Pane::Picker, p);
             return true;
         }
+
         let Node::Stack { children, .. } = &mut self.root else { return false };
-        // The side column: the first stack after the chat, made on first use.
-        let side = children.iter_mut().find(|c| matches!(c, Node::Stack { dir: Dir::Column, .. }));
-        match side {
-            Some(Node::Stack { children: col, .. }) => col.push(Node::Tile { pane: p, flex: 1. }),
-            _ => {
-                let id = self.next_id;
-                self.next_id += 1;
-                let Node::Stack { children, .. } = &mut self.root else { unreachable!() };
-                children.push(Node::Stack { id, dir: Dir::Column, flex: last_flex.max(MIN_FLEX), children: vec![Node::Tile { pane: p, flex: 1. }] });
-            }
+        let slot = self.last_slots.get(&p).copied();
+        if let Some(Node::Stack { children: col, .. }) = children.iter_mut().find(|c| matches!(c, Node::Stack { dir: Dir::Column, .. })) {
+            let (index, flex) = slot.unwrap_or((col.len(), 1.));
+            col.insert(index.min(col.len()), Node::Tile { pane: p, flex });
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            let chat = children.iter().find(|c| matches!(c, Node::Tile { pane: Pane::Chat, .. })).map_or(1., Node::flex);
+            let flex = self.last_side.unwrap_or(last_flex).max(MIN_FLEX) * chat;
+            children.push(Node::Stack { id, dir: Dir::Column, flex, children: vec![Node::Tile { pane: p, flex: slot.map_or(1., |(_, f)| f) }] });
         }
         true
     }
 
-    /// Shows the side area with the pane list (no pane chosen yet).
-    pub fn open_picker(&mut self, last_flex: f32) {
-        if !self.panes().iter().any(|p| *p != Pane::Chat) {
+    /// The toolbar hides the dock while retaining its panes, or displays the picker.
+    pub fn toggle_side(&mut self, last_flex: f32) {
+        if self.side_open() {
+            self.hidden = true;
+        } else if self.hidden {
+            self.hidden = false;
+        } else {
             self.toggle(Pane::Picker, last_flex);
         }
     }
 
-    /// True when anything besides the chat is open.
     pub fn side_open(&self) -> bool {
-        self.panes().iter().any(|p| *p != Pane::Chat)
+        !self.hidden && self.panes().iter().any(|p| *p != Pane::Chat)
     }
 
-    /// Closes every side pane.
-    pub fn close_side(&mut self) {
-        for p in self.panes() {
-            if p != Pane::Chat {
-                self.remove(p);
-            }
-        }
+    pub fn shows(&self, p: Pane) -> bool {
+        !self.hidden && self.has(p)
     }
 
     fn replace(&mut self, from: Pane, to: Pane) {
-        fn walk(n: &mut Node, from: Pane, to: Pane) {
+        fn walk(n: &mut Node, from: Pane, to: Pane, weight: Option<f32>) {
             match n {
-                Node::Tile { pane, .. } if *pane == from => *pane = to,
+                Node::Tile { pane, flex } if *pane == from => {
+                    *pane = to;
+                    if let Some(weight) = weight {
+                        *flex = weight;
+                    }
+                }
                 Node::Tile { .. } => {}
-                Node::Stack { children, .. } => children.iter_mut().for_each(|c| walk(c, from, to)),
+                Node::Stack { children, .. } => children.iter_mut().for_each(|c| walk(c, from, to, weight)),
             }
         }
-        walk(&mut self.root, from, to);
+        let weight = self.last_slots.get(&to).map(|(_, flex)| *flex);
+        walk(&mut self.root, from, to, weight);
     }
 
-    pub fn remove(&mut self, p: Pane) {
-        fn walk(n: &mut Node, p: Pane) {
-            if let Node::Stack { children, .. } = n {
-                children.retain(|c| !matches!(c, Node::Tile { pane, .. } if *pane == p));
-                children.iter_mut().for_each(|c| walk(c, p));
-                // Empty stacks go; a stack left with one child keeps it.
-                children.retain(|c| !matches!(c, Node::Stack { children, .. } if children.is_empty()));
+    fn remove(&mut self, p: Pane) {
+        fn walk(n: &mut Node, p: Pane) -> Option<(usize, f32)> {
+            let Node::Stack { children, .. } = n else { return None };
+            if let Some(i) = children.iter().position(|c| matches!(c, Node::Tile { pane, .. } if *pane == p)) {
+                return Some((i, children.remove(i).flex()));
             }
+            let slot = children.iter_mut().find_map(|c| walk(c, p));
+            children.retain(|c| !matches!(c, Node::Stack { children, .. } if children.is_empty()));
+            slot
         }
-        walk(&mut self.root, p);
+        self.last_side = self.side_flex().or(self.last_side);
+        if let Some(slot) = walk(&mut self.root, p) {
+            self.last_slots.insert(p, slot);
+        }
     }
 
-    /// The flex of the side column (what `last_flex` remembers).
+    /// The side column's flex relative to the chat, independent of the split's total weight.
     pub fn side_flex(&self) -> Option<f32> {
         let Node::Stack { children, .. } = &self.root else { return None };
-        children.iter().find(|c| matches!(c, Node::Stack { dir: Dir::Column, .. })).map(Node::flex)
+        let chat = children.iter().find(|c| matches!(c, Node::Tile { pane: Pane::Chat, .. }))?.flex();
+        let side = children.iter().find(|c| matches!(c, Node::Stack { dir: Dir::Column, .. }))?.flex();
+        (chat > 0.).then(|| side / chat)
     }
 
     /// Moves the splitter after child `index` of stack `stack` so it sits at `frac`
@@ -177,8 +205,11 @@ impl Layout {
         let total: f32 = children.iter().map(Node::flex).sum();
         let before: f32 = children[..index].iter().map(Node::flex).sum();
         let pair = children[index].flex() + children[index + 1].flex();
-        let min = MIN_FLEX * total;
-        let a = (frac.clamp(0., 1.) * total - before).clamp(min, (pair - min).max(min));
+        if !frac.is_finite() || pair <= 0. {
+            return;
+        }
+        let min = (MIN_FLEX * total).min(pair / 2.);
+        let a = (frac.clamp(0., 1.) * total - before).clamp(min, pair - min);
         children[index].set_flex(a);
         children[index + 1].set_flex(pair - a);
     }
@@ -208,7 +239,7 @@ mod tests {
     fn panes_open_in_a_side_column_and_close_back_to_the_chat() {
         let mut l = Layout::default();
         assert!(!l.side_open());
-        l.open_picker(0.6);
+        l.toggle_side(0.6);
         assert_eq!(l.panes(), [Pane::Chat, Pane::Picker]);
         l.toggle(Pane::Terminal, 0.6);
         assert_eq!(l.panes(), [Pane::Chat, Pane::Terminal], "the picker becomes the pane");
@@ -232,6 +263,38 @@ mod tests {
         l.drag(1, 0, 0.99);
         let Node::Stack { children, .. } = &l.root else { panic!() };
         assert!(children[1].flex() >= MIN_FLEX * 2. - 1e-4);
+    }
+
+    #[test]
+    fn hiding_and_reopening_preserves_panes_and_splitters() {
+        let mut l = Layout::default();
+        l.toggle(Pane::Terminal, 0.6);
+        l.toggle(Pane::Tasks, 0.6);
+        l.drag(1, 0, 0.60);
+        l.drag(2, 0, 0.28);
+        let shown = l.root.clone();
+
+        l.toggle_side(1.);
+        assert!(!l.side_open());
+        assert!(!l.shows(Pane::Terminal));
+        let mut l: Layout = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert!(l.toggle(Pane::Terminal, 1.));
+        assert_eq!(l.root, shown);
+        assert!(l.shows(Pane::Tasks));
+        l.toggle(Pane::Terminal, 1.);
+        l.toggle(Pane::Terminal, 1.);
+        assert_eq!(l.root, shown, "a closed pane returns to its own slot");
+    }
+
+    #[test]
+    fn restores_old_layouts_and_remembers_side_width_after_last_close() {
+        let mut l: Layout = serde_json::from_str(r#"{"root":{"kind":"stack","id":1,"dir":"row","flex":1,"children":[{"kind":"tile","pane":"chat","flex":1}]},"next_id":2}"#).unwrap();
+        l.toggle(Pane::Terminal, 0.6);
+        l.drag(1, 0, 0.70);
+        let width = l.side_flex();
+        l.toggle(Pane::Terminal, 0.6);
+        l.toggle(Pane::Tasks, 2.);
+        assert_eq!(l.side_flex(), width);
     }
 
     #[test]

@@ -26,8 +26,6 @@ pub struct Session {
     pub queue: Vec<Vec<Value>>,
     /// Session that spawned this one through the sessions MCP.
     pub parent: Option<u64>,
-    /// Typewriter reveal of the streaming answer: (item index, bytes shown).
-    pub reveal: (usize, usize),
     /// Git branch at creation (sidebar groups by it), and whether cwd is the repo's main checkout.
     pub branch_name: Option<String>,
     /// Models the agent offers (from session/new).
@@ -57,11 +55,84 @@ pub struct Session {
     pub worktree: Option<PathBuf>,
     /// Last agent output line applied (holder journal sequence), for reattaching.
     pub last_seq: u64,
-    /// Sent ahead of the next user message, not shown in its bubble (a coordinator's
-    /// instructions when it starts from the user's request).
-    /// Messages sent while a turn was running; each goes out when a turn ends, in order.
-    pub queued: Vec<(String, Vec<moe_core::Img>)>,
+    /// Messages waiting locally or waiting for the agent to confirm it read them.
+    pub queued: Vec<PendingMessage>,
+    pub queue_collapsed: bool,
+    /// Sent ahead of the next user message, not shown in its bubble.
     pub preamble: Option<String>,
+    /// Last `last_activity` timestamp for which idle compaction already ran.
+    pub idle_compacted_at: Option<std::time::SystemTime>,
+    /// True while a background idle `/compact` turn is running (hides TurnEnd/user-bubble noise).
+    pub idle_compacting: bool,
+}
+
+/// Default minimum context tokens before idle compaction arms (matches Claude Code `lss = 200_000`).
+pub const IDLE_COMPACT_MIN_TOKENS: u64 = 200_000;
+/// Floor for `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (matches Claude Code `wVn = 100_000`).
+pub const IDLE_COMPACT_FLOOR_TOKENS: u64 = 100_000;
+/// Fraction of the 1h prompt cache TTL at which idle compaction fires (0.9 × 60m = 54m).
+pub const IDLE_COMPACT_FRACTION: f64 = 0.9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleCompactState {
+    /// Armed: will run `/compact` at `SystemTime` (before the 1h prompt cache expires).
+    Scheduled(std::time::SystemTime),
+    /// Currently running idle compaction.
+    Running,
+    /// Enabled for this Claude session; will arm once context reaches `min_tokens`.
+    BelowThreshold { min_tokens: u64 },
+    /// Paused because Claude's 5h or 7d usage limit is >= 90%.
+    NearLimit,
+    /// Already compacted while idle since the last user turn.
+    Done,
+    /// Explicitly disabled in `~/.claude/settings.json` or env.
+    Disabled,
+    /// Not applicable (non-Claude, 5m cache, busy, or cache already expired).
+    Inactive,
+}
+
+pub fn idle_compact_min_tokens() -> u64 {
+    std::env::var("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(IDLE_COMPACT_MIN_TOKENS)
+        .max(IDLE_COMPACT_FLOOR_TOKENS)
+}
+
+/// Mirrors Claude Code's `autoCompactEnabled` & `idleCompaction` checks (default true).
+pub fn idle_compaction_enabled() -> bool {
+    let env_off = |k: &str| {
+        std::env::var(k).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    };
+    if env_off("DISABLE_COMPACT") || env_off("DISABLE_AUTO_COMPACT") {
+        return false;
+    }
+    let Some(home) = std::env::var_os("HOME") else { return true };
+    let Ok(text) = std::fs::read_to_string(std::path::Path::new(&home).join(".claude/settings.json")) else {
+        return true;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return true };
+    v["autoCompactEnabled"].as_bool() != Some(false) && v["idleCompaction"].as_bool() != Some(false)
+}
+
+pub struct PendingMessage {
+    pub id: u64,
+    pub text: String,
+    pub images: Vec<moe_core::Img>,
+    pub system: Option<String>,
+    pub steering: bool,
+    pub changing: bool,
+    pub take_back_failed: bool,
+}
+
+impl PendingMessage {
+    pub fn new(text: String, images: Vec<moe_core::Img>, system: Option<&str>) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Holder processes can outlive the UI and still emit receipts from an earlier launch.
+        let id = moe_core::now_ms().saturating_mul(1_000) + NEXT.fetch_add(1, Ordering::Relaxed);
+        Self { id, text, images, system: system.map(str::to_string), steering: false, changing: false, take_back_failed: false }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +209,6 @@ impl Session {
             level,
             queue: vec![],
             parent: None,
-            reveal: (usize::MAX, 0),
             branch_name: None,
             models: default_models(agent),
             model: None,
@@ -156,12 +226,77 @@ impl Session {
             worktree: None,
             last_seq: 0,
             preamble: None,
+            idle_compacted_at: None,
+            idle_compacting: false,
             queued: vec![],
+            queue_collapsed: false,
         }
     }
 
+    pub fn idle_compact_state(&self, enabled: bool, limits: Option<&crate::limits::PlanLimits>, now: std::time::SystemTime) -> IdleCompactState {
+        if self.agent != AgentKind::Claude {
+            return IdleCompactState::Inactive;
+        }
+        if self.idle_compacting {
+            return IdleCompactState::Running;
+        }
+        if !enabled {
+            return IdleCompactState::Disabled;
+        }
+        let used = self.t.context.as_ref().map(|c| c.total).filter(|&t| t > 0).unwrap_or(self.t.usage.ctx_used);
+        if self.idle_compacted_at == Some(self.last_activity) {
+            return IdleCompactState::Done;
+        }
+        if self.client.is_none() && used == 0 {
+            return IdleCompactState::Inactive;
+        }
+        let min_tokens = idle_compact_min_tokens();
+        if used < min_tokens {
+            return if used > 0 || self.t.usage.turns > 0 { IdleCompactState::BelowThreshold { min_tokens } } else { IdleCompactState::Inactive };
+        }
+        let has_pending_perm = self.t.items.iter().any(|it| matches!(it, moe_core::Item::Permission(p) if p.answer.is_none()));
+        if self.client.is_none() || self.running || self.connecting || self.t.awake.is_some() || self.t.tasks_running() || !self.queued.is_empty() || has_pending_perm {
+            return IdleCompactState::Inactive;
+        }
+        if limits.is_some_and(crate::limits::PlanLimits::near_limit) {
+            return IdleCompactState::NearLimit;
+        }
+        // Only schedule when a 1h prompt cache is confirmed warm on this live process (matches Claude Code).
+        match idle_compact_schedule(self.t.cache_ttl_secs, self.last_activity, now) {
+            Some(at) => IdleCompactState::Scheduled(at),
+            None => IdleCompactState::Inactive,
+        }
+    }
+}
+
+/// Computes the idle-compaction fire time (90% of a 1h prompt cache TTL = 54 min after activity),
+/// returning `None` if TTL is not 1h or the cache has already expired.
+pub fn idle_compact_schedule(cache_ttl_secs: Option<u64>, last_activity: std::time::SystemTime, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
+    let ttl = cache_ttl_secs.filter(|&t| t >= 3600)?;
+    let expires_at = last_activity + std::time::Duration::from_secs(ttl);
+    if now >= expires_at {
+        return None;
+    }
+    let fire_secs = ((ttl as f64) * IDLE_COMPACT_FRACTION).round() as u64;
+    Some(last_activity + std::time::Duration::from_secs(fire_secs))
+}
+
+impl Session {
+
     pub fn display_title(&self) -> &str {
         self.t.title.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.title)
+    }
+
+    pub fn accept_steer(&mut self, id: u64) {
+        if let Some(i) = self.queued.iter().position(|m| m.id == id && m.steering) {
+            let message = self.queued.remove(i);
+            self.t.items.push(moe_core::Item::User {
+                text: message.text,
+                images: message.images,
+                at: moe_db::now() as u64,
+                system: message.system,
+            });
+        }
     }
 
     pub fn status(&self) -> &'static str {
@@ -184,60 +319,51 @@ impl Session {
     pub fn branch(&self) -> Option<String> {
         self.branch_name.as_ref().map(|b| format!("{}:{b}", self.folder()))
     }
-
-
-    /// Advances the typewriter one frame. Returns true while there is more to show.
-    pub fn tick_reveal(&mut self) -> bool {
-        let Some((idx, text)) = self.t.items.iter().enumerate().rev().find_map(|(i, it)| match it {
-            moe_core::Item::Agent { text, .. } => Some((i, text)),
-            _ => None,
-        }) else {
-            return false;
-        };
-        if self.reveal.0 != idx {
-            // A new answer starts hidden only while streaming; old ones show in full.
-            self.reveal = (idx, if self.running { 0 } else { text.len() });
-        }
-        let len = text.len();
-        if self.reveal.1 >= len {
-            return false;
-        }
-        // Ease toward the end: fast for big backlogs, steady for a trickle.
-        let step = ((len - self.reveal.1) / 6).max(4);
-        let mut to = (self.reveal.1 + step).min(len);
-        while !text.is_char_boundary(to) {
-            to += 1;
-        }
-        self.reveal.1 = to;
-        to < len
-    }
-
-    /// Bytes of item `idx` to show (full unless it is the one being revealed).
-    pub fn shown(&self, idx: usize, len: usize) -> usize {
-        if self.reveal.0 == idx { self.reveal.1.min(len) } else { len }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn typewriter_reveals_on_char_boundaries() {
-        let mut s = Session::new(1, AgentKind::Claude, ".".into(), Level::Full);
-        s.running = true;
-        s.t.push_user("x".into(), vec![]);
-        s.t.apply(&json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ação é ótima, não é? ".repeat(5)}}}));
-        let mut frames = 0;
-        while s.tick_reveal() {
-            frames += 1;
-            let len = s.shown(1, usize::MAX);
-            assert!(frames < 200);
-            if let moe_core::Item::Agent { text, .. } = &s.t.items[1] {
-                assert!(text.is_char_boundary(len));
-            }
-        }
-        assert!(frames > 2);
+    fn steer_receipts_match_by_id_and_preserve_attachments() {
+        let mut s = Session::new(1, AgentKind::Claude, ".".into(), Level::Off);
+        let a = PendingMessage::new("same text".into(), vec![], None);
+        let mut b = PendingMessage::new("same text".into(), vec![moe_core::Img::new("image/png", vec![1, 2, 3])], None);
+        b.steering = true;
+        let id = b.id;
+        s.queued.extend([a, b]);
+
+        s.accept_steer(id);
+        s.accept_steer(id);
+        assert_eq!(s.queued.len(), 1);
+        assert!(matches!(s.t.items.as_slice(), [moe_core::Item::User { images, .. }] if images.len() == 1));
+    }
+
+    #[test]
+    fn idle_compact_schedule_fires_at_90_pct_of_1h_cache() {
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        // 5m cache never schedules idle compaction.
+        assert_eq!(idle_compact_schedule(Some(300), t0, t0 + std::time::Duration::from_secs(60)), None);
+        assert_eq!(idle_compact_schedule(None, t0, t0 + std::time::Duration::from_secs(60)), None);
+        // 1h cache schedules at 54m (3240s) while still warm.
+        let at = idle_compact_schedule(Some(3600), t0, t0 + std::time::Duration::from_secs(600)).unwrap();
+        assert_eq!(at, t0 + std::time::Duration::from_secs(3240));
+        // Past cache expiry (60m), returns None (cache lapsed).
+        assert_eq!(idle_compact_schedule(Some(3600), t0, t0 + std::time::Duration::from_secs(3600)), None);
+    }
+
+    #[test]
+    fn idle_compact_state_tracks_threshold_and_disabled() {
+        let mut s = Session::new(1, AgentKind::Claude, ".".into(), Level::Off);
+        let now = std::time::SystemTime::now();
+        s.t.usage.ctx_used = 18_500;
+        assert_eq!(s.idle_compact_state(false, None, now), IdleCompactState::Disabled);
+        assert_eq!(
+            s.idle_compact_state(true, None, now),
+            IdleCompactState::BelowThreshold { min_tokens: idle_compact_min_tokens() }
+        );
+        s.idle_compacting = true;
+        assert_eq!(s.idle_compact_state(true, None, now), IdleCompactState::Running);
     }
 }

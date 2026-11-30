@@ -42,7 +42,7 @@ pub fn set_wip_limit(project: &Path, n: i64) {
     tracing::info!(project = %project.display(), n, "worker limit set");
     store::with("wip limit", |db| db.set_setting(&format!("wip:{}", project_key(project)), &n.to_string()));
 }
-/// A per-project orchestrator choice: "orch_agent", "worker_agent" or "worker_model".
+/// A per-project orchestrator choice: "orch_agent", "orch_model", "worker_agent" or "worker_model".
 pub fn project_pick(project: &Path, what: &str) -> Option<String> {
     store::with("project pick", |db| db.setting(&format!("{what}:{}", project_key(project)))).flatten().filter(|v| !v.is_empty())
 }
@@ -51,6 +51,22 @@ pub fn project_pick(project: &Path, what: &str) -> Option<String> {
 pub fn set_project_pick(project: &Path, what: &str, value: Option<&str>) {
     tracing::info!(project = %project.display(), what, ?value, "orchestrator choice set");
     store::with("project pick", |db| db.set_setting(&format!("{what}:{}", project_key(project)), value.unwrap_or("")));
+}
+
+/// A global default role choice: "orch_agent", "orch_model", "worker_agent" or "worker_model".
+pub fn global_pick(what: &str) -> Option<String> {
+    store::with("global pick", |db| db.setting(&format!("role:{what}"))).flatten().filter(|v| !v.is_empty())
+}
+
+/// Sets (or, with None, clears) a global default role choice.
+pub fn set_global_pick(what: &str, value: Option<&str>) {
+    tracing::info!(what, ?value, "global role choice set");
+    store::with("global pick", |db| db.set_setting(&format!("role:{what}"), value.unwrap_or("")));
+}
+
+/// Effective choice for `project`: per-project override if set, else global role default.
+pub fn effective_pick(project: &Path, what: &str) -> Option<String> {
+    project_pick(project, what).or_else(|| global_pick(what))
 }
 
 pub const LEASE: Duration = Duration::from_secs(30 * 60);
@@ -93,6 +109,7 @@ fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, St
     let dir = worktree_dir(project, card);
     let branch = format!("moe/card-{card}");
     if dir.join(".git").exists() {
+        link_sibling_deps(project, &dir);
         return Ok((dir, branch));
     }
     if let Some(parent) = dir.parent() {
@@ -105,8 +122,65 @@ fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, St
         git(project, &["worktree", "add", "-b", &branch, &d, base])
     };
     made?;
+    link_sibling_deps(project, &dir);
     tracing::info!(card, dir = %dir.display(), %branch, "worker worktree created");
     Ok((dir, branch))
+}
+
+/// Symlinks sibling dependencies (such as `../lib.deploy`) next to the worker's worktree
+/// so relative path dependencies resolve identically to the main checkout (card #18).
+fn link_sibling_deps(project: &Path, worktree: &Path) {
+    let (Some(proj_parent), Some(wt_parent)) = (project.parent(), worktree.parent()) else { return };
+    let own_name = project.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let mut manifests: Vec<(usize, PathBuf)> = vec![(0, project.join("Cargo.toml")), (0, project.join("package.json"))];
+    if let Ok(rd) = std::fs::read_dir(project) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() || entry.file_name().to_str().is_some_and(|n| n.starts_with('.') || n == "target" || n == "node_modules") {
+                continue;
+            }
+            manifests.push((1, p.join("Cargo.toml")));
+            manifests.push((1, p.join("package.json")));
+            if let Ok(sub) = std::fs::read_dir(&p) {
+                for s in sub.flatten() {
+                    let sp = s.path();
+                    if sp.is_dir() {
+                        manifests.push((2, sp.join("Cargo.toml")));
+                        manifests.push((2, sp.join("package.json")));
+                    }
+                }
+            }
+        }
+    }
+    let mut siblings = std::collections::BTreeSet::new();
+    for (depth, path) in manifests {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let needle = "../".repeat(depth + 1);
+        for token in text.split(['"', '\'']) {
+            let raw = token.strip_prefix("file:").unwrap_or(token);
+            if let Some(rest) = raw.strip_prefix(&needle)
+                && !rest.starts_with("../")
+                && let Some(sib) = rest.split('/').next()
+                && !sib.is_empty()
+                && sib != "."
+                && sib != ".."
+                && sib != own_name
+                && !sib.starts_with("card-")
+            {
+                siblings.insert(sib.to_string());
+            }
+        }
+    }
+    for sib in siblings {
+        let src = proj_parent.join(&sib);
+        let dst = wt_parent.join(&sib);
+        if src.is_dir() && !dst.exists() && dst.symlink_metadata().is_err() {
+            match std::os::unix::fs::symlink(&src, &dst) {
+                Ok(()) => tracing::info!(sibling = %sib, src = %src.display(), dst = %dst.display(), "linked sibling dependency for worker worktree"),
+                Err(e) => tracing::warn!(sibling = %sib, error = %e, "could not symlink sibling dependency"),
+            }
+        }
+    }
 }
 
 /// Starts a new worker's target as an APFS clone of the project's own (ADR 0011): copy-on-write,
@@ -371,15 +445,22 @@ impl Moe {
     fn spawn_coordinator(&mut self, project: PathBuf, request: Option<&str>, cx: &mut Context<Self>) -> u64 {
         let (current, board) = (self.current, self.board.clone());
         let board_now = cards_json(&Self::board_cards(&project), &self.sessions);
-        // The project's main agent, if the user picked one.
-        let agent = project_pick(&project, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
+        // The project's (or global) main agent and model, if the user picked them.
+        let agent = effective_pick(&project, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
+        let model = if project_pick(&project, "orch_agent").is_some() {
+            project_pick(&project, "orch_model")
+        } else {
+            effective_pick(&project, "orch_model")
+        };
         let id = self.create_session(agent, project.clone(), None, cx);
-        let name = project.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let title = self.i18n.ta("orch-session", &[("name", name.into())]);
+        let title = self.i18n.t("orchestrator");
         if let Some(s) = self.session_mut(id) {
             s.role = "coordinator".into();
             s.title = title;
             s.level = moe_core::Level::Off;
+            if model.is_some() {
+                s.model = model;
+            }
         }
         tracing::info!(id, project = %project.display(), "orchestrator started");
         let instructions = coordinator_prompt(&project, &board_now);
@@ -453,9 +534,10 @@ impl Moe {
         self.send_system(cid, text, "note", cx);
     }
 
-    /// After any card change: repaint and let plugins (Backboard) sync.
+    /// After any card change: refresh cache, repaint and let plugins (Backboard) sync.
     pub fn board_changed(&mut self, cx: &mut Context<Self>) {
         self.board_version += 1;
+        self.refresh_cards_cache();
         cx.notify();
     }
 
@@ -618,10 +700,16 @@ impl Moe {
                 }
                 let base = base_branch(&project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
                 let (dir, branch) = ensure_worktree(&project, id, &base)?;
-                // The user's pick for workers wins over the orchestrator's.
-                let picked = project_pick(&project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
+                // The user's pick for workers (project override, else global) wins over the orchestrator's.
+                let proj_worker = project_pick(&project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
+                let picked = proj_worker.or_else(|| global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c)));
                 let agent = picked.or_else(|| a["agent"].as_str().and_then(AgentKind::from_code)).or(caller.map(|c| c.agent)).unwrap_or(self.agent);
-                let model = project_pick(&project, "worker_model").filter(|_| picked.is_some_and(|p| p == agent));
+                let raw_model = if proj_worker.is_some() {
+                    project_pick(&project, "worker_model")
+                } else {
+                    effective_pick(&project, "worker_model")
+                };
+                let model = raw_model.filter(|_| picked.is_some_and(|p| p == agent));
                 let sid = self.create_session(agent, dir.clone(), from, cx);
                 let skey = self.session_mut(sid).map(|s| s.key.clone()).unwrap_or_default();
                 let epoch = store::with("lease", |db| db.lease(id, &skey, Some(&branch), Some(&dir.display().to_string()), LEASE)).ok_or("could not lease the card")?;
@@ -699,14 +787,43 @@ impl Moe {
     /// agents idle past `AGENT_TTL` (the next message reconnects and resumes them).
     pub fn leases_tick(&mut self, cx: &mut Context<Self>) {
         let now = std::time::SystemTime::now();
-        // Not while background tasks run: their results come back to this agent.
-        for s in self.sessions.iter_mut().filter(|s| s.client.is_some() && !s.running && !s.connecting && s.t.awake.is_none() && !s.t.tasks_running()) {
+        let idle_on = self.idle_compaction_enabled;
+        let limits = self.claude_limits.clone();
+        // Idle compaction: fire before the 1h prompt cache expires (at 90% = 54m), and keep
+        // sessions armed for idle compaction alive past AGENT_TTL until they compact.
+        let mut to_compact: Vec<u64> = vec![];
+        let mut any_scheduled = false;
+        for s in &self.sessions {
+            match s.idle_compact_state(idle_on, limits.as_ref(), now) {
+                crate::session::IdleCompactState::Scheduled(at) if now >= at => to_compact.push(s.id),
+                crate::session::IdleCompactState::Scheduled(_) => any_scheduled = true,
+                _ => {}
+            }
+        }
+        for sid in to_compact {
+            self.start_idle_compaction(sid, cx);
+        }
+        // Not while background tasks run (results come back to this agent) or while idle compaction is armed/running.
+        for s in self.sessions.iter_mut().filter(|s| {
+            s.client.is_some()
+                && !s.running
+                && !s.connecting
+                && s.t.awake.is_none()
+                && !s.t.tasks_running()
+                && !matches!(
+                    s.idle_compact_state(idle_on, limits.as_ref(), now),
+                    crate::session::IdleCompactState::Scheduled(_) | crate::session::IdleCompactState::Running
+                )
+        }) {
             if now.duration_since(s.last_activity).is_ok_and(|d| d > AGENT_TTL) {
                 tracing::info!(sid = s.id, key = %s.key, "agent idle past its TTL; stopping it (resumes on the next message)");
                 crate::app::stop_agent(s);
                 s.client = None;
                 s.acp_id = None;
             }
+        }
+        if any_scheduled {
+            cx.notify();
         }
         for s in self.sessions.iter().filter(|s| s.role == "worker" && (s.running || s.connecting)) {
             if let Some(c) = s.card_id.and_then(|c| store::with("card", |db| db.card(c)))
@@ -957,5 +1074,27 @@ mod tests {
         // The user's own git worktree, and a look-alike name next to the root.
         assert!(!is_worker_worktree(Path::new("/Users/me/git/moe-wt/card-2")));
         assert!(!is_worker_worktree(&moe_db::data_dir().join("worktrees-old/card-2")));
+    }
+
+    #[test]
+    fn link_sibling_deps_symlinks_referenced_siblings() {
+        let root = std::env::temp_dir().join(format!("moe-sib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("repos/app.deploy");
+        let sib1 = root.join("repos/lib.deploy");
+        let sib2 = root.join("repos/shared-ui");
+        let wt = root.join("worktrees/app.deploy-1234/card-18");
+        std::fs::create_dir_all(proj.join("crates/cli")).unwrap();
+        std::fs::create_dir_all(&sib1).unwrap();
+        std::fs::create_dir_all(&sib2).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[dependencies]\nlib-deploy = { path = \"../lib.deploy\" }\n").unwrap();
+        std::fs::write(proj.join("crates/cli/Cargo.toml"), "[dependencies]\nshared = { path = \"../../../shared-ui/pkg\" }\n").unwrap();
+
+        link_sibling_deps(&proj, &wt);
+
+        assert_eq!(std::fs::read_link(wt.parent().unwrap().join("lib.deploy")).unwrap(), sib1);
+        assert_eq!(std::fs::read_link(wt.parent().unwrap().join("shared-ui")).unwrap(), sib2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

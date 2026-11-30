@@ -8,6 +8,7 @@
 mod app;
 mod assets;
 mod board_view;
+mod limits;
 mod orchestra;
 mod panels;
 mod tiles;
@@ -179,6 +180,8 @@ fn main() -> Result<()> {
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewSession, None),
             KeyBinding::new("cmd-.", Stop, None),
+            KeyBinding::new("escape", Stop, Some("Composer > Input")),
+            KeyBinding::new("escape", ClearSelection, Some("Moe && !Input")),
             KeyBinding::new("ctrl-cmd-s", ToggleSidebar, None),
             KeyBinding::new("shift-cmd-l", ToggleLang, None),
             KeyBinding::new("cmd-o", OpenFolder, None),
@@ -225,9 +228,9 @@ fn main() -> Result<()> {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(860.), px(560.))),
-                window_background: WindowBackgroundAppearance::Blurred,
-                // Claude's 52 px bar: traffic lights centered in it.
-                titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(20.), px(20.))) }),
+                window_background: WindowBackgroundAppearance::Opaque,
+                // Center traffic lights vertically on the 48pt workspace bar (z(BAR_H) = 40*1.2 = 48pt → center 23.5pt, button_h/2 ≈ 7pt → y = 16.5pt).
+                titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(16.), px(16.5))) }),
                 ..TitleBar::window_options()
             },
             |window, cx| {

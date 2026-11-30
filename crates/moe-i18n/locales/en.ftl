@@ -1,6 +1,6 @@
 # Moe — English
 
-composer-placeholder = Describe the result you want. Paste or drop images.
+composer-placeholder = Describe a task or ask a question
 pick-folder = Choose the project folder
 attach = Attach images (⇧⌘A)
 connect-hint = If the agent needs a login, run it once in a terminal (claude, codex or agy) and try again.
@@ -17,8 +17,11 @@ connecting = Starting { $name }…
 working = Working… { $secs }
 worked-for = Worked for { $secs }
 steps = { $done }/{ $total } steps
-tool-done = finished
-tool-failed = failed
+tool-failed = Failed
+tool-input = Input
+tool-output = Output
+tool-no-output = No output
+tool-waiting = Waiting for the result
 # An MCP tool row, as Claude says it; label is "server: tool".
 mcp-used = Used { $label }
 mcp-using = Using { $label }
@@ -35,6 +38,27 @@ ask-next-q = Show next question
 ask-skipped = Skipped
 ask-dismiss = Dismiss question
 band-more = More options
+u-send = Send
+queue-send = Steer the current turn · ⌘↵ to queue
+queue-count = { $n ->
+    [one] One message pending
+   *[other] { $n } messages pending
+    }
+queue-steering = Waiting for the next step
+queue-deferred = Waiting for the turn to finish
+queue-images = { $n ->
+    [one] [Image]
+   *[other] [{ $n } images]
+    }
+queue-actions = Pending message actions
+queue-edit = Edit in composer
+queue-now = Send now
+queue-remove = Remove from queue
+queue-expand = Expand pending messages
+queue-collapse = Collapse pending messages
+queue-change-failed = Couldn’t change that message. It may already be on its way.
+queue-take-back-failed = Couldn’t take back the message. Press Stop or Esc again to interrupt the turn.
+chat-latest = Jump to latest
 ask-unanswered = Question { $n } is unanswered
 ask-choose = Choose an option or skip this question
 permission = Permission
@@ -172,16 +196,36 @@ sum-ran = { $n ->
     [one] ran a command
    *[other] ran { $n } commands
 }
-sum-read = read { $files }
-sum-edited = edited { $files }
-sum-searched = searched the code
-sum-fetched = searched the web
-sum-tools = loaded tools
-sum-used = used { $name }
+sum-read = { $n ->
+    [one] read a file
+   *[other] read { $n } files
+}
+sum-edited = { $n ->
+    [one] edited a file
+   *[other] edited { $n } files
+}
+sum-searched = searched code
+sum-fetched = { $n ->
+    [one] fetched a page
+   *[other] fetched { $n } pages
+}
+sum-agents = { $n ->
+    [one] ran a subagent
+   *[other] ran { $n } subagents
+}
+sum-used = { $n ->
+    [one] used { $name }
+   *[other] used { $name } { $n } times
+}
 sum-other = { $n ->
     [one] used a tool
    *[other] used { $n } tools
 }
+sum-more = { $n ->
+    [one] and { $n } more action
+   *[other] and { $n } more actions
+}
+sum-failed = { $meta } ({ $n } failed)
 perm-default = Manual
 perm-acceptEdits = Accept edits
 perm-plan = Plan
@@ -193,7 +237,17 @@ u-retry = Retry
 u-edit = Edit
 u-copy = Copy
 verb-read = Read
+verb-read-live = Reading
+verb-read-failed = Failed to read
 verb-edited = Edited
+verb-edited-live = Editing
+verb-edited-failed = Failed to edit
+verb-ran = Ran
+verb-ran-live = Running
+verb-ran-failed = Failed to run
+verb-agent = Ran subagent
+verb-agent-live = Running subagent
+verb-agent-failed = Failed to run subagent
 m-go = Go
 m-back = Back
 m-forward = Forward
@@ -204,8 +258,21 @@ m-help = Help
 m-logs = Open Logs
 m-plugins-dir = Open Plugins Folder
 compacting = Compacting session…
+compacting-idle = Compacting while idle…
 compacted = Compacted session
 compacted-from = Compacted session · from { $tokens } tokens
+compacted-saved = Compacted session · saved { $tokens } tokens
+compacted-idle = Compacted while idle
+compacted-idle-from = Compacted while idle · from { $tokens } tokens
+compacted-idle-saved = Compacted while idle · saved { $tokens } tokens
+idle-compact-label = Idle compaction
+idle-compact-in = in { $t }
+idle-compact-soon = shortly
+idle-compact-running = compacting…
+idle-compact-at = at ≥ { $tokens }
+idle-compact-near-limit = paused (limit)
+idle-compact-done = done
+idle-compact-off = off
 mode = Mode
 perm-auto-d = Claude handles permission decisions
 perm-default-d = Always ask before making changes
@@ -233,6 +300,7 @@ lane-done = Done
 card-urgent = Urgent
 card-attempt = attempt { $n }
 card-move = Move to
+card-click-open = Click to open
 m-board = Project Board
 m-restart = Restart Moe
 sys-orchestrator = Orchestrator instructions
@@ -245,6 +313,7 @@ orch-off-hint = starts by itself when you ask for something
 orch-starting = Starting the orchestrator…
 orch-working = Orchestrator working
 orch-idle = Orchestrator waiting
+orch-error = Orchestrator error
 lane-empty-inbox = The orchestrator puts here what it decides to do.
 lane-empty-building = Working workers show up here.
 lane-empty-validating = Moe runs the project's tests here.
@@ -305,10 +374,21 @@ side-empty = A conversation next to the main one: ask about it, explore, without
 side-placeholder = Ask something without interrupting the main conversation
 panel-tasks = Background tasks
 panel-pick = Panes
+session-menu = Session options
+panel-artifact = Artifacts
+panel-plugin = Plugin
+panel-plugins-section = Plugins
+panel-plugin-empty = No plugin views available.
+panel-add = Add panel
+panel-close = Close panel
+panel-show = Show panels
+panel-hide = Hide panels
+art-switch = Switch artifact
+art-versions = Artifact versions
 panes = Panes
 activity-panel = Activity panel
 changes-none = No changes since the last commit.
-tasks-none = Background tasks appear here
+tasks-none = No background tasks
 tasks-running = Running
 tasks-finished = Finished
 tasks-failed = Failed
@@ -318,5 +398,38 @@ tasks-no-output = No output captured.
 term-exited = [the shell ended: press any key for a new one]
 orch-agent = Main agent
 orch-agent-next = Applies the next time the orchestrator starts
+orch-restart = Restart orchestrator now
 orch-workers = Workers
+orch-workers-auto = Same as orchestrator
+set-default-engine = Default chat engine
+set-default-engine-hint = Engine used for new conversations.
+set-role-engines = Roles & models
+set-role-engines-hint = Default engine and model for each role (can be overridden per project on the board).
+set-cli-status = Installed CLIs
+set-cli-found = Installed
+set-cli-missing = Not found
 model-default = Orchestrator's choice
+ctx-window = Context window
+ctx-send-hint = Send a message to see context usage.
+limits-title = Usage limits
+limits-5h = 5-hour session
+limits-7d = Weekly (7d)
+limits-7d-opus = Weekly · Opus
+limits-7d-sonnet = Weekly · Sonnet
+limits-resets-in = resets in { $t }
+err-rate-limit = Usage limit reached
+err-connection = Connection error
+err-generic = Something went wrong
+sel-count = { $n ->
+    [one] 1 selected
+   *[other] { $n } selected
+    }
+sel-clear = Clear selection
+set-copy-cmd = Copy command
+set-perm-ui = UI
+set-perm-board = Board
+set-perm-copy = Clipboard
+set-perm-read = Read
+set-perm-mcp = MCP
+set-perm-open = Open
+set-perm-exec = Exec
