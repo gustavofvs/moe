@@ -447,7 +447,8 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
     /// Killing an agent that already exited must not signal its (possibly reused) process group.
     #[test]
     fn kill_agent_skips_an_exited_agent() {
-        let secs = 1000 + std::process::id() % 5000;
+        // Not the other test's length: both pgrep/pkill by it while running in parallel.
+        let secs = 6001 + std::process::id() % 3000;
         let dir = std::env::temp_dir();
         let mut c = start_child("/bin/sh", &["-c".into(), format!("sleep {secs} & exit 0")], &dir, true).unwrap();
         while c.try_wait().unwrap().is_none() {
