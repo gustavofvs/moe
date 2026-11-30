@@ -124,12 +124,23 @@ fn ui_paragraph(nodes: &[&serde_json::Value], p: &Pal) -> AnyElement {
     div().w_full().min_w_0().child(gpui::StyledText::new(s).with_highlights(runs)).into_any_element()
 }
 
-/// The text of a plugin UI node: its label, or its strings in order.
+/// The text of a plugin UI node: its label/text/source, or its children's strings in order.
 fn ui_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
-        _ => v["props"]["label"].as_str().map_or_else(|| v["children"].as_array().into_iter().flatten().map(ui_text).collect(), str::to_string),
+        _ => v["props"]["label"]
+            .as_str()
+            .or(v["props"]["text"].as_str())
+            .or(v["props"]["source"].as_str())
+            .map_or_else(|| v["children"].as_array().into_iter().flatten().map(ui_text).collect(), str::to_string),
     }
+}
+
+/// True if `v` or any descendant is a rich node (`Markdown`, `Code`, `Svg`) that must be rendered
+/// through `ui_node` rather than flattened into a plain `ui_paragraph`.
+fn has_rich_node(v: &serde_json::Value) -> bool {
+    matches!(v["type"].as_str(), Some("Markdown" | "Code" | "Svg"))
+        || v["children"].as_array().is_some_and(|kids| kids.iter().any(has_rich_node))
 }
 
 impl Moe {
@@ -183,11 +194,43 @@ impl Moe {
         let titled = keeps.then(|| note_title(copy[0])).flatten();
         let mut inner = v_flex().flex_1().min_w_0().gap(z(5.));
         if let Some((title, first)) = titled {
+            let mut body = v_flex()
+                .id(eid("note-copy", *n))
+                .w_full()
+                .min_w_0()
+                .gap(z(6.))
+                .max_h(z(180.))
+                .overflow_y_scroll()
+                .text_color(p.muted)
+                .child(if has_rich_node(&first) {
+                    self.ui_node(&first, n, p, cx).unwrap_or_else(|| ui_paragraph(&[&first], p))
+                } else {
+                    ui_paragraph(&[&first], p)
+                });
+            for c in &copy[1..] {
+                if has_rich_node(c) {
+                    if let Some(el) = self.ui_node(c, n, p, cx) {
+                        body = body.child(el);
+                    }
+                } else {
+                    body = body.child(ui_paragraph(&[c], p));
+                }
+            }
             inner = inner
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
-                .child(div().id(eid("note-copy", *n)).w_full().min_w_0().max_h(z(140.)).overflow_y_scroll().text_color(p.muted)
-                    .child(ui_paragraph(&[&first], p))
-                    .children(copy[1..].iter().map(|c| ui_paragraph(&[c], p))));
+                .child(body);
+        } else if copy.iter().any(|c| has_rich_node(c)) {
+            let mut body = v_flex().id(eid("note-copy", *n)).w_full().min_w_0().gap(z(6.)).max_h(z(180.)).overflow_y_scroll();
+            for c in &copy {
+                if has_rich_node(c) {
+                    if let Some(el) = self.ui_node(c, n, p, cx) {
+                        body = body.child(el);
+                    }
+                } else {
+                    body = body.child(ui_paragraph(&[c], p));
+                }
+            }
+            inner = inner.child(body);
         } else {
             inner = inner.child(ui_paragraph(&copy, p));
         }
@@ -263,6 +306,43 @@ impl Moe {
                     .when(!primary, |d| d.hover(move |st| st.bg(p2.hover).text_color(p2.text)))
                     .when_some(handle, |d, h| d.cursor_pointer().on_click(cx.listener(move |this, _, _, _| this.agent_ui_press(&plugin, h))))
                     .children(content)
+                    .into_any_element()
+            }
+            "Markdown" => {
+                *n += 1;
+                let text = props["text"].as_str().or(props["source"].as_str()).map_or_else(|| ui_text(node), str::to_string);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_color(p.text)
+                    .child(gpui_component::text::TextView::markdown(eid("band-md", *n), text.trim().to_string()).selectable(true))
+                    .into_any_element()
+            }
+            "Code" => {
+                *n += 1;
+                let src = props["source"].as_str().or(props["text"].as_str()).map_or_else(|| ui_text(node), str::to_string);
+                if src.is_empty() {
+                    return None;
+                }
+                let lang = props["language"].as_str().unwrap_or_default();
+                let lang = if lang == "text" { "" } else { lang };
+                let mono = cx.theme().mono_font_family.clone();
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(z(6.))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.code_bg)
+                    .px(z(8.))
+                    .py(z(6.))
+                    .font_family(mono)
+                    .text_size(z(12.5))
+                    .line_height(z(18.))
+                    .child(super::iobox::code_inline(eid("band-code", *n), &src, lang))
                     .into_any_element()
             }
             "Svg" => {
@@ -399,5 +479,50 @@ mod note_tests {
         assert!(note_split(&buttons_first).is_none());
         let no_buttons = json!({"type": "Box", "props": {"flexDirection": "column"}, "children": [{"type": "Text", "children": ["a"]}, {"type": "Text", "children": ["b"]}]});
         assert!(note_split(&no_buttons).is_none());
+    }
+
+    #[test]
+    fn explaining_and_explained_trees_preserve_markdown_and_code() {
+        // Reconstructed "explaining" shape (no buttons, renders directly as inline text).
+        let explaining = json!({
+            "type": "Box", "props": {"marginTop": 1},
+            "children": [
+                {"type": "Text", "children": ["✦"]},
+                {"type": "Text", "props": {"wrap": "truncate-end", "dimColor": true}, "children": [" ", "Working on a deeper explanation…"]}
+            ]
+        });
+        assert!(note_split(&explaining).is_none());
+        assert!(ui_text(&explaining).contains("Working on a deeper explanation…"));
+
+        // Reconstructed "explained" shape: header box, explanation box (Markdown + Code + Markdown), buttons box.
+        let explained = json!({
+            "type": "Box", "props": {"flexDirection": "column", "marginTop": 1},
+            "children": [
+                {"type": "Box", "props": {"flexDirection": "column", "marginBottom": 1}, "children": [
+                    {"type": "Text", "children": [
+                        {"type": "Text", "props": {"bold": true}, "children": ["Note · "]},
+                        "Short summary line."
+                    ]}
+                ]},
+                {"type": "Box", "props": {"flexDirection": "column", "marginBottom": 1, "marginLeft": 2}, "children": [
+                    {"type": "Markdown", "props": {"text": "**Why it matters** Details about the behavior.\n\n"}},
+                    {"type": "Code", "props": {"source": "step 1 -> step 2", "language": "text", "wrap": "truncate-end"}},
+                    {"type": "Markdown", "props": {"text": "Closing caption.\n\n"}}
+                ]},
+                {"type": "Box", "children": [
+                    btn("Got it", &json!({})),
+                    btn("Ask in chat", &json!({})),
+                    btn("Dismiss", &json!({"role": "dismiss"}))
+                ]}
+            ]
+        });
+        let (copy, btns) = note_split(&explained).unwrap();
+        assert_eq!(copy.len(), 2);
+        assert_eq!(btns.len(), 3);
+        assert!(super::has_rich_node(copy[1]), "explanation box must be routed to ui_node");
+        let text = ui_text(copy[1]);
+        assert!(text.contains("Details about the behavior."));
+        assert!(text.contains("step 1 -> step 2"));
+        assert!(text.contains("Closing caption."));
     }
 }

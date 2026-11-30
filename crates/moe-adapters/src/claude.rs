@@ -760,6 +760,7 @@ impl Translate {
                 if r["subtype"] != "success" {
                     tracing::debug!(rid, error = %r["error"], "claude ui request refused");
                 } else if body["tree"].is_object() {
+                    tracing::debug!(tree = %body["tree"], "plugin_ui AbovePrompt received");
                     self.up(json!({"sessionUpdate": "plugin_ui", "component": "AbovePrompt", "tree": body["tree"]}));
                 } else if press {
                     // A press that drew nothing (stale handle): ask for a fresh band.
