@@ -57,6 +57,7 @@ impl Moe {
         } else {
             indicator.into_any_element()
         };
+        let badge = self.card_badge(s, &p);
         let vis = visible.clone();
         let bulk_ids: Option<Vec<u64>> = (multi_on && self.selected_sessions.len() > 1).then(|| self.selected_sessions.iter().copied().collect());
         h_flex()
@@ -80,6 +81,7 @@ impl Moe {
                 icon_slot(img(format!("agents/{}.svg", s.agent.code())).size(z(15.))).into_any_element()
             })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .when_some(badge, gpui::ParentElement::child)
             .when(s.has_activity(), |d| d.child(div().flex_none().text_right().text_size(z(11.)).text_color(p.subtle).child(ago(s.last_activity))))
             .child(indicator)
             .when_some(leading_card_id(s).and_then(|cid| self.card_popover_for(cid)), |d, pop| {
@@ -127,6 +129,33 @@ impl Moe {
                         .item(PopupMenuItem::new(tr[4].clone()).on_click(act(|m, _, cx| m.delete_current(cx))))
                 }
             })
+    }
+
+    /// The card-state badge of a worker or reviewer row: the board's lane label and colour.
+    fn card_badge(&self, s: &Session, p: &Pal) -> Option<AnyElement> {
+        use super::card_badge::{Badge, badge_kind};
+        let card = self.cards_by_id.get(&leading_card_id(s)?)?;
+        let reviewing = self.sessions.iter().any(|r| r.role == "reviewer" && r.card_id == Some(card.id) && !r.archived);
+        let kind = badge_kind(&s.role, &card.lane, card.note.as_deref(), self.integrating == Some(card.id), reviewing)?;
+        let lane = |l: &str| (self.i18n.t(&format!("lane-{l}")), crate::board_view::lane_accent(l, p));
+        let (ic, (label, color)) = match kind {
+            Badge::Building => (ph!("wrench"), lane("building")),
+            Badge::Validating => (ph!("list-checks"), lane("validating")),
+            Badge::Review => (ph!("shield"), (self.i18n.t("badge-review"), crate::board_view::lane_accent("validating", p))),
+            Badge::Ready => (ph!("check-circle"), lane("ready")),
+            Badge::NeedsYou => (ph!("chat-circle"), lane("needs_you")),
+            Badge::Integrating => (ph!("git-merge"), (self.i18n.t("badge-integrating"), crate::board_view::lane_accent("ready", p))),
+            Badge::Failed => (ph!("warning-circle"), (self.i18n.t("badge-failed"), p.red)),
+        };
+        // Icon-sized rows; the hover card carries the full lane label. Review keeps its word.
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(z(3.))
+                .child(icon(ic, 12., color))
+                .when(kind == Badge::Review, |d| d.child(div().text_size(z(11.)).text_color(color).child(label)))
+                .into_any_element(),
+        )
     }
 
     fn branch_row(&self, key_n: u64, branch: &str, main: bool, last: Option<std::time::SystemTime>, dir: PathBuf, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {

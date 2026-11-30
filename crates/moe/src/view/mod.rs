@@ -19,6 +19,7 @@ use crate::theme::{Pal, z};
 mod artifacts;
 mod ask;
 mod bands;
+mod card_badge;
 mod chat;
 mod chrome;
 mod composer;

@@ -88,7 +88,7 @@ impl Moe {
             s.role = "reviewer".into();
             s.level = moe_core::Level::Off;
             s.card_id = Some(card.id);
-            s.title = format!("review #{} {}", card.id, card.title);
+            s.title = format!("#{} {}", card.id, card.title);
         }
         self.save(sid);
         tracing::info!(card = card.id, sid, "clean-context reviewer started");
@@ -274,11 +274,11 @@ impl Moe {
                 if card.lane != "ready" {
                     return Err(format!("card #{id} is in {}, not ready: only ready cards are integrated", card.lane));
                 }
-                if self.integrating {
+                if self.integrating.is_some() {
                     return Err("another card is being integrated; merges are serial. Try again when it is done.".into());
                 }
                 let branch = card.branch.clone().ok_or("this card has no branch to merge")?;
-                self.integrating = true;
+                self.integrating = Some(id);
                 let project2 = project.clone();
                 cx.spawn(async move |this, cx| {
                     let p = project2.clone();

@@ -151,7 +151,7 @@ pub struct Moe {
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
     pub coord_queue: HashMap<u64, Vec<String>>,
     /// A card is being merged (merges are serial).
-    pub integrating: bool,
+    pub integrating: Option<i64>,
     /// The composer starts with "/": the command list is showing.
     pub slash_open: bool,
     /// The highlighted row of that list.
@@ -296,7 +296,7 @@ impl Moe {
             limits_fetched: None,
             limits_in_flight: false,
             coord_queue: HashMap::new(),
-            integrating: false,
+            integrating: None,
             slash_open: false,
             slash_sel: 0,
             mention_cache: HashMap::new(),
