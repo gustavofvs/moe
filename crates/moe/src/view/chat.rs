@@ -57,7 +57,7 @@ impl Moe {
     fn orchestrator_empty(&self, project: PathBuf, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let p = *p;
-        let cards = Self::board_cards(&project);
+        let cards = self.project_cards(&project);
         let count = |l: &str| cards.iter().filter(|c| c.lane == l).count();
         let stat = |label: String, n: usize, color: Hsla| {
             v_flex()
@@ -185,7 +185,7 @@ impl Moe {
         let gutter_px = gutter;
         let p = *p;
         let s = &self.sessions[si];
-        let rows = transcript_rows(&s.t.items);
+        let rows = std::rc::Rc::new(transcript_rows(&s.t.items)); // once per frame; the row builder below reuses it
         let count = rows.len() + 1; // + the footer (working indicator, queued messages)
         let key = (sid, self.thinking_expanded, self.view_mode);
         if self.list_key != Some(key) {
@@ -204,7 +204,6 @@ impl Moe {
             self.list.clone(),
             cx.processor(move |this, ix: usize, _window, cx| {
                 let Some(si) = this.sessions.iter().position(|s| s.id == sid) else { return div().into_any_element() };
-                let rows = transcript_rows(&this.sessions[si].t.items);
                 tracing::trace!(row = ix, of = rows.len(), "transcript row built");
                 let inner = match rows.get(ix) {
                     Some(&(start, end)) => this.chat_row(si, start, end, ix == 0, &p, cx),

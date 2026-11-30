@@ -314,26 +314,19 @@ impl Moe {
                         }))
                         .context_menu({
                             let (entity, proj) = (cx.entity(), proj.clone());
-                            let limit = crate::orchestra::wip_limit(&proj);
+                            let prefs = self.board_prefs(&proj);
+                            let limit = prefs.wip_max;
                             let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"), i.t("orch-base"));
                             let tr2 = (i.t("orch-agent"), i.t("orch-workers"), i.t("model-default"), i.t("orch-agent-next"));
-                            let orch_agent = crate::orchestra::effective_pick(&proj, "orch_agent").and_then(|c| AgentKind::from_code(&c)).unwrap_or(self.agent);
-                            let orch_model = if crate::orchestra::project_pick(&proj, "orch_agent").is_some() {
-                                crate::orchestra::project_pick(&proj, "orch_model")
-                            } else {
-                                crate::orchestra::effective_pick(&proj, "orch_model")
-                            };
-                            let worker_agent = crate::orchestra::effective_pick(&proj, "worker_agent").and_then(|c| AgentKind::from_code(&c));
-                            let worker_model = if crate::orchestra::project_pick(&proj, "worker_agent").is_some() {
-                                crate::orchestra::project_pick(&proj, "worker_model")
-                            } else {
-                                crate::orchestra::effective_pick(&proj, "worker_model")
-                            };
+                            let orch_agent = prefs.orch_agent.as_deref().and_then(AgentKind::from_code).unwrap_or(self.agent);
+                            let orch_model = prefs.orch_model.clone();
+                            let worker_agent = prefs.worker_agent.as_deref().and_then(AgentKind::from_code);
+                            let worker_model = prefs.worker_model.clone();
                             // Models: what a live session of that agent reported, else the built-in list.
                             let models_of = |a: AgentKind| self.sessions.iter().find(|s| s.agent == a && !s.models.is_empty()).map_or_else(|| crate::session::default_models(a), |s| s.models.clone());
                             let orch_models = models_of(orch_agent);
                             let worker_models = worker_agent.map(models_of).unwrap_or_default();
-                            let base = crate::orchestra::base_branch(&proj);
+                            let base = prefs.base.clone();
                             let running = coord.is_some();
                             move |menu, window, cx| {
                                 let (e1, p1) = (entity.clone(), proj.clone());

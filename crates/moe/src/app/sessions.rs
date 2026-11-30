@@ -186,6 +186,7 @@ impl Moe {
         }
         tracing::info!(id, "session deleted");
         self.sessions.retain(|s| s.id != id);
+        self.forget_session_caches(&HashSet::from([id]));
         self.nav.retain(|n| *n != id);
         self.nav_pos = self.nav.len().saturating_sub(1);
         self.current = None;
@@ -286,7 +287,7 @@ impl Moe {
         self.sessions.retain(|s| !drop_set.contains(&s.id));
         self.nav.retain(|n| !drop_set.contains(n));
         self.nav_pos = self.nav.len().saturating_sub(1);
-        self.segments_cache.retain(|(sid, _), _| !drop_set.contains(sid));
+        self.forget_session_caches(&drop_set);
         if self.current.is_some_and(|c| drop_set.contains(&c)) {
             self.current = None;
         }
@@ -393,6 +394,7 @@ impl Moe {
         self.coord_queue.remove(&id);
         self.open.retain(|(sid, _)| *sid != id);
         tracing::info!(id, coordinator, "session cleared");
+        self.forget_session_caches(&HashSet::from([id]));
         self.save(id);
         cx.notify();
     }

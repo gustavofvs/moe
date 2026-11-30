@@ -380,3 +380,10 @@ fn empty_thoughts_are_ignored_and_errors_deduplicate_preceding_agent_text() {
     t.apply(&json!({"update": {"sessionUpdate": "error", "message": msg}}));
     assert_eq!(t.items.len(), 2);
 }
+
+#[test]
+fn diff_stats_count_lines_missing_from_the_other_side() {
+    let d = Diff { path: "a".into(), old: Some("a\nb\nc\nc".into()), new: "b\nc\nd\nd".into() };
+    assert_eq!(d.stats(), (1, 2));
+    assert_eq!(Diff { path: "a".into(), old: None, new: "x\ny".into() }.stats(), (0, 2));
+}
