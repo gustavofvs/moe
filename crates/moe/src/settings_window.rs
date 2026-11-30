@@ -535,8 +535,20 @@ impl Render for SettingsWindow {
         );
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);
 
+        let sidebar_style = gpui::StyleRefinement::default()
+            .bg(p.chrome)
+            .border_r_1()
+            .border_color(p.line)
+            .pt(px(14.))
+            .pb(px(12.));
+        let header_style = gpui::StyleRefinement::default().pt(px(14.)).pr(px(36.));
         div().size_full().bg(p.content).text_color(p.text).child(
-            Settings::new("settings").sidebar_width(px(200.)).default_selected_index(SelectIndex { page_ix: 0, group_ix: None }).pages([general, plugins_page, agents_page, rules_page, perms_page]),
+            Settings::new("settings")
+                .sidebar_width(px(210.))
+                .sidebar_style(&sidebar_style)
+                .header_style(&header_style)
+                .default_selected_index(SelectIndex { page_ix: 0, group_ix: None })
+                .pages([general, plugins_page, agents_page, rules_page, perms_page]),
         )
     }
 }
