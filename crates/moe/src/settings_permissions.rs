@@ -17,6 +17,8 @@ use crate::theme::Pal;
 pub struct Edit {
     pub ix: usize,
     pub verdict: Verdict,
+    /// Scope: `None` is global.
+    pub project: Option<String>,
     pub tool: Entity<InputState>,
     pub pattern: Entity<InputState>,
 }
@@ -39,20 +41,40 @@ pub fn grouped(rules: &[PermRule]) -> Vec<(Option<String>, Vec<usize>)> {
     out
 }
 
+/// The scope after `current`: global, then each project in turn, then global again.
+pub fn next_scope(scopes: &[String], current: Option<&str>) -> Option<String> {
+    match current {
+        None => scopes.first().cloned(),
+        Some(c) => scopes.iter().position(|s| s == c).and_then(|i| scopes.get(i + 1)).cloned(),
+    }
+}
+
 /// The rules with `edit` applied; `None` when the tool is empty (a rule needs one).
-pub fn edited(rules: &[PermRule], ix: usize, verdict: Verdict, tool: &str, pattern: &str) -> Option<Vec<PermRule>> {
+pub fn edited(rules: &[PermRule], ix: usize, verdict: Verdict, tool: &str, pattern: &str, project: Option<String>) -> Option<Vec<PermRule>> {
     let tool = tool.trim();
     if tool.is_empty() || ix >= rules.len() {
         return None;
     }
     let mut out = rules.to_vec();
     out[ix].verdict = verdict;
+    out[ix].project = project;
     out[ix].tool = tool.to_string();
     out[ix].pattern = Some(pattern.trim().to_string()).filter(|p| !p.is_empty());
     Some(out)
 }
 
 impl SettingsWindow {
+    /// Projects a rule can be scoped to: the sidebar's, plus any a stored rule already names.
+    fn scopes(&self, cx: &gpui::App, rules: &[PermRule]) -> Vec<String> {
+        let mut out: Vec<String> = self.main_handle().read(cx).projects.iter().map(|p| p.display().to_string()).collect();
+        for p in rules.iter().filter_map(|r| r.project.clone()) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     fn start_edit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.main_rules(cx).get(ix).cloned() else { return };
         let (tool, pattern) = (r.tool.clone(), r.pattern.clone().unwrap_or_default());
@@ -66,14 +88,14 @@ impl SettingsWindow {
             s.set_value(pattern, window, cx);
             s
         });
-        self.perms_mut().edit = Some(Edit { ix, verdict: r.verdict, tool, pattern });
+        self.perms_mut().edit = Some(Edit { ix, verdict: r.verdict, project: r.project.clone(), tool, pattern });
         cx.notify();
     }
 
     fn save_edit(&mut self, cx: &mut Context<Self>) {
         let Some(e) = self.perms_mut().edit.as_ref() else { return };
-        let (ix, verdict, tool, pattern) = (e.ix, e.verdict, e.tool.read(cx).value().to_string(), e.pattern.read(cx).value().to_string());
-        if let Some(rules) = edited(&self.main_rules(cx), ix, verdict, &tool, &pattern) {
+        let (ix, verdict, project, tool, pattern) = (e.ix, e.verdict, e.project.clone(), e.tool.read(cx).value().to_string(), e.pattern.read(cx).value().to_string());
+        if let Some(rules) = edited(&self.main_rules(cx), ix, verdict, &tool, &pattern, project) {
             self.main_handle().update(cx, |m, cx| m.set_perm_rules(rules, cx));
             self.perms_mut().edit = None;
         }
@@ -94,7 +116,8 @@ impl SettingsWindow {
 pub fn page(w: &mut SettingsWindow, i: &I18n, p: Pal, cx: &mut Context<SettingsWindow>) -> SettingPage {
     let rules = w.main_rules(cx);
     let this = cx.entity();
-    let editing = w.perms_mut().edit.as_ref().map(|e| (e.ix, e.verdict, e.tool.clone(), e.pattern.clone()));
+    let editing = w.perms_mut().edit.as_ref().map(|e| (e.ix, e.verdict, e.project.clone(), e.tool.clone(), e.pattern.clone()));
+    let scopes = w.scopes(cx, &rules);
     let t = |k: &str| gpui::SharedString::from(i.t(k));
     let (allow_t, deny_t, edit_t, remove_t, save_t, cancel_t, empty_t, global_t) =
         (t("set-permissions-allow"), t("set-permissions-deny"), t("set-permissions-edit"), t("set-permissions-remove"), t("set-permissions-save"), t("set-permissions-cancel"), t("set-permissions-empty"), t("set-permissions-global"));
@@ -112,8 +135,10 @@ pub fn page(w: &mut SettingsWindow, i: &I18n, p: Pal, cx: &mut Context<SettingsW
                 let r = &rules[ix];
                 let (word, color) = if r.verdict == Verdict::Allow { (allow_t.clone(), p.green) } else { (deny_t.clone(), p.red) };
                 let row = h_flex().gap(px(8.)).items_center().px(px(10.)).py(px(6.)).rounded(px(8.)).border_1().border_color(p.line).bg(p.card);
-                if let Some((eix, verdict, tool, pattern)) = editing.clone().filter(|e| e.0 == ix) {
-                    let (v1, s1, c1) = (this.clone(), this.clone(), this.clone());
+                if let Some((eix, verdict, project, tool, pattern)) = editing.clone().filter(|e| e.0 == ix) {
+                    let (v1, s1, c1, g1) = (this.clone(), this.clone(), this.clone(), this.clone());
+                    let scopes = scopes.clone();
+                    let scope_label = project.as_deref().map_or_else(|| global_t.to_string(), Moe::scope_name);
                     let (vw, vc) = if verdict == Verdict::Allow { (allow_t.clone(), p.green) } else { (deny_t.clone(), p.red) };
                     sec = sec.child(
                         row.child(
@@ -126,6 +151,14 @@ pub fn page(w: &mut SettingsWindow, i: &I18n, p: Pal, cx: &mut Context<SettingsW
                                 });
                             }),
                         )
+                        .child(Button::new(gpui::ElementId::Integer(eix as u64 + 75_000)).small().outline().label(scope_label).on_click(move |_, _, cx| {
+                            g1.update(cx, |s, cx| {
+                                if let Some(e) = s.perms_mut().edit.as_mut() {
+                                    e.project = next_scope(&scopes, e.project.as_deref());
+                                }
+                                cx.notify();
+                            });
+                        }))
                         .child(div().w(px(120.)).child(Input::new(&tool).small()))
                         .child(div().flex_1().child(Input::new(&pattern).small()))
                         .child(Button::new(gpui::ElementId::Integer(eix as u64 + 71_000)).small().label(save_t.clone()).on_click(move |_, _, cx| s1.update(cx, SettingsWindow::save_edit)))
@@ -171,9 +204,20 @@ mod tests {
     #[test]
     fn edit_applies_and_rejects_empty_tool() {
         let rules = [rule(None, "Bash")];
-        let out = edited(&rules, 0, Verdict::Deny, " Bash ", " rm* ").unwrap();
+        let out = edited(&rules, 0, Verdict::Deny, " Bash ", " rm* ", Some("/a".into())).unwrap();
+        assert_eq!(out[0].project.as_deref(), Some("/a"));
+        assert_eq!(edited(&out, 0, Verdict::Deny, "Bash", "rm*", None).unwrap()[0].project, None);
         assert_eq!((out[0].verdict, out[0].tool.as_str(), out[0].pattern.as_deref()), (Verdict::Deny, "Bash", Some("rm*")));
-        assert_eq!(edited(&rules, 0, Verdict::Allow, "Bash", "  ").unwrap()[0].pattern, None);
-        assert!(edited(&rules, 0, Verdict::Allow, " ", "x").is_none() && edited(&rules, 3, Verdict::Allow, "Bash", "").is_none());
+        assert_eq!(edited(&rules, 0, Verdict::Allow, "Bash", "  ", None).unwrap()[0].pattern, None);
+        assert!(edited(&rules, 0, Verdict::Allow, " ", "x", None).is_none() && edited(&rules, 3, Verdict::Allow, "Bash", "", None).is_none());
+    }
+
+    #[test]
+    fn scope_cycles_global_projects_global() {
+        let scopes = vec!["/a".to_string(), "/b".to_string()];
+        assert_eq!(next_scope(&scopes, None).as_deref(), Some("/a"));
+        assert_eq!(next_scope(&scopes, Some("/a")).as_deref(), Some("/b"));
+        assert_eq!(next_scope(&scopes, Some("/b")), None);
+        assert_eq!(next_scope(&[], None), None);
     }
 }

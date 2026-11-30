@@ -5,7 +5,7 @@ use std::path::Path;
 
 use gpui::Context;
 use moe_core::Item;
-use moe_core::permrules::{PermRule, Verdict, decide, rule_from_request};
+use moe_core::permrules::{PermRule, Verdict, auto_verdict, rule_from_request};
 use moe_i18n::I18n;
 
 use crate::session::Session;
@@ -36,15 +36,20 @@ fn answer_verdict(s: &mut Session, idx: usize, verdict: Verdict, note: impl FnOn
     true
 }
 
-/// Answers permission `idx` from a matching rule; true when one did.
+/// Answers permission `idx` from a matching rule, or from the session's "Always allow"; true when answered.
 pub(super) fn rule_answer(s: &mut Session, idx: usize, rules: &[PermRule], project: &str, i: &I18n) -> bool {
     let cwd = s.cwd.display().to_string();
     let Some(Item::Permission(p)) = s.t.items.get(idx) else { return false };
     let Some(tool) = p.tool.as_deref().filter(|_| p.answer.is_none() && p.questions.is_empty()) else { return false };
-    let Some(rule) = decide(rules, project, &cwd, tool, p.target.as_deref()).cloned() else { return false };
-    tracing::info!(sid = s.id, rule = %rule.label(), verdict = ?rule.verdict, "permission answered by rule");
-    let key = if rule.verdict == Verdict::Allow { "perm-by-rule-allow" } else { "perm-by-rule-deny" };
-    answer_verdict(s, idx, rule.verdict, || i.ta(key, &[("rule", rule.label().into())]))
+    let Some((verdict, rule)) = auto_verdict(rules, project, &cwd, tool, p.target.as_deref(), p.session_always) else { return false };
+    let rule = rule.cloned();
+    tracing::info!(sid = s.id, rule = ?rule.as_ref().map(PermRule::label), ?verdict, "permission answered automatically");
+    let note = || match (&rule, verdict) {
+        (Some(r), Verdict::Allow) => i.ta("perm-by-rule-allow", &[("rule", r.label().into())]),
+        (Some(r), Verdict::Deny) => i.ta("perm-by-rule-deny", &[("rule", r.label().into())]),
+        (None, _) => i.t("perm-session-always"),
+    };
+    answer_verdict(s, idx, verdict, note)
 }
 
 impl Moe {

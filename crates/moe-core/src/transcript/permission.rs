@@ -32,6 +32,9 @@ pub struct Permission {
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// The user chose "Always allow" for this tool earlier in the session: the app allows it unless a rule denies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_always: bool,
     pub options: Vec<PermOption>,
     /// Name of the option picked, once answered.
     pub answer: Option<String>,
@@ -250,6 +253,7 @@ impl Transcript {
             command: command_of(&tc["rawInput"]),
             tool: tool.map(str::to_string),
             target: tool.and_then(|t| crate::permrules::main_argument(t, &tc["rawInput"])),
+            session_always: tc["_meta"]["moe"]["sessionAlways"].as_bool().unwrap_or(false),
             options,
             answer: None,
             questions: questions_of(&tc["_meta"]["moe"]["questions"]),

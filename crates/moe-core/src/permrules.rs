@@ -178,6 +178,14 @@ pub fn decide<'a>(rules: &'a [PermRule], project: &str, cwd: &str, tool: &str, t
     ok.then_some(first)
 }
 
+/// What answers a request on its own: a rule, else the session's "Always allow" (a deny rule beats it).
+pub fn auto_verdict<'a>(rules: &'a [PermRule], project: &str, cwd: &str, tool: &str, target: Option<&str>, session_always: bool) -> Option<(Verdict, Option<&'a PermRule>)> {
+    match decide(rules, project, cwd, tool, target) {
+        Some(r) => Some((r.verdict, Some(r))),
+        None => session_always.then_some((Verdict::Allow, None)),
+    }
+}
+
 /// The rule "Always in this project" / "Never" creates: the tool and the exact argument.
 /// Paths under `cwd` are saved relative to it, so the rule also holds in the project's worktrees.
 pub fn rule_from_request(verdict: Verdict, tool: &str, target: Option<&str>, project: &str, cwd: &str) -> PermRule {
@@ -307,5 +315,14 @@ mod tests {
         let path = rule_from_request(Verdict::Allow, "Edit", Some("/p/src/[a]*.rs"), "/p", "/p");
         assert!(path.matches("Edit", Some("/p/src/[a]*.rs"), "/p") && !path.matches("Edit", Some("/p/src/[a]x.rs"), "/p"));
         assert!(glob("a\\*b", "a*b") && !glob("a\\*b", "axb") && glob("a\\\\b", "a\\b"));
+    }
+
+    #[test]
+    fn session_always_never_overrides_a_deny_rule() {
+        let rules = vec![rule(Verdict::Deny, "Bash", Some("rm -rf build"), Some("/p"))];
+        let v = |cmd, always| auto_verdict(&rules, "/p", "/p", "Bash", Some(cmd), always).map(|(v, _)| v);
+        assert_eq!(v("rm -rf build", true), Some(Verdict::Deny));
+        assert_eq!(v("ls", true), Some(Verdict::Allow));
+        assert_eq!(v("ls", false), None);
     }
 }

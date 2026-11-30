@@ -543,3 +543,4 @@ set-permissions-save = Save
 set-permissions-cancel = Cancel
 set-permissions-edit = Edit
 set-permissions-remove = Remove
+perm-session-always = Allowed for this session
