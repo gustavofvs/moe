@@ -261,7 +261,7 @@ pub fn fetch_codex_limits() -> Option<PlanLimits> {
             }
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, path) in files.into_iter().take(5) {
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         for line in text.lines().rev() {
