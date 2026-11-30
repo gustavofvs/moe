@@ -1,6 +1,8 @@
 use std::time::Duration;
+
 use gpui::{AnyElement, Context, FontWeight, Hsla, IntoElement, KeyDownEvent, SharedString, Window, div, px};
 use gpui_component::{h_flex, v_flex};
+
 use crate::app::Moe;
 use crate::theme::{Pal, z};
 use crate::tiles::Pane;

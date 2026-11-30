@@ -1,8 +1,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
 use gpui::{AnyElement, Bounds, Context, CursorStyle, FontWeight, IntoElement, MouseButton, Pixels, Point, SharedString, Window, div, px};
 use gpui_component::{h_flex, v_flex};
+
 use crate::app::Moe;
 use crate::ph;
 use crate::theme::{Pal, z};

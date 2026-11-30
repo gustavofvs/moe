@@ -4,6 +4,7 @@ use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 use moe_core::Item;
+
 use crate::app::Moe;
 use crate::theme::{Pal, z};
 use super::*;

@@ -1,7 +1,9 @@
 use std::rc::Rc;
+
 use gpui::{AnyElement, Bounds, Context, IntoElement, Window, div, px};
 use gpui_component::input::Input;
 use gpui_component::{h_flex, v_flex};
+
 use crate::app::Moe;
 use crate::ph;
 use crate::theme::{Pal, z};

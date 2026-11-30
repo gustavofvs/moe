@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
+
 use gpui::{AnimationExt as _, Bounds, Context, FocusHandle, Pixels, Window, prelude::*};
 use gpui_component::input::{InputState, TextareaState};
 

@@ -3,9 +3,11 @@
 //! is a stable identity for UI animations.
 
 use std::sync::Arc;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
 use crate::orchestrator::Decision;
 
 mod apply;
@@ -17,6 +19,7 @@ mod tests;
 mod tools;
 
 use apply::{block_image, block_text, command_of};
+
 pub use items::*;
 pub use permission::*;
 pub use tasks::*;

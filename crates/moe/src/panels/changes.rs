@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
+
 use gpui::{AnyElement, Context, IntoElement, SharedString, div};
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
+
 use crate::app::Moe;
 use crate::theme::{Pal, z};
 use super::*;
