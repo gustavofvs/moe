@@ -80,6 +80,8 @@ pub struct Moe {
     pub inspector_anim: u64,
     /// Show thinking expanded (Claude's "thinking" transcript view), not just while streaming.
     pub thinking_expanded: bool,
+    /// macOS notifications and the Dock badge.
+    pub notifications: bool,
     /// Claude's --thinking-display: summarized, highlights or omitted.
     pub thinking_display: String,
     /// Permission mode for the next new session.
@@ -242,6 +244,7 @@ impl Moe {
             inspector_open: s.inspector.unwrap_or(true),
             inspector_anim: 0,
             thinking_expanded: s.thinking.unwrap_or(false),
+            notifications: s.notifications.unwrap_or(true),
             thinking_display: s.thinking_display.clone().unwrap_or_else(|| "summarized".into()),
             new_model: None,
             new_perm_mode: s.perm_mode.clone().unwrap_or_else(|| "default".into()),

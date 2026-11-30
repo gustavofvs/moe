@@ -36,6 +36,8 @@ moe-web.workspace = true
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"
 
 [lints]
 workspace = true

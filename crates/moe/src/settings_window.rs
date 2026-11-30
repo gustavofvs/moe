@@ -99,6 +99,7 @@ impl Render for SettingsWindow {
         let (lvl_get, lvl_set) = (self.main.clone(), self.main.clone());
         let (th_get, th_set) = (self.main.clone(), self.main.clone());
         let (td_get, td_set) = (self.main.clone(), self.main.clone());
+        let (nt_get, nt_set) = (self.main.clone(), self.main.clone());
         let general = SettingPage::new(i.t("set-general")).icon(Icon::empty().path(ph!("gear-six"))).group(
             SettingGroup::new()
                 .item(SettingItem::new(
@@ -163,6 +164,22 @@ impl Render for SettingsWindow {
                         ),
                     )
                     .description(i.t("set-thinking-hint")),
+                )
+                .item(
+                    SettingItem::new(
+                        i.t("set-notifications"),
+                        SettingField::switch(
+                            move |cx| nt_get.read(cx).notifications,
+                            move |v, cx| {
+                                nt_set.update(cx, |m, cx| {
+                                    m.notifications = v;
+                                    m.save_settings();
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .description(i.t("set-notifications-hint")),
                 ),
         );
 

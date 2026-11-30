@@ -22,6 +22,7 @@ impl Moe {
             perm_mode: Some(self.new_perm_mode.clone()),
             inspector: Some(self.inspector_open),
             sidebar: Some(self.sidebar_open),
+            notifications: Some(self.notifications),
             names: self.project_names.clone(),
             icons: self.custom_icons.clone(),
         }
