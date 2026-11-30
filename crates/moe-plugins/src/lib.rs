@@ -450,7 +450,7 @@ impl mcp_if::Host for State {
 impl exec_if::Host for State {
     fn run(&mut self, command: String, args: Vec<String>, cwd: Option<String>) -> std::result::Result<exec_if::Output, String> {
         let command = expand(&command);
-        // Exact paths only: "exec:~/.cargo/bin/deploy" must not grant ".../deploy-other" or a PATH lookup.
+        // Exact paths only: "exec:~/.cargo/bin/mytool" must not grant ".../mytool-other" or a PATH lookup.
         let granted = Path::new(&command).is_absolute()
             && !command.split('/').any(|c| c == "..")
             && self.perms.iter().filter_map(|p| p.strip_prefix("exec:")).map(expand).any(|pre| command == pre || command.strip_prefix(pre.trim_end_matches('/')).is_some_and(|r| r.starts_with('/')));
@@ -828,10 +828,6 @@ mod tests {
         let sb = plugins.iter().find(|p| p.name == "stats-band").expect("bundled");
         assert!(sb.error.is_none(), "{:?}", sb.error);
         assert!(sb.builtin);
-        if let Some(deploy) = plugins.iter().find(|p| p.name == "deploy") {
-            assert!(deploy.error.is_none(), "{:?}", deploy.error);
-            assert!(host.shared.lock().unwrap().views.contains_key(&("deploy".into(), "deployments".into())), "deploy registers its UI view on load");
-        }
         let usage = wit::Usage { cost_usd: Some(0.5), tokens: 1200, turns: 2, agent_secs: 61, context: 0.25 };
         let session = wit::Session { id: 1, title: "t".into(), project: "p".into(), cwd: "/".into(), agent: "claude".into(), branch: None, acp_id: None, usage, last_message: Some("hi".into()) };
         host.emit(wit::Event::Focus(session));

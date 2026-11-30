@@ -9,7 +9,6 @@
     "exec:/opt/homebrew/bin/gh",
     "exec:/opt/homebrew/bin/glab",
     "open:https://github.com/",
-    "open:https://gitlab.com/",
-    "open:https://gitlab.example.com/"
+    "open:https://gitlab.com/"
   ]
 }

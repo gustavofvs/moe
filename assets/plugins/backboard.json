@@ -6,7 +6,7 @@
   "permissions": [
     "ui",
     "board",
-    "read:~/git/acme",
+    "read:~/Library/Application Support/Moe/backboard.json",
     "read:/Applications/Backboard.app",
     "read:~/Applications/Backboard.app",
     "read:~/git/personal/backboard/dist",

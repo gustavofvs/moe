@@ -1,5 +1,4 @@
-//! Rendering, after Claude Desktop's Code tab (docs/claude-desktop-rendering-re.md) with
-//! Antigravity's best ideas (docs/antigravity-ui-re.md): projects → branches → sessions on
+//! Rendering: projects → branches → sessions on
 //! the left, an Overview inspector on the right, thinking shown while it streams.
 
 use std::cell::RefCell;

@@ -1,5 +1,4 @@
 //! Development artifacts (docs, diagrams, charts, diffs) and inline chart fences.
-//! See docs/claude-desktop-artifacts-re.md for how this maps to Claude Desktop.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

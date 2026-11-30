@@ -38,7 +38,7 @@ pub fn run(command: &str, args: &[String], cwd: &Path) -> Result<Output, String>
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    // shortcut: a grandchild that keeps the pipes open after a timeout holds these joins until it exits; fine for CLIs like deploy.
+    // shortcut: a grandchild that keeps the pipes open after a timeout holds these joins until it exits; fine for CLIs like git.
     let (stdout, mut stderr) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     if status.is_none() {
         stderr.push_str("\n(killed: timed out after 120 s)");

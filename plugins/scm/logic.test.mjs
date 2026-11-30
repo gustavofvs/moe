@@ -5,7 +5,7 @@ import { ago, branchOf, commands, detectProvider, errorText, headline, ciToast, 
 
 test("detects the provider from git remote -v", () => {
   assert.equal(detectProvider("origin\thttps://github.com/ry-diffusion/backboard.git (fetch)\n"), "github");
-  assert.equal(detectProvider("origin\tgit@gitlab.example.com:acme-system/deploy/app.deploy.git (fetch)\n"), "gitlab");
+  assert.equal(detectProvider("origin\tgit@gitlab.example.com:team/app.git (fetch)\n"), "gitlab");
   assert.equal(detectProvider("up\tgit@github.com:a/b.git (fetch)\norigin\tssh://git@gitlab.com/a/b.git (fetch)\n"), "gitlab");
   assert.equal(detectProvider("fork\tgit@github.com:a/b.git (fetch)\n"), "github");
   assert.equal(detectProvider("origin\thttps://bitbucket.org/a/b.git (fetch)\n"), undefined);

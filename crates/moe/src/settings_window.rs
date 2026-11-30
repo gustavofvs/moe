@@ -33,7 +33,6 @@ impl SettingsWindow {
 fn plugin_icon(name: &str) -> &'static str {
     match name {
         "backboard" => ph!("columns"),
-        "deploy" => ph!("globe-simple"),
         "scm" => ph!("git-merge"),
         "stats-band" => ph!("list-checks"),
         _ => ph!("wrench"),

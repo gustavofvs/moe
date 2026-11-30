@@ -2,6 +2,7 @@
   "name": "moe-plugin-scm",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "description": "Source control in Moe: the repo's PRs/MRs and CI runs through gh (GitHub) or glab (GitLab).",
   "scripts": {

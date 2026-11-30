@@ -1,7 +1,7 @@
 // Backboard as a Moe plugin: Moe's kanban cards <-> Backboard tasks. Plain chats never
 // create tasks. plugin.json grants the board, Backboard's app and its data file, and the UI.
 import { app, board, definePlugin, fs, log, mcp, ui, type Card, type CardMoved, type Session, type TurnEnd } from "@moe/plugin-sdk";
-import { STATUS, addedId, fitTitle, importable, isWorkerBranch, projectLabel, taskId, type BackboardTask } from "./logic.ts";
+import { STATUS, addedId, fitTitle, importable, isWorkerBranch, route, taskId, type BackboardTask, type Config } from "./logic.ts";
 
 const BINS = [
   "/Applications/Backboard.app/Contents/MacOS/Backboard",
@@ -9,7 +9,7 @@ const BINS = [
   "~/git/personal/backboard/dist/Backboard.app/Contents/MacOS/Backboard",
 ];
 const BOARD_FILE = "~/Library/Application Support/Backboard/board.json";
-const ACME_DIR = "~/git/acme";
+const CONFIG_FILE = "~/Library/Application Support/Moe/backboard.json";
 /** Seconds between two pulls of the same project: sync runs on session events, not in a loop. */
 const PULL_EVERY = 20;
 const ACTIVE = ["building", "validating", "needs_you", "ready"];
@@ -28,8 +28,7 @@ const seen = (s: Session) => {
 };
 
 const call = (tool: string, input: Record<string, unknown>) => mcp.call(bin!, ["mcp"], tool, input);
-const isAcme = (project: string) => fs.exists(`${ACME_DIR}/${project}`);
-const boardOf = (project: string) => (isAcme(project) ? "acme" : "pessoal");
+const where = (project: string) => route(project, fs.readJson<Config>(CONFIG_FILE));
 
 /** Runs an add/update with status; "now" holds at most 3 per board, so past that the task waits in the inbox. */
 function withStatus(status: string, note: string | undefined, f: (status: string, note?: string) => string): string {
@@ -47,9 +46,9 @@ function withStatus(status: string, note: string | undefined, f: (status: string
 function createTask(c: Card) {
   if (attempted.has(c.id) || c.lane === "done") return;
   attempted.add(c.id);
-  const acme = isAcme(c.project);
-  const input: Record<string, unknown> = { board: acme ? "acme" : "pessoal", title: fitTitle(c.title), project: projectLabel(c.project, acme) };
-  if (!acme) input.requester = "Pessoal";
+  const r = where(c.project);
+  const input: Record<string, unknown> = { board: r.board, title: fitTitle(c.title), project: r.label };
+  if (!r.listed) input.requester = "Pessoal";
   if (c.urgent) input.urgent = true;
   if (c.branch) input.branch = `${c.project}:${c.branch}`;
   const out = withStatus(STATUS[c.lane] ?? "inbox", c.note ?? undefined, (status, note) => call("add_task", { ...input, status, ...(note ? { note } : {}) }));
@@ -64,7 +63,7 @@ function pull(project: string, cards: Card[]) {
   const now = Math.floor(Date.now() / 1000);
   if (now - (lastPull.get(project) ?? 0) < PULL_EVERY) return;
   lastPull.set(project, now);
-  const b = boardOf(project);
+  const b = where(project).board;
   for (const status of ["inbox", "now"]) {
     const tasks = JSON.parse(call("list_tasks", { board: b, status }) || "[]") as BackboardTask[];
     for (const t of tasks.filter((t) => importable(t, project, cards, workerSessions))) {

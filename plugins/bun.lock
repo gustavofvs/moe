@@ -12,13 +12,6 @@
         "@moe/plugin-sdk": "*",
       },
     },
-    "deploy": {
-      "name": "moe-plugin-deploy",
-      "version": "0.1.0",
-      "dependencies": {
-        "@moe/plugin-sdk": "*",
-      },
-    },
     "scm": {
       "name": "moe-plugin-scm",
       "version": "0.1.0",
@@ -491,8 +484,6 @@
     "mkdirp": ["mkdirp@3.0.1", "", { "bin": "dist/cjs/src/bin.js" }, "sha512-+NsyUUAZDmo6YVHzL/stxSu3t9YS1iljliy3BSDrXJ/dkn1KYdmtZODGGjLcc9XLgVVpH4KshHB8XmZgMhaBXg=="],
 
     "moe-plugin-backboard": ["moe-plugin-backboard@workspace:backboard"],
-
-    "moe-plugin-deploy": ["moe-plugin-deploy@workspace:deploy"],
 
     "moe-plugin-scm": ["moe-plugin-scm@workspace:scm"],
 

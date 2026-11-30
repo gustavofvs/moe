@@ -2,6 +2,7 @@
   "name": "moe-plugin-backboard",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "description": "Keeps Backboard in step with Moe sessions.",
   "scripts": {

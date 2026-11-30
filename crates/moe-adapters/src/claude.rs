@@ -871,12 +871,12 @@ mod tests {
     fn mcp_calls_read_tool_use_meta() {
         let v = json!({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t1", "name": "mcp__backboard__list_tasks", "input": {}},
-            {"type": "tool_use", "id": "t2", "name": "mcp__acme-pack__get_order", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "mcp__acme-orders__get_order", "input": {}},
         ]}, "tool_use_meta": [{"id": "t2", "display_name": "Fetch an order"}, {"id": "t1", "display_name": "List tasks"}]});
         let c = v["message"]["content"].as_array().unwrap();
         let (a, b) = (tool_call(&v, &c[0]), tool_call(&v, &c[1]));
         assert_eq!((a["title"].as_str(), a["_meta"]["moe"]["server"].as_str()), (Some("backboard: list tasks"), Some("backboard")));
-        assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-pack: Fetch an order"), Some("acme-pack")));
+        assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-orders: Fetch an order"), Some("acme-orders")));
         assert_eq!((a["_meta"]["moe"]["tool"].as_str(), b["_meta"]["moe"]["tool"].as_str()), (Some("list_tasks"), Some("get_order")));
         let plain = tool_call(&json!({}), &json!({"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/a"}}));
         assert_eq!((plain["title"].as_str(), plain.get("_meta")), (Some("Read /a"), None));

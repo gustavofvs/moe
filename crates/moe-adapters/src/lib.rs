@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn mcp_labels() {
         assert_eq!(mcp_label("backboard", "list_tasks", None), "backboard: list tasks");
-        assert_eq!(mcp_label("acme-pack", "get_order_by_id", None), "acme-pack: get order by id");
+        assert_eq!(mcp_label("acme-orders", "get_order_by_id", None), "acme-orders: get order by id");
         assert_eq!(mcp_label("claude_ai_Linear", "list_issues", None), "claude ai Linear: list issues");
         assert_eq!(mcp_label("gh", "search_GitHub_repos", None), "gh: search GitHub repos");
         assert_eq!(mcp_label("x", "getIssue", None), "x: get issue");

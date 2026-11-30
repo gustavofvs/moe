@@ -1,6 +1,7 @@
 {
   "name": "moe-plugins",
   "private": true,
+  "license": "AGPL-3.0-only",
   "workspaces": [
     "*"
   ],

@@ -127,7 +127,7 @@ fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, St
     Ok((dir, branch, true))
 }
 
-/// Symlinks sibling dependencies (such as `../lib.deploy`) next to the worker's worktree
+/// Symlinks sibling dependencies (such as `../lib.core`) next to the worker's worktree
 /// so relative path dependencies resolve identically to the main checkout (card #18).
 fn link_sibling_deps(project: &Path, worktree: &Path) {
     let (Some(proj_parent), Some(wt_parent)) = (project.parent(), worktree.parent()) else { return };
@@ -1229,20 +1229,20 @@ mod tests {
     fn link_sibling_deps_symlinks_referenced_siblings() {
         let root = std::env::temp_dir().join(format!("moe-sib-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let proj = root.join("repos/app.deploy");
-        let sib1 = root.join("repos/lib.deploy");
+        let proj = root.join("repos/app.web");
+        let sib1 = root.join("repos/lib.core");
         let sib2 = root.join("repos/shared-ui");
-        let wt = root.join("worktrees/app.deploy-1234/card-18");
+        let wt = root.join("worktrees/app.web-1234/card-18");
         std::fs::create_dir_all(proj.join("crates/cli")).unwrap();
         std::fs::create_dir_all(&sib1).unwrap();
         std::fs::create_dir_all(&sib2).unwrap();
         std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(proj.join("Cargo.toml"), "[dependencies]\nlib-deploy = { path = \"../lib.deploy\" }\n").unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[dependencies]\nlib-core = { path = \"../lib.core\" }\n").unwrap();
         std::fs::write(proj.join("crates/cli/Cargo.toml"), "[dependencies]\nshared = { path = \"../../../shared-ui/pkg\" }\n").unwrap();
 
         link_sibling_deps(&proj, &wt);
 
-        assert_eq!(std::fs::read_link(wt.parent().unwrap().join("lib.deploy")).unwrap(), sib1);
+        assert_eq!(std::fs::read_link(wt.parent().unwrap().join("lib.core")).unwrap(), sib1);
         assert_eq!(std::fs::read_link(wt.parent().unwrap().join("shared-ui")).unwrap(), sib2);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -6,7 +6,7 @@ Card: #39
 
 ## Context
 
-Plugins such as Deploy need to show long-running progress (a deploy) and its outcome without opening a pane. Bands and panels are persistent surfaces, not transient events.
+Plugins such as a private deploy plugin need to show long-running progress (a deploy) and its outcome without opening a pane. Bands and panels are persistent surfaces, not transient events.
 
 ## Decision
 

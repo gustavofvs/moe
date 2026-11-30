@@ -1,29 +1,53 @@
 # Moe
 
-Native macOS desktop (Rust, GPUI + gpui-component) for producing software with coding agents —
-Claude Code, Codex and Antigravity — over ACP, with an orchestrator, sandboxed plugins and
-Backboard sync. Layout follows Claude Desktop's Code tab (docs/claude-desktop-rendering-re.md)
-with Antigravity's best ideas (docs/antigravity-ui-re.md).
+Moe is a macOS desktop app, written in Rust with GPUI, that runs coding agents such as Claude Code and Codex over the Agent Client Protocol (ACP). An orchestrator splits work into cards on a kanban board, workers run each card in its own git worktree, and sandboxed WebAssembly plugins extend the app.
 
-```
-crates/
-├── moe            the app (only crate with GPUI): view, settings window, startup screen
-├── moe-acp        ACP client over stdio (agents as subprocesses)
-├── moe-adapters   `moe acp claude|codex`: Moe's own ACP adapters (Claude stream-json, codex app-server)
-├── moe-core       transcript folding + orchestrator (verify / fix now / next step / loop stop)
-├── moe-mcp        sessions MCP (`moe mcp`): start_session, list/get, update_plan, wrap_up…
-├── moe-plugins    wasmtime host for WIT plugins (wit/moe-plugin.wit), per-call permissions
-└── moe-i18n       Fluent strings (en, pt-BR)
-plugins/           TypeScript plugin SDK + CLI (`moe-plugin`), built-ins: backboard, stats-band
-docs/              reverse-engineering notes and workflow findings
-```
+<!-- screenshot -->
+
+## Requirements
+
+- macOS on Apple Silicon
+- Rust (stable toolchain)
+- [bun](https://bun.sh), to build the plugins
+- The agent CLIs you want to use (for example `claude` and `codex`), installed and signed in
+
+## Build and run
 
 ```sh
-cargo run                      # dev
-cargo test --workspace         # tests
-./scripts/build-plugins.sh     # TS plugins → assets/plugins/*.wasm
-./bundle.sh                    # dist/Moe.app (PROFILE=debug for a fast debug bundle)
+./bundle.sh        # builds dist/Moe.app (debug profile by default)
+open dist/Moe.app
 ```
 
-Logs: `~/Library/Logs/Moe/moe.log` (`MOE_LOG=debug` for more). Settings, projects and plugin
-toggles: `~/Library/Application Support/Moe/settings.json`.
+`PROFILE=release ./bundle.sh` builds an optimized bundle. `cargo run` starts the app without bundling.
+
+Logs are written to `~/Library/Logs/Moe/moe.log` (`MOE_LOG=debug` for more). Settings, projects and plugin toggles live in `~/Library/Application Support/Moe/settings.json`.
+
+## Architecture
+
+| Crate | Role |
+|---|---|
+| `moe` | The app: windows, views, orchestrator. The only crate that depends on GPUI. |
+| `moe-acp` | ACP client over stdio; agents run as subprocesses. |
+| `moe-adapters` | `moe acp claude\|codex`: Moe's own ACP adapters for those CLIs. |
+| `moe-core` | Transcript folding and the orchestrator's decision logic. No UI. |
+| `moe-db` | SQLite store, the source of truth for sessions, cards and decisions. |
+| `moe-mcp` | `moe mcp`: the MCP server that lets agents see and drive Moe sessions and the board. |
+| `moe-plugins` | wasmtime host for WIT plugins, with per-call permissions. |
+| `moe-i18n` | Fluent strings (en, pt-BR). |
+| `moe-term` | Terminal backend for the side panel. |
+| `moe-web` | Embedded WebView. |
+| `moe-bench` | `moe bench`: benchmark of agent setups on small coding tasks. |
+
+The interface plugins implement is in [`wit/moe-plugin.wit`](wit/moe-plugin.wit). Design decisions are recorded as ADRs in [`docs/adr`](docs/adr).
+
+## Plugins
+
+Plugins are TypeScript compiled to WebAssembly components and run in a sandbox; every call that leaves it needs a permission in the plugin's `plugin.json`. See [`plugins/README.md`](plugins/README.md) for the SDK, the permission table and the bundled plugins.
+
+## Status
+
+Early, and a personal project: interfaces and on-disk formats change without notice, and macOS on Apple Silicon is the only tested platform. Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[AGPL-3.0-only](LICENSE).
