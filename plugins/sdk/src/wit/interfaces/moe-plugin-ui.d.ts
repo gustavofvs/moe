@@ -1,5 +1,17 @@
 declare module 'moe:plugin/ui@0.1.0' {
   /**
+   * Shows a notification, or updates in place the one this plugin already has under `id`.
+   *
+   * @throws {Error & { payload: string }} The error of the result, as the `payload` of the thrown error.
+   */
+  export function notify(id: string, n: Notification): void;
+  /**
+   * Removes this plugin's notification `id` (no error if it is gone).
+   *
+   * @throws {Error & { payload: string }} The error of the result, as the `payload` of the thrown error.
+   */
+  export function dismiss(id: string): void;
+  /**
    * Shows, replaces (same id) or, with none, removes a band.
    *
    * @throws {Error & { payload: string }} The error of the result, as the `payload` of the thrown error.
@@ -211,5 +223,36 @@ declare module 'moe:plugin/ui@0.1.0' {
     badge?: Badge,
     headerActions: Array<ViewButton>,
     sections: Array<Section>,
+  }
+  /**
+   * Progress of a notification.
+   */
+  export type Progress = ProgressNone | ProgressIndeterminate | ProgressFraction;
+  export interface ProgressNone {
+    tag: 'none',
+  }
+  export interface ProgressIndeterminate {
+    tag: 'indeterminate',
+  }
+  export interface ProgressFraction {
+    tag: 'fraction',
+    val: number,
+  }
+  /**
+   * A toast in the corner of the main window.
+   */
+  export interface Notification {
+    title: string,
+    body?: string,
+    color: Color,
+    progress: Progress,
+    /**
+     * Stays until dismissed; otherwise it fades after a few seconds (never while it has progress).
+     */
+    sticky: boolean,
+    /**
+     * Clicks come back through the `action` event.
+     */
+    buttons: Array<Button>,
   }
 }

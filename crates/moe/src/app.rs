@@ -107,6 +107,7 @@ pub struct Moe {
     pub plugins: moe_plugins::Host,
     pub plugin_overrides: BTreeMap<String, bool>,
     plugin_version: u64,
+    pub(crate) toasts: crate::toast::Toasts,
     textures: HashMap<usize, Arc<gpui::Image>>,
     segments_cache: HashMap<(u64, usize), (usize, Arc<Vec<moe_core::Segment>>)>,
     composer_empty: bool,
@@ -232,6 +233,7 @@ impl Moe {
             plugins,
             plugin_overrides: s.plugins.clone(),
             plugin_version: 0,
+            toasts: Default::default(),
             textures: HashMap::new(),
             segments_cache: HashMap::new(),
             composer_empty: true,
@@ -2210,6 +2212,9 @@ impl Moe {
 impl Moe {
     /// Runs what plugins asked for and repaints when their UI changed.
     fn pump_plugins(&mut self, cx: &mut Context<Self>) {
+        if self.pump_toasts() {
+            cx.notify();
+        }
         for c in self.plugins.take_commands() {
             tracing::info!(?c, "plugin command");
             match c {

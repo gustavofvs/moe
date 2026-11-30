@@ -12,6 +12,7 @@ mod limits;
 mod orchestra;
 mod panels;
 mod tiles;
+mod toast;
 mod session;
 mod settings;
 mod settings_window;
