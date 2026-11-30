@@ -88,28 +88,48 @@ fn shell_parts(cmd: &str) -> (Vec<&str>, bool) {
     (parts, cmd.contains('`') || cmd.contains("$("))
 }
 
-/// `*` (and `**`) match any run of characters, `?` one character; everything else is literal.
+/// `*` (and `**`) match any run of characters, `?` one character, `\` makes the next character literal.
 /// shortcut: `*` also crosses `/`, so `src/*` covers subfolders; split `*` from `**` if that bites.
 pub fn glob(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) && p[pi] != '*' {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
+    // (char, wildcard?)
+    let mut p: Vec<(char, bool)> = vec![];
+    let mut it = pattern.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => p.push((it.next().unwrap_or('\\'), false)),
+            '*' | '?' => p.push((c, true)),
+            c => p.push((c, false)),
         }
     }
-    p[pi..].iter().all(|c| *c == '*')
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        match p.get(pi) {
+            Some(&('*', true)) => {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            }
+            Some(&(c, wild)) if (wild && c == '?') || c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some(s) => {
+                    pi = s + 1;
+                    mark += 1;
+                    ti = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|&(c, wild)| wild && c == '*')
+}
+
+/// `text` as a pattern that matches only itself.
+pub fn escape(text: &str) -> String {
+    text.chars().flat_map(|c| if matches!(c, '*' | '?' | '\\') { vec!['\\', c] } else { vec![c] }).collect()
 }
 
 impl PermRule {
@@ -149,7 +169,7 @@ pub fn decide<'a>(rules: &'a [PermRule], project: &str, cwd: &str, tool: &str, t
     }
     // The exact command the user approved ("Always in this project") is allowed whole, operators and all.
     let in_scope = |r: &PermRule| r.project.as_deref().is_none_or(|p| p == project);
-    if let Some(r) = rules.iter().find(|r| r.verdict == Verdict::Allow && r.tool == tool && r.pattern.as_deref() == Some(t) && in_scope(r)) {
+    if let Some(r) = rules.iter().find(|r| r.verdict == Verdict::Allow && r.tool == tool && r.pattern.as_deref() == Some(escape(t).as_str()) && in_scope(r)) {
         return Some(r);
     }
     let hits: Vec<_> = parts.iter().map(|p| single(Some(p))).collect::<Option<_>>()?;
@@ -161,7 +181,7 @@ pub fn decide<'a>(rules: &'a [PermRule], project: &str, cwd: &str, tool: &str, t
 /// The rule "Always in this project" / "Never" creates: the tool and the exact argument.
 /// Paths under `cwd` are saved relative to it, so the rule also holds in the project's worktrees.
 pub fn rule_from_request(verdict: Verdict, tool: &str, target: Option<&str>, project: &str, cwd: &str) -> PermRule {
-    let pattern = target.map(|t| if is_path_tool(tool) { relative(&normalize(t), &normalize(cwd)).map_or_else(|| t.to_string(), str::to_string) } else { t.to_string() });
+    let pattern = target.map(|t| escape(&if is_path_tool(tool) { relative(&normalize(t), &normalize(cwd)).map_or_else(|| t.to_string(), str::to_string) } else { t.to_string() }));
     PermRule { verdict, tool: tool.to_string(), pattern, project: Some(project.to_string()) }
 }
 
@@ -273,5 +293,19 @@ mod tests {
         // a deny rule still wins
         let both = vec![rules[0].clone(), rule(Verdict::Deny, "Bash", Some("*tail"), None)];
         assert_eq!(decide(&both, "/p", "/p", "Bash", Some(cmd)).map(|r| r.verdict), Some(Verdict::Deny));
+    }
+
+    #[test]
+    fn saved_arguments_match_literally() {
+        let saved = rule_from_request(Verdict::Allow, "Bash", Some("rm -rf target/*"), "/p", "/p");
+        let rules = vec![saved];
+        let d = |c| decide(&rules, "/p", "/p", "Bash", Some(c)).is_some();
+        assert!(d("rm -rf target/*"));
+        assert!(!d("rm -rf target/ ~") && !d("rm -rf target/x"));
+        let url = rule_from_request(Verdict::Allow, "WebFetch", Some("https://x.dev/a?b=1"), "/p", "/p");
+        assert!(url.matches("WebFetch", Some("https://x.dev/a?b=1"), "/p") && !url.matches("WebFetch", Some("https://x.dev/a2b=1"), "/p"));
+        let path = rule_from_request(Verdict::Allow, "Edit", Some("/p/src/[a]*.rs"), "/p", "/p");
+        assert!(path.matches("Edit", Some("/p/src/[a]*.rs"), "/p") && !path.matches("Edit", Some("/p/src/[a]x.rs"), "/p"));
+        assert!(glob("a\\*b", "a*b") && !glob("a\\*b", "axb") && glob("a\\\\b", "a\\b"));
     }
 }
