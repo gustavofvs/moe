@@ -201,9 +201,7 @@ impl Moe {
                 continue;
             }
             if let Some(cid) = self.coordinator(proj) {
-                for w in self.sessions.iter().filter(|w| w.parent == Some(cid) && !w.archived && w.role != "side") {
-                    vis_ids.push(w.id);
-                }
+                vis_ids.extend(self.shown_agents(cid).0);
             }
             let wts = self.worktrees.get(proj);
             let mut groups: Vec<(PathBuf, String, bool)> = vec![];
@@ -459,8 +457,32 @@ impl Moe {
                         }),
                 );
                 if let Some(c) = coord {
-                    for w in self.sessions.iter().filter(|w| w.parent == Some(c.id) && !w.archived && w.role != "side") {
+                    let cid = c.id;
+                    let (shown, hidden) = self.shown_agents(cid);
+                    for w in shown.iter().filter_map(|id| self.sessions.iter().find(|s| s.id == *id)) {
                         list = list.child(self.session_row(w, 26., &visible, p, cx));
+                    }
+                    let open = self.panels.agents_open.contains(&cid);
+                    if hidden > 0 || open {
+                        let label = if open { self.i18n.t("agents-less") } else { self.i18n.ta("agents-more", &[("n", hidden.into())]) };
+                        list = list.child(
+                            h_flex()
+                                .id(eid("agents-more", cid))
+                                .w_full()
+                                .h(z(ROW_H))
+                                .pl(z(49.))
+                                .text_size(z(13.5))
+                                .text_color(p.subtle)
+                                .cursor_pointer()
+                                .hover(move |st| st.text_color(p.text))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.panels.agents_open.remove(&cid) {
+                                        this.panels.agents_open.insert(cid);
+                                    }
+                                    cx.notify();
+                                })),
+                        );
                     }
                 }
             }
@@ -670,5 +692,21 @@ impl Moe {
                 el.w(z(w * t)).opacity(t)
             },
         )
+    }
+}
+
+impl Moe {
+    /// The orchestrator's agents the sidebar lists (running first, then newest; at most
+    /// `SUBS_SHOWN` unless opened) and how many are folded under "More".
+    fn shown_agents(&self, cid: u64) -> (Vec<u64>, usize) {
+        use crate::panels::{SubEntry, SubKey, fold_subs};
+        let all = self
+            .sessions
+            .iter()
+            .filter(|w| w.parent == Some(cid) && !w.archived && w.role != "side")
+            .map(|w| SubEntry { key: SubKey::Session(w.id), running: w.running || w.connecting || w.t.awake.is_some(), at: w.last_activity })
+            .collect();
+        let (rows, hidden) = fold_subs(all, self.panels.agents_open.contains(&cid));
+        (rows.into_iter().filter_map(|e| if let SubKey::Session(id) = e.key { Some(id) } else { None }).collect(), hidden)
     }
 }

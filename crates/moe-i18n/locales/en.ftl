@@ -116,6 +116,11 @@ review = Review
 subagents = Subagents · { $n }
 subagents-more = More · { $n }
 subagents-less = Less
+agents-more = More · { $n } { $n ->
+    [one] agent
+   *[other] agents
+}
+agents-less = Fewer agents
 thinking = Thinking…
 hero-sub-in = In { $name }. Pick the agent and model below and describe the result; the orchestrator handles the follow-ups.
 wt-hidden = Hiding { $n } discovered worktrees
