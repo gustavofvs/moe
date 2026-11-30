@@ -1274,7 +1274,7 @@ impl Moe {
         let label_row = |t: String| h_flex().h(z(ROW_H)).text_size(z(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t);
         let content = v_flex()
             .w(w)
-            .h_full()
+            .min_h_full()
             .flex_none()
             .px(z(16.))
             .pt(z(8.))
