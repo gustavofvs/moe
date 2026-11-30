@@ -40,8 +40,8 @@ pub fn list_adrs(project: &Path) -> Vec<(u32, String, String, PathBuf)> {
 }
 
 /// Writes the next ADR (MADR layout); a superseded one is marked, never rewritten.
-/// Returns its path. Commits just these files when the checkout is on the base branch.
-pub(super) fn write_adr(project: &Path, a: &Value) -> Result<(PathBuf, bool), String> {
+/// Returns its path and what `commit_adr` needs; writing files only, so it is quick.
+pub(super) fn write_adr(project: &Path, a: &Value) -> Result<(PathBuf, AdrCommit), String> {
     let title = a["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or("title is required")?.trim();
     let decision = a["decision"].as_str().ok_or("decision is required")?;
     let existing = list_adrs(project);
@@ -74,20 +74,29 @@ pub(super) fn write_adr(project: &Path, a: &Value) -> Result<(PathBuf, bool), St
         touched.push(old.clone());
     }
     tracing::info!(project = %project.display(), n, file = %file.display(), "ADR written");
-    // Commit only the ADR files, and only on the base branch: never someone else's work.
-    let on_base = base_branch(project).is_none_or(|b| git(project, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|c| c == b));
-    let committed = on_base && {
-        let paths: Vec<String> = touched.iter().map(|p| p.display().to_string()).collect();
+    Ok((file, AdrCommit { touched, msg: format!("docs(adr): {n:04} {title}") }))
+}
+
+/// The files of a written ADR and the message of the commit that records them.
+pub(super) struct AdrCommit {
+    touched: Vec<PathBuf>,
+    msg: String,
+}
+
+/// Commits just the ADR files, and only on the base branch: never someone else's work.
+/// Blocking (git may wait on gpg's pinentry): call off the UI thread. True when committed.
+pub(super) fn commit_adr(project: &Path, c: &AdrCommit) -> bool {
+    let on_base = base_branch(project).is_none_or(|b| git(project, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|cur| cur == b));
+    on_base && {
+        let paths: Vec<String> = c.touched.iter().map(|p| p.display().to_string()).collect();
         let mut args = vec!["add", "--"];
         args.extend(paths.iter().map(String::as_str));
-        let msg = format!("docs(adr): {n:04} {title}");
         git(project, &args).is_ok() && {
-            let mut c = vec!["commit", "-m", msg.as_str(), "--"];
-            c.extend(paths.iter().map(String::as_str));
-            git(project, &c).is_ok()
+            let mut a = vec!["commit", "-m", c.msg.as_str(), "--"];
+            a.extend(paths.iter().map(String::as_str));
+            git(project, &a).is_ok()
         }
-    };
-    Ok((file, committed))
+    }
 }
 
 fn today() -> String {

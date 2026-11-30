@@ -48,7 +48,21 @@ fn secs(t: SystemTime) -> i64 {
 }
 
 pub fn save(s: &Session, parent_key: Option<&str>) {
-    let row = SessionRow {
+    let Some(row) = row_of(s, parent_key) else {
+        tracing::warn!(key = %s.key, "transcript was unreadable at load; not saving this session so the stored row is kept");
+        return;
+    };
+    if with("save session", |db| db.save_session(&row)).is_some() {
+        tracing::debug!(key = %s.key, "session saved");
+    }
+}
+
+/// The row to store; None for a session whose saved transcript could not be read.
+fn row_of(s: &Session, parent_key: Option<&str>) -> Option<SessionRow> {
+    if s.transcript_unreadable {
+        return None;
+    }
+    Some(SessionRow {
         key: s.key.clone(),
         agent: s.agent.code().into(),
         cwd: s.cwd.display().to_string(),
@@ -68,10 +82,7 @@ pub fn save(s: &Session, parent_key: Option<&str>) {
         // Saved together with the transcript: a reattach replays exactly what came after.
         last_seq: s.last_seq as i64,
         transcript: serde_json::to_string(&s.t).unwrap_or_else(|_| "{}".into()),
-    };
-    if with("save session", |db| db.save_session(&row)).is_some() {
-        tracing::debug!(key = %s.key, "session saved");
-    }
+    })
 }
 
 pub fn delete(key: &str) {
@@ -172,7 +183,10 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
                 }
                 s.t = t;
             }
-            Err(e) => tracing::warn!(key = %s.key, error = %e, "transcript unreadable; session kept without history"),
+            Err(e) => {
+                tracing::error!(key = %s.key, error = %e, "transcript unreadable; session kept without history and never saved over the stored row");
+                s.transcript_unreadable = true;
+            }
         }
         out.push((s, r.parent));
     }
@@ -184,4 +198,17 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
             s
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_with_an_unreadable_transcript_is_never_saved() {
+        let mut s = Session::new(1, AgentKind::Claude, PathBuf::from("/tmp"), Level::default());
+        assert!(row_of(&s, None).is_some());
+        s.transcript_unreadable = true;
+        assert!(row_of(&s, None).is_none(), "saving would write {{}} over the real transcript");
+    }
 }

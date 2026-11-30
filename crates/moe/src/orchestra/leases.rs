@@ -6,6 +6,16 @@ use crate::app::Moe;
 use crate::store;
 use super::{AGENT_TTL, LEASE};
 
+/// Whether an active session keeps its card's lease alive: the worker that holds it, or the
+/// reviewer while the card is in validating (gates and review can outlast the lease).
+fn keeps_lease(role: &str, lane: &str, holder: Option<&str>, key: &str) -> bool {
+    match role {
+        "worker" => holder == Some(key),
+        "reviewer" => lane == "validating",
+        _ => false,
+    }
+}
+
 impl Moe {
     /// Every minute: renew leases of workers that are active, expire silent ones, and stop
     /// agents idle past `AGENT_TTL` (the next message reconnects and resumes them).
@@ -49,9 +59,9 @@ impl Moe {
         if any_scheduled {
             cx.notify();
         }
-        for s in self.sessions.iter().filter(|s| s.role == "worker" && (s.running || s.connecting)) {
+        for s in self.sessions.iter().filter(|s| matches!(s.role.as_str(), "worker" | "reviewer") && (s.running || s.connecting)) {
             if let Some(c) = s.card_id.and_then(|c| store::with("card", |db| db.card(c)))
-                && c.session_key.as_deref() == Some(&s.key)
+                && keeps_lease(&s.role, &c.lane, c.session_key.as_deref(), &s.key)
             {
                 store::with("heartbeat", |db| db.heartbeat(c.id, c.lease_epoch, LEASE));
             }
@@ -89,5 +99,19 @@ impl Moe {
             tracing::info!(sid, card = c.id, "worker resumed; card back to building");
             let _ = self.move_card(c.id, "building", None, Some("o worker retomou"), cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_reviewer_renews_the_validating_lease() {
+        assert!(keeps_lease("worker", "building", Some("k"), "k"));
+        assert!(!keeps_lease("worker", "building", Some("other"), "k"));
+        assert!(keeps_lease("reviewer", "validating", Some("k"), "r"));
+        assert!(!keeps_lease("reviewer", "building", Some("k"), "r"));
+        assert!(!keeps_lease("coordinator", "validating", None, "c"));
     }
 }

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::worktree_scripts;
+use super::{run_process, worktree_scripts};
 
 /// The project's own checks, guessed from what it is built with.
 pub fn gates_cmd(dir: &Path) -> Option<String> {
@@ -37,45 +37,28 @@ pub(super) fn sccache() -> Option<PathBuf> {
 
 /// Runs the gates (blocking; call off the UI thread). (passed, last lines of output)
 pub fn run_gates(dir: &Path) -> (bool, String) {
+    run_gates_within(dir, Duration::from_secs(worktree_scripts(dir).and_then(|s| s.timeout).unwrap_or(20 * 60)))
+}
+
+fn run_gates_within(dir: &Path, timeout: Duration) -> (bool, String) {
     let Some(cmd) = gates_cmd(dir) else { return (true, "no gates detected for this project (no Cargo.toml / package.json test / go.mod / mix.exs)".into()) };
     tracing::info!(dir = %dir.display(), %cmd, "gates running");
     let started = std::time::Instant::now();
     let mut command = std::process::Command::new("/bin/zsh");
-    command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", moe_acp::search_path()).stdout(std::process::Stdio::piped());
+    command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", moe_acp::search_path());
     if dir.join("Cargo.toml").exists()
         && let Some(s) = sccache()
     {
         command.env("RUSTC_WRAPPER", s);
     }
-    let child = command.spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => return (false, format!("could not run gates: {e}")),
-    };
-    let out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut o) = out {
-            let _ = std::io::Read::read_to_string(&mut o, &mut s);
-        }
-        s
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if started.elapsed() > Duration::from_secs(20 * 60) => {
-                let _ = child.kill();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(500)),
-            Err(_) => break None,
-        }
-    };
-    let text = reader.join().unwrap_or_default();
-    let tail: String = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-    let ok = status.is_some_and(|s| s.success());
+    let r = run_process(command, "gates", timeout);
+    let tail = |text: &str| text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    let ok = r.as_ref().is_ok_and(|(s, ..)| s.success());
     tracing::info!(dir = %dir.display(), ok, secs = started.elapsed().as_secs(), "gates finished");
-    (ok, if status.is_none() { format!("gates timed out or failed to run\n{tail}") } else { format!("$ {cmd}\n{tail}") })
+    match r {
+        Ok((_, out, _)) => (ok, format!("$ {cmd}\n{}", tail(&out))),
+        Err(e) => (false, format!("gates timed out or failed to run: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +86,20 @@ mod tests {
         assert!(gates_cmd(&d).unwrap().starts_with("cargo build"), "the guess without a gates key");
         std::fs::write(d.join(".moe/worktree.toml"), "gates = 'make check'").unwrap();
         assert_eq!(gates_cmd(&d).as_deref(), Some("make check"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gates_timeout_kills_the_whole_process_group() {
+        let d = std::env::temp_dir().join(format!("moe-gates-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        // A grandchild keeps the pipe open, like cargo does when only zsh is killed.
+        std::fs::write(d.join(".moe/worktree.toml"), "gates = 'sleep 30 & sleep 30'").unwrap();
+        let t = std::time::Instant::now();
+        let (ok, out) = run_gates_within(&d, Duration::from_secs(1));
+        assert!(!ok && out.contains("timed out"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(10), "the join must not wait for the grandchild");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -14,6 +14,8 @@ pub struct Session {
     pub cwd: PathBuf,
     pub title: String,
     pub t: Transcript,
+    /// The saved transcript could not be read: `store::save` must never overwrite the real row with an empty one.
+    pub transcript_unreadable: bool,
     pub client: Option<Arc<Client>>,
     pub acp_id: Option<String>,
     pub connecting: bool,
@@ -200,6 +202,7 @@ impl Session {
             cwd,
             title: String::new(),
             t: Transcript::default(),
+            transcript_unreadable: false,
             client: None,
             acp_id: None,
             connecting: false,
