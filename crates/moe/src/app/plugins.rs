@@ -120,13 +120,27 @@ impl Moe {
         }
         self.limits_in_flight = true;
         self.limits_fetched = Some(Instant::now());
+        let profiles = self.agent_profiles.clone();
         cx.spawn(async move |this, cx| {
-            let (fetched_claude, fetched_codex, idle_on) = cx
+            let (fetched_claude, fetched_codex, extra_limits, idle_on) = cx
                 .background_executor()
-                .spawn(async {
+                .spawn(async move {
+                    let mut extra: Vec<((AgentKind, Option<String>), crate::limits::PlanLimits)> = vec![];
+                    for prof in &profiles {
+                        let Some(kind) = prof.agent_kind() else { continue };
+                        let lim = match kind {
+                            AgentKind::Claude => crate::limits::fetch_claude_limits_in(Some(&prof.config_dir)),
+                            AgentKind::Codex => crate::limits::fetch_codex_limits_in(Some(&prof.config_dir)),
+                            AgentKind::Agy => None,
+                        };
+                        if let Some(lim) = lim {
+                            extra.push(((kind, Some(prof.id.clone())), lim));
+                        }
+                    }
                     (
                         crate::limits::fetch_claude_limits(),
                         crate::limits::fetch_codex_limits(),
+                        extra,
                         crate::session::idle_compaction_enabled(),
                     )
                 })
@@ -135,17 +149,31 @@ impl Moe {
                 this.limits_in_flight = false;
                 let mut changed = this.idle_compaction_enabled != idle_on;
                 this.idle_compaction_enabled = idle_on;
+                let mut hit_profiles: Vec<(AgentKind, Option<String>)> = vec![];
                 if let Some(lim) = fetched_codex {
+                    this.profile_limits.insert((AgentKind::Codex, None), lim.clone());
                     this.codex_limits = Some(lim);
                     changed = true;
                 }
                 if let Some(lim) = fetched_claude {
                     let hit_5h = lim.five_hour.as_ref().is_some_and(|w| w.utilization >= 0.99 || w.status.as_deref() == Some("rejected"));
+                    this.profile_limits.insert((AgentKind::Claude, None), lim.clone());
                     this.claude_limits = Some(lim);
                     if hit_5h {
-                        this.suggest_quota_migration(AgentKind::Claude, cx);
+                        hit_profiles.push((AgentKind::Claude, None));
                     }
                     changed = true;
+                }
+                for ((kind, pid), lim) in extra_limits {
+                    let hit_5h = lim.five_hour.as_ref().is_some_and(|w| w.utilization >= 0.99 || w.status.as_deref() == Some("rejected"));
+                    this.profile_limits.insert((kind, pid.clone()), lim);
+                    if hit_5h {
+                        hit_profiles.push((kind, pid));
+                    }
+                    changed = true;
+                }
+                for (kind, pid) in hit_profiles {
+                    this.suggest_quota_migration_from(kind, pid.as_deref(), cx);
                 }
                 if changed {
                     cx.notify();

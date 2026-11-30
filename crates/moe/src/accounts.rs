@@ -1,11 +1,110 @@
 //! Reads the currently signed-in account metadata for each supported agent CLI
 //! (Claude Code, Codex, Antigravity) from local non-secret fields for display in Settings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use moe_acp::AgentKind;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// An isolated extra account profile for a coding agent (ADR 0018).
+/// Each profile uses its own config directory passed via `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    /// Stable slug, e.g. `"claude-2"`, `"codex-2"`.
+    pub id: String,
+    /// Agent code (`"claude"`, `"codex"`).
+    pub agent: String,
+    /// User-visible label, e.g. `"Account 2"` or `"Work"`.
+    pub label: String,
+    /// Isolated config directory on disk (`<moe_data_dir>/profiles/<agent>/<id>`).
+    pub config_dir: PathBuf,
+}
+
+impl AgentProfile {
+    pub fn agent_kind(&self) -> Option<AgentKind> {
+        AgentKind::from_code(&self.agent)
+    }
+
+    /// Environment variable that isolates this agent's config directory, if supported.
+    pub fn env_var(agent: AgentKind) -> Option<&'static str> {
+        match agent {
+            AgentKind::Claude => Some("CLAUDE_CONFIG_DIR"),
+            AgentKind::Codex => Some("CODEX_HOME"),
+            AgentKind::Agy => None,
+        }
+    }
+
+    /// `(ENV_VAR, path)` pair to inject when spawning a holder or CLI for this profile.
+    pub fn env_pair(&self) -> Option<(String, String)> {
+        let var = Self::env_var(self.agent_kind()?)?;
+        Some((var.to_string(), self.config_dir.display().to_string()))
+    }
+}
+
+pub fn profiles_dir() -> PathBuf {
+    crate::settings::data_dir().join("profiles")
+}
+
+pub fn load_profiles() -> Vec<AgentProfile> {
+    crate::store::with("load agent profiles", |db| db.setting("agent_profiles"))
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<AgentProfile>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_profiles(profiles: &[AgentProfile]) {
+    if let Ok(json) = serde_json::to_string(profiles) {
+        crate::store::with("save agent profiles", |db| db.set_setting("agent_profiles", &json));
+    }
+}
+
+/// Builds a new unique profile for `agent` under `base_dir` (`<base_dir>/<agent>/<id>`).
+pub fn next_profile_in(base_dir: &Path, agent: AgentKind, existing: &[AgentProfile], label: Option<String>) -> Option<AgentProfile> {
+    AgentProfile::env_var(agent)?;
+    let code = agent.code();
+    let mut n = 2usize;
+    while existing.iter().any(|p| p.id == format!("{code}-{n}")) {
+        n += 1;
+    }
+    let id = format!("{code}-{n}");
+    let label = label.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("Account {n}"));
+    let config_dir = base_dir.join(code).join(&id);
+    Some(AgentProfile { id, agent: code.to_string(), label, config_dir })
+}
+
+/// Creates a new profile directory on disk under Moe's `profiles/` dir.
+pub fn create_profile(agent: AgentKind, existing: &[AgentProfile], label: Option<String>) -> Option<AgentProfile> {
+    let profile = next_profile_in(&profiles_dir(), agent, existing, label)?;
+    let _ = std::fs::create_dir_all(&profile.config_dir);
+    Some(profile)
+}
+
+/// Opens macOS Terminal to run the CLI's native login flow inside `profile.config_dir`.
+pub fn launch_profile_login(profile: &AgentProfile) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(&profile.config_dir);
+    let Some(kind) = profile.agent_kind() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unknown agent"));
+    };
+    let Some((var, dir)) = profile.env_pair() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "agent does not support config dir profiles"));
+    };
+    let (bin, login_args) = match kind {
+        AgentKind::Claude => ("claude", "auth login"),
+        AgentKind::Codex => ("codex", "login"),
+        AgentKind::Agy => return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "agy profiles unsupported")),
+    };
+    let exe = moe_acp::which(bin).map_or_else(|| bin.to_string(), |p| p.display().to_string());
+    let esc_sq = |s: &str| s.replace('\'', "'\\''");
+    let sh_cmd = format!("{var}='{}' '{}' {login_args}", esc_sq(&dir), esc_sq(&exe));
+    let apple_cmd = sh_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{apple_cmd}\"\nend tell");
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .spawn()?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentAccount {
@@ -106,33 +205,47 @@ fn title_case(s: &str) -> String {
 
 /// Detects the currently signed-in account for `agent` from local CLI state files.
 pub fn agent_account(agent: AgentKind) -> Option<AgentAccount> {
-    let home = home_dir()?;
+    agent_account_in(agent, None)
+}
+
+/// Detects the signed-in account for `agent`, optionally scoped to an isolated `config_dir`
+/// (`CLAUDE_CONFIG_DIR` for Claude Code, `CODEX_HOME` for Codex).
+pub fn agent_account_in(agent: AgentKind, config_dir: Option<&Path>) -> Option<AgentAccount> {
     match agent {
         AgentKind::Claude => {
-            if let Ok(bytes) = std::fs::read(home.join(".claude.json"))
+            let path = match config_dir {
+                Some(dir) => dir.join(".claude.json"),
+                None => home_dir()?.join(".claude.json"),
+            };
+            if let Ok(bytes) = std::fs::read(&path)
                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(acc) = parse_claude_account(&v)
             {
                 return Some(acc);
             }
-            if std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty()) {
+            if config_dir.is_none() && std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty()) {
                 return Some(AgentAccount { label: "API key".into(), detail: None });
             }
             None
         }
         AgentKind::Codex => {
-            if let Ok(bytes) = std::fs::read(home.join(".codex/auth.json"))
+            let path = match config_dir {
+                Some(dir) => dir.join("auth.json"),
+                None => home_dir()?.join(".codex/auth.json"),
+            };
+            if let Ok(bytes) = std::fs::read(&path)
                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(acc) = parse_codex_account(&v)
             {
                 return Some(acc);
             }
-            if std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()) {
+            if config_dir.is_none() && std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()) {
                 return Some(AgentAccount { label: "API key".into(), detail: None });
             }
             None
         }
         AgentKind::Agy => {
+            let home = home_dir()?;
             if let Ok(bytes) = std::fs::read(home.join(".gemini/google_accounts.json"))
                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(email) = v["active"].as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -190,5 +303,30 @@ mod tests {
             parse_agy_log_account(log),
             Some(AgentAccount { label: "carol@example.com".into(), detail: Some("Enterprise".into()) })
         );
+    }
+
+    #[test]
+    fn profiles_generate_env_and_read_isolated_dirs() {
+        let base = std::env::temp_dir().join(format!("moe-profiles-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let p2 = next_profile_in(&base, AgentKind::Claude, &[], None).unwrap();
+        assert_eq!(p2.id, "claude-2");
+        assert_eq!(p2.label, "Account 2");
+        assert_eq!(p2.env_pair(), Some(("CLAUDE_CONFIG_DIR".into(), p2.config_dir.display().to_string())));
+
+        let p3 = next_profile_in(&base, AgentKind::Claude, std::slice::from_ref(&p2), Some("Work".into())).unwrap();
+        assert_eq!(p3.id, "claude-3");
+        assert_eq!(p3.label, "Work");
+        assert!(next_profile_in(&base, AgentKind::Agy, &[], None).is_none());
+
+        std::fs::create_dir_all(&p2.config_dir).unwrap();
+        std::fs::write(
+            p2.config_dir.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"work@example.com","organizationName":"WorkOrg"}}"#,
+        )
+        .unwrap();
+        let acc = agent_account_in(AgentKind::Claude, Some(&p2.config_dir)).unwrap();
+        assert_eq!(acc.display(), "work@example.com · WorkOrg");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

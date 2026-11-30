@@ -126,23 +126,28 @@ impl Moe {
     /// Loads saved panes before drawing a session for the first time.
     pub fn tiles_view(&mut self, sid: u64, chat: AnyElement, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let layout = self.layout_mut(sid).clone();
-        if !layout.shows(Pane::Browser) {
+        if !layout.visible(Pane::Browser) {
             self.hide_browser();
         }
         if !layout.side_open() {
             return chat;
         }
-        self.node(sid, &layout.root, &mut Some(chat), p, window, cx)
+        self.node(sid, &layout.root, &layout, &mut Some(chat), p, window, cx)
     }
 
-    fn node(&mut self, sid: u64, n: &Node, chat: &mut Option<AnyElement>, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn node(&mut self, sid: u64, n: &Node, layout: &Layout, chat: &mut Option<AnyElement>, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         match n {
             Node::Tile { pane: Pane::Chat, .. } => chat.take().unwrap_or_else(|| div().into_any_element()),
             Node::Tile { pane, .. } => self.pane_tile(sid, *pane, &p, window, cx),
             Node::Stack { id, dir, children, .. } => {
+                // Side dock stack: tabbed by default, with a one-click toggle to split side-by-side (#37).
+                let is_side_dock = *dir == Dir::Column && children.len() > 1 && children.iter().all(|c| !matches!(c, Node::Tile { pane: Pane::Chat, .. }));
+                if is_side_dock && !layout.side_split {
+                    return self.tabbed_side_dock(sid, layout, &p, window, cx);
+                }
                 let stack = *id;
-                let row = *dir == Dir::Row;
+                let row = *dir == Dir::Row || (is_side_dock && layout.side_split);
                 let handles = children.len().saturating_sub(1);
                 let frame = Rc::new(Cell::new(Bounds::default()));
                 let measured = frame.clone();
@@ -172,7 +177,7 @@ impl Moe {
                             }));
                         el = el.child(handle);
                     }
-                    let inner = self.node(sid, c, chat, &p, window, cx);
+                    let inner = self.node(sid, c, layout, chat, &p, window, cx);
                     let tile = div().flex_shrink(1.).flex_basis(px(0.)).min_w_0().min_h_0().overflow_hidden();
                     el = el.child(grow(if row { tile.h_full() } else { tile.w_full() }, c.flex()).child(inner));
                     before += c.flex();
@@ -196,16 +201,137 @@ impl Moe {
                     cx.notify();
                 };
                 let (on_move, on_up) = (resize.clone(), resize.clone());
-                el.on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                let split_el = el.on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
                     if event.pressed_button == Some(MouseButton::Left) {
                         on_move(this, event.position, false, cx);
                     }
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| on_up(this, event.position, true, cx)))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| resize(this, event.position, true, cx)))
-                .into_any_element()
+                .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| resize(this, event.position, true, cx)));
+                if is_side_dock && layout.side_split {
+                    let tabs_tip = self.i18n.t("panel-dock-tabs");
+                    v_flex()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(
+                            h_flex()
+                                .h(z(30.))
+                                .flex_none()
+                                .px(z(8.))
+                                .items_center()
+                                .justify_end()
+                                .bg(p.chrome)
+                                .border_b_1()
+                                .border_color(p.line)
+                                .child(
+                                    gpui_component::button::Button::new("dock-to-tabs")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(gpui_component::Icon::empty().path(ph!("columns")))
+                                        .label(tabs_tip)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.layout_mut(sid).toggle_side_split();
+                                            this.save_layout(sid, true);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().w_full().child(split_el))
+                        .into_any_element()
+                } else {
+                    split_el.into_any_element()
+                }
             }
         }
+    }
+
+    /// Renders open side panes as a tab bar with a one-click toggle to split side-by-side (#37).
+    fn tabbed_side_dock(&mut self, sid: u64, layout: &Layout, p: &Pal, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = *p;
+        let panes = layout.side_panes();
+        let active = layout.active_side_pane().unwrap_or(Pane::Picker);
+        let plugin_views = self.plugin_views_snapshot();
+        let split_tip = self.i18n.t("panel-dock-split");
+        let mut bar = h_flex()
+            .id("side-dock-tabs")
+            .h(z(34.))
+            .flex_none()
+            .px(z(6.))
+            .gap(z(4.))
+            .items_center()
+            .bg(p.chrome)
+            .border_b_1()
+            .border_color(p.line)
+            .overflow_hidden();
+
+        for (idx, pane) in panes.iter().copied().enumerate() {
+            let is_on = pane == active;
+            let (ic, label) = if pane == Pane::Plugin {
+                match self.active_plugin_view(sid, &plugin_views) {
+                    Some((_, v)) => (plugin_icon_path(v.icon.as_deref()), v.title.clone()),
+                    None => (pane_icon(pane), self.i18n.t(pane_key(pane))),
+                }
+            } else {
+                (pane_icon(pane), self.i18n.t(pane_key(pane)))
+            };
+            bar = bar.child(
+                h_flex()
+                    .id(SharedString::from(format!("dock-tab-{idx}-{pane:?}")))
+                    .h(z(24.))
+                    .px(z(8.))
+                    .gap(z(5.))
+                    .items_center()
+                    .rounded(z(6.))
+                    .cursor_pointer()
+                    .text_size(z(12.))
+                    .when(is_on, |d| d.bg(p.fill).text_color(p.text).font_weight(FontWeight::MEDIUM))
+                    .when(!is_on, |d| d.text_color(p.muted).hover(move |st| st.bg(p.hover).text_color(p.text)))
+                    .child(crate::view::icon(ic, crate::view::IC_SM, if is_on { p.text } else { p.muted }))
+                    .child(div().max_w(z(120.)).truncate().child(label))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("dock-tab-x-{idx}-{pane:?}")))
+                            .p(z(2.))
+                            .rounded(z(4.))
+                            .hover(move |st| st.bg(p.hover))
+                            .child(crate::view::icon(ph!("x"), 10., p.subtle))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.layout_mut(sid).close_pane(pane);
+                                this.save_layout(sid, true);
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.layout_mut(sid).focus_tab(pane);
+                        this.save_layout(sid, true);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        bar = bar.child(div().flex_1()).child(
+            gpui_component::button::Button::new("dock-to-split")
+                .ghost()
+                .xsmall()
+                .icon(gpui_component::Icon::empty().path(ph!("columns")))
+                .tooltip(split_tip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.layout_mut(sid).toggle_side_split();
+                    this.save_layout(sid, true);
+                    cx.notify();
+                })),
+        );
+
+        let body = self.pane_tile(sid, active, &p, window, cx);
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(bar)
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .into_any_element()
     }
 
     /// A pane in its tile: a header (what it is, close) over its content.

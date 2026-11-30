@@ -185,7 +185,6 @@ mod native {
     use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 
     use super::{Act, CurrentMoe, Entry, Model, Snapshot, act_at, orphan_holders, sock_keys};
-    use crate::app::Moe;
 
     /// Menu clicks (item tags), drained by the poll loop on the main thread.
     static CLICKS: Mutex<Vec<isize>> = Mutex::new(Vec::new());

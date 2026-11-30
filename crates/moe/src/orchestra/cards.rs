@@ -53,6 +53,22 @@ impl Moe {
             if let Some(n) = note {
                 text.push_str(&format!(": {}", short(n, 600)));
             }
+            // If a card moves back to building, warn any active dependent cards (ADR 0019).
+            if card.lane == "building" {
+                let deps = store::with("card dependents", |db| db.card_dependents(id)).unwrap_or_default();
+                let mut affected = vec![];
+                for dep_id in deps {
+                    if let Some(dc) = store::with("dependent card", |db| db.card(dep_id))
+                        && matches!(dc.lane.as_str(), "building" | "validating" | "ready")
+                    {
+                        let _ = store::with("dep note", |db| db.log(dep_id, "note", &format!("dependency #{id} moved back to building")));
+                        affected.push(format!("#{dep_id}"));
+                    }
+                }
+                if !affected.is_empty() {
+                    text.push_str(&format!(" (affects dependent cards: {})", affected.join(", ")));
+                }
+            }
             self.notify_coordinator(&project, text, card.urgent && card.lane == "inbox", cx);
             self.plugins_card_moved(&card, &before.lane);
         }
@@ -150,6 +166,15 @@ impl Moe {
                     ..Default::default()
                 };
                 let id = store::with("add card", |db| db.add_card(&new)).ok_or("could not add the card")?;
+                if let Some(arr) = a["depends_on"].as_array() {
+                    let deps: Vec<i64> = arr.iter().filter_map(serde_json::Value::as_i64).collect();
+                    if !deps.is_empty() {
+                        let res = store::with("set card deps", |db| db.set_card_deps(id, &deps));
+                        if res.is_none() {
+                            return Err(format!("card #{id} added, but could not set depends_on (check for missing card or cycle)"));
+                        }
+                    }
+                }
                 self.board_changed(cx);
                 Ok(format!("card #{id} added to the inbox"))
             }
@@ -163,6 +188,12 @@ impl Moe {
                     }
                     if epoch.is_none() {
                         return Err("pass the card's lease epoch".into());
+                    }
+                }
+                if let Some(arr) = a["depends_on"].as_array() {
+                    let deps: Vec<i64> = arr.iter().filter_map(serde_json::Value::as_i64).collect();
+                    if store::with("set card deps", |db| db.set_card_deps(id, &deps)).is_none() {
+                        return Err("could not update depends_on (check for missing card or cycle)".into());
                     }
                 }
                 let c = self.move_card(id, lane, epoch, a["note"].as_str(), cx)?;
@@ -214,6 +245,11 @@ impl Moe {
                     return Err(format!("WIP limit reached ({wip}/{limit} workers busy). Wait for one to finish, or do it yourself."));
                 }
                 let card = store::with("card", |db| db.card(id)).ok_or("no such card")?;
+                let blockers = store::with("open blockers", |db| db.open_blockers(id)).unwrap_or_default();
+                if !blockers.is_empty() {
+                    let list = blockers.iter().map(|(bid, lane)| format!("#{bid} ({lane})")).collect::<Vec<_>>().join(", ");
+                    return Err(format!("card #{id} is blocked by {list}; finish dependencies first"));
+                }
                 if holds_session(card.session_key.as_deref(), self.sessions.iter().map(|s| (s.key.as_str(), s.archived))) {
                     return Err(format!("card #{id} already has a worker session; call stop_session(end) on it first, then spawn again"));
                 }
@@ -274,6 +310,11 @@ impl Moe {
                 let card = store::with("card", |db| db.card(id)).ok_or("no such card")?;
                 if card.lane != "ready" {
                     return Err(format!("card #{id} is in {}, not ready: only ready cards are integrated", card.lane));
+                }
+                let blockers = store::with("open blockers", |db| db.open_blockers(id)).unwrap_or_default();
+                if !blockers.is_empty() {
+                    let list = blockers.iter().map(|(bid, lane)| format!("#{bid} ({lane})")).collect::<Vec<_>>().join(", ");
+                    return Err(format!("card #{id} cannot be integrated while blocked by {list}"));
                 }
                 if self.integrating.is_some() {
                     return Err("another card is being integrated; merges are serial. Try again when it is done.".into());

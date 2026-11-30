@@ -10,10 +10,17 @@ pub fn cards_json(cards: &[Card], sessions: &[crate::session::Session]) -> Value
         .iter()
         .map(|c| {
             let worker = c.session_key.as_ref().and_then(|k| sessions.iter().find(|s| &s.key == k));
+            let deps = crate::store::with("card deps", |db| db.card_deps(c.id)).unwrap_or_default();
+            let blockers: Vec<i64> = crate::store::with("open blockers", |db| db.open_blockers(c.id))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
             json!({
                 "card": c.id, "title": c.title, "lane": c.lane, "urgent": c.urgent, "spec": short(&c.spec, 400),
                 "worker": worker.map(|w| json!({"session_id": w.key, "status": w.status(), "agent": w.agent.code()})),
                 "branch": c.branch, "attempts": c.attempts, "spent_tokens": c.spent_tokens, "budget_tokens": c.budget_tokens,
+                "depends_on": deps, "blocked_by": blockers,
                 "note": c.note, "external_id": c.external_id,
             })
         })

@@ -114,7 +114,7 @@ fn a_turn_is_awaited_only_while_a_prompt_has_no_end() {
 }
 
 fn tool(kind: &str, title: &str, status: ToolStatus) -> Tool {
-    Tool { id: String::new(), title: title.into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None }
+    Tool { id: String::new(), title: title.into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None, subagent_steps: vec![] }
 }
 
 #[test]
@@ -145,9 +145,20 @@ fn step_counts_fold_the_rest_into_more_actions() {
 fn subagent_activity_rides_on_the_agent_row() {
     let mut t = Transcript::default();
     t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "Agent: look", "kind": "other", "status": "in_progress"})));
-    t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "_meta": {"moe": {"subagent": {"latest": "Read", "count": 2}}}})));
+    t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "_meta": {"moe": {"subagent": {
+        "latest": "Read", "count": 1, "call": {"id": "c1", "name": "Read", "detail": "src/main.rs"}
+    }}}})));
+    t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "_meta": {"moe": {"subagent": {
+        "result": {"id": "c1", "failed": false}
+    }}}})));
+    t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "_meta": {"moe": {"subagent": {
+        "latest": "Bash", "count": 2, "call": {"id": "c2", "name": "Bash", "detail": "cargo test"}
+    }}}})));
     let a = t.tools().next().unwrap();
-    assert_eq!((a.activity.clone(), a.status), (Some(("Read".into(), 2)), ToolStatus::Running));
+    assert_eq!((a.activity.clone(), a.status), (Some(("Bash".into(), 2)), ToolStatus::Running));
+    assert_eq!(a.subagent_steps.len(), 2);
+    assert_eq!((a.subagent_steps[0].name.as_str(), a.subagent_steps[0].detail.as_deref(), a.subagent_steps[0].done, a.subagent_steps[0].failed), ("Read", Some("src/main.rs"), true, false));
+    assert_eq!((a.subagent_steps[1].name.as_str(), a.subagent_steps[1].done), ("Bash", false));
 }
 
 #[test]

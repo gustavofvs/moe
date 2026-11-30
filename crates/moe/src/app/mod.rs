@@ -35,7 +35,7 @@ pub use plugins::*;
 pub use projects::*;
 pub use sessions::*;
 
-actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit, ClearSelection]);
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit, ClearSelection, FindInChat, FindNext, FindPrev, CloseFind]);
 
 /// Picks option N (0-based) of the question card on screen; N = option count is "Other".
 #[derive(Clone, gpui::Action, PartialEq, Eq)]
@@ -157,6 +157,10 @@ pub struct Moe {
     pub claude_limits: Option<crate::limits::PlanLimits>,
     /// Codex plan rate limits (5h primary, 7d secondary) from `~/.codex/sessions`.
     pub codex_limits: Option<crate::limits::PlanLimits>,
+    /// Extra isolated agent account profiles (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, ADR 0018).
+    pub agent_profiles: Vec<crate::accounts::AgentProfile>,
+    /// Usage limits keyed by `(agent, profile_id)` (`None` = default CLI profile).
+    pub profile_limits: HashMap<(AgentKind, Option<String>), crate::limits::PlanLimits>,
     limits_fetched: Option<Instant>,
     limits_in_flight: bool,
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
@@ -183,6 +187,13 @@ pub struct Moe {
     pub custom_icons: BTreeMap<String, String>,
     /// Cached from `~/.claude/settings.json` (`idleCompaction` / `autoCompactEnabled`, defaults true).
     pub idle_compaction_enabled: bool,
+    /// Sidebar conversation search input (filters active + archived sessions by title & content).
+    pub sidebar_search: Entity<gpui_component::input::InputState>,
+    /// In-chat ⌘F search bar state (#68).
+    pub chat_find_open: bool,
+    pub chat_find: Entity<gpui_component::input::InputState>,
+    pub chat_find_matches: Vec<usize>,
+    pub chat_find_idx: usize,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -241,6 +252,8 @@ impl Moe {
         ];
         let side_placeholder = i18n.t("side-placeholder");
         let ask_placeholder = i18n.t("ask-other-placeholder");
+        let sb_search_ph = i18n.t("search-sidebar-ph");
+        let chat_find_ph = i18n.t("search-chat-ph");
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, &s.plugin_approved, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(moe_db::home_dir);
         let mut me = Moe {
@@ -309,6 +322,8 @@ impl Moe {
             card_flags: Arc::default(),
             claude_limits: None,
             codex_limits: None,
+            agent_profiles: crate::accounts::load_profiles(),
+            profile_limits: HashMap::new(),
             limits_fetched: None,
             limits_in_flight: false,
             coord_queue: HashMap::new(),
@@ -325,6 +340,11 @@ impl Moe {
             project_names: s.names.clone(),
             custom_icons: s.icons.clone(),
             idle_compaction_enabled: crate::session::idle_compaction_enabled(),
+            sidebar_search: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(sb_search_ph)),
+            chat_find_open: false,
+            chat_find: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(chat_find_ph)),
+            chat_find_matches: vec![],
+            chat_find_idx: 0,
         };
         me.add_project(me.cwd.clone(), cx);
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
@@ -387,6 +407,18 @@ impl Moe {
                 this.web_go(cx);
             }
         }));
+        let sb_search = me.sidebar_search.clone();
+        me._subs.push(cx.subscribe_in(&sb_search, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        let cf_in = me.chat_find.clone();
+        me._subs.push(cx.subscribe_in(&cf_in, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => this.recompute_chat_find(true, cx),
+            InputEvent::PressEnter { shift, .. } => this.step_chat_find(!shift, cx),
+            _ => {}
+        }));
         // Orchestrator rails: renew active workers' leases, expire silent ones.
         cx.spawn(async move |this, cx| {
             loop {
@@ -433,6 +465,129 @@ impl Moe {
         let composer = me.composer.clone();
         cx.defer_in(window, move |_, window, cx| composer.update(cx, |s, cx| s.focus(window, cx)));
         me
+    }
+
+    /// Extra env vars for spawning an agent under `profile_id` (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
+    pub fn profile_env(&self, agent: AgentKind, profile_id: Option<&str>) -> Vec<(String, String)> {
+        let Some(pid) = profile_id else { return vec![] };
+        self.agent_profiles
+            .iter()
+            .find(|p| p.id == pid && p.agent_kind() == Some(agent))
+            .and_then(crate::accounts::AgentProfile::env_pair)
+            .into_iter()
+            .collect()
+    }
+
+    /// Display label for `profile_id`, if it refers to an extra profile of `agent`.
+    pub fn profile_label(&self, agent: AgentKind, profile_id: Option<&str>) -> Option<String> {
+        let pid = profile_id?;
+        self.agent_profiles
+            .iter()
+            .find(|p| p.id == pid && p.agent_kind() == Some(agent))
+            .map(|p| p.label.clone())
+    }
+
+    /// Returns the known usage limits for `(agent, profile_id)`.
+    pub fn limits_for(&self, agent: AgentKind, profile_id: Option<&str>) -> Option<&crate::limits::PlanLimits> {
+        if let Some(lim) = self.profile_limits.get(&(agent, profile_id.map(str::to_string))) {
+            return Some(lim);
+        }
+        if profile_id.is_none() {
+            return match agent {
+                AgentKind::Claude => self.claude_limits.as_ref(),
+                AgentKind::Codex => self.codex_limits.as_ref(),
+                AgentKind::Agy => None,
+            };
+        }
+        None
+    }
+
+    /// Adds a new isolated account profile for `agent`, saves it, and launches the CLI login flow.
+    pub fn add_agent_profile(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        let Some(profile) = crate::accounts::create_profile(agent, &self.agent_profiles, None) else { return };
+        if let Err(e) = crate::accounts::launch_profile_login(&profile) {
+            tracing::warn!(profile = %profile.id, error = %e, "could not launch profile login");
+        }
+        self.agent_profiles.push(profile);
+        crate::accounts::save_profiles(&self.agent_profiles);
+        self.limits_fetched = None;
+        cx.notify();
+    }
+
+    /// Removes an extra profile from Moe's list (leaves files on disk untouched for safety).
+    pub fn remove_agent_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.agent_profiles.retain(|p| p.id != id);
+        crate::accounts::save_profiles(&self.agent_profiles);
+        self.profile_limits.retain(|(_, pid), _| pid.as_deref() != Some(id));
+        cx.notify();
+    }
+
+    /// Opens the in-chat ⌘F search bar and focuses its input (#68).
+    pub fn open_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_find_open = true;
+        self.chat_find.update(cx, |s, cx| s.focus(window, cx));
+        self.recompute_chat_find(true, cx);
+        cx.notify();
+    }
+
+    pub fn close_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_find_open {
+            return;
+        }
+        self.chat_find_open = false;
+        self.chat_find_matches.clear();
+        self.chat_find_idx = 0;
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn recompute_chat_find(&mut self, jump_first: bool, cx: &mut Context<Self>) {
+        let query = self.chat_find.read(cx).value().to_string();
+        let matches = self
+            .cur()
+            .map(|s| {
+                let rows = crate::view::transcript_rows(&s.t.items);
+                crate::search::matching_rows(&s.t.items, &rows, &query)
+            })
+            .unwrap_or_default();
+        self.chat_find_matches = matches;
+        if self.chat_find_matches.is_empty() {
+            self.chat_find_idx = 0;
+        } else if jump_first || self.chat_find_idx >= self.chat_find_matches.len() {
+            self.chat_find_idx = 0;
+            let row = self.chat_find_matches[0];
+            self.follow = false;
+            self.list.scroll_to_reveal_item(row);
+        }
+        cx.notify();
+    }
+
+    pub fn step_chat_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.chat_find_open {
+            return;
+        }
+        if self.chat_find_matches.is_empty() {
+            self.recompute_chat_find(true, cx);
+            return;
+        }
+        let len = self.chat_find_matches.len();
+        self.chat_find_idx = if forward { (self.chat_find_idx + 1) % len } else { (self.chat_find_idx + len - 1) % len };
+        let row = self.chat_find_matches[self.chat_find_idx];
+        self.follow = false;
+        self.list.scroll_to_reveal_item(row);
+        cx.notify();
+    }
+
+    /// Opens a session from sidebar/global search and jumps straight to the first match (#68).
+    pub fn open_search_hit(&mut self, sid: u64, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.board = None;
+        self.select(sid, cx);
+        if !query.trim().is_empty() {
+            self.chat_find_open = true;
+            self.chat_find.update(cx, |s, cx| s.set_value(query, window, cx));
+            self.recompute_chat_find(true, cx);
+        }
+        cx.notify();
     }
 
     /// Best known model list for `agent`: live/discovered models first, built-in fallback last.

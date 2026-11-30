@@ -81,6 +81,7 @@ fn row_of(s: &Session, parent_key: Option<&str>) -> Option<SessionRow> {
         acp_id: s.acp_id.clone(),
         // Saved together with the transcript: a reattach replays exactly what came after.
         last_seq: s.last_seq as i64,
+        profile_id: s.profile_id.clone(),
         transcript: serde_json::to_string(&s.t).unwrap_or_else(|_| "{}".into()),
     })
 }
@@ -159,6 +160,7 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
         s.worktree = r.worktree.map(PathBuf::from);
         s.acp_id = r.acp_id;
         s.last_seq = r.last_seq.max(0) as u64;
+        s.profile_id = r.profile_id;
         s.last_activity = UNIX_EPOCH + std::time::Duration::from_secs(r.last_activity.max(0) as u64);
         match serde_json::from_str::<Transcript>(&r.transcript) {
             Ok(mut t) => {

@@ -235,6 +235,7 @@ mod tests {
             name: Some("Edit".into()),
             input: Some(serde_json::json!({"file_path": "src/settings.rs"})),
             activity: None,
+            subagent_steps: vec![],
         }));
         t.items.push(Item::Agent { text: "Added theme enum and persistence.".into(), images: vec![] });
         t.items.push(Item::User { text: "Now finish the settings button please".into(), images: vec![], at: 3, system: None });

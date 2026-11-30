@@ -495,44 +495,109 @@ impl Render for SettingsWindow {
             ));
         }
 
-        let (found_t, missing_t, no_acc_t) = (i.t("set-cli-found"), i.t("set-cli-missing"), i.t("set-account-none"));
-        let agents = AgentKind::ALL.iter().fold(
-            SettingGroup::new().title(i.t("set-cli-status")).description(i.t("set-agents-hint")),
-            |g, a| {
-                let bin = match a {
-                    AgentKind::Claude => "claude",
-                    AgentKind::Codex => "codex",
-                    AgentKind::Agy => "agy",
-                };
-                let path = moe_acp::which(bin).map(|p| p.display().to_string());
-                let account = crate::accounts::agent_account(*a).map(|acc| acc.display());
-                let mono_cli = mono.clone();
-                let (ft, mt) = (found_t.clone(), missing_t.clone());
-                let desc = match (&path, &account) {
-                    (Some(_), Some(acc)) => acc.clone(),
-                    (Some(_), None) => no_acc_t.clone(),
-                    (None, _) => String::new(),
-                };
-                let item = SettingItem::new(
-                    a.name(),
-                    SettingField::render(move |_, _, _| {
-                        let ok = path.is_some();
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .when_some(path.clone(), |d, bp| {
-                                d.child(div().font_family(mono_cli.clone()).text_size(px(12.)).text_color(p.subtle).child(bp))
-                            })
-                            .child(badge(
-                                if ok { ft.clone() } else { mt.clone() },
-                                if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
-                                if ok { p.green } else { p.subtle },
-                            ))
-                    }),
-                );
-                g.item(if desc.is_empty() { item } else { item.description(desc) })
-            },
+        let (found_t, missing_t, no_acc_t, add_acc_t, signin_t, remove_t) = (
+            i.t("set-cli-found"),
+            i.t("set-cli-missing"),
+            i.t("set-account-none"),
+            i.t("set-account-add"),
+            i.t("set-account-signin"),
+            i.t("set-account-remove"),
         );
+        let extra_profiles = self.main.read(cx).agent_profiles.clone();
+        let moe_for_profiles = self.main.clone();
+        let mut agents = SettingGroup::new().title(i.t("set-cli-status")).description(i.t("set-agents-hint"));
+        for a in AgentKind::ALL {
+            let bin = match a {
+                AgentKind::Claude => "claude",
+                AgentKind::Codex => "codex",
+                AgentKind::Agy => "agy",
+            };
+            let path = moe_acp::which(bin).map(|p| p.display().to_string());
+            let account = crate::accounts::agent_account(a).map(|acc| acc.display());
+            let mono_cli = mono.clone();
+            let (ft, mt, add_t) = (found_t.clone(), missing_t.clone(), add_acc_t.clone());
+            let supports_profiles = crate::accounts::AgentProfile::env_var(a).is_some();
+            let moe_add = moe_for_profiles.clone();
+            let desc = match (&path, &account) {
+                (Some(_), Some(acc)) => acc.clone(),
+                (Some(_), None) => no_acc_t.clone(),
+                (None, _) => String::new(),
+            };
+            let item = SettingItem::new(
+                a.name(),
+                SettingField::render(move |_, _, _| {
+                    let ok = path.is_some();
+                    let moe_btn = moe_add.clone();
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .when_some(path.clone(), |d, bp| {
+                            d.child(div().font_family(mono_cli.clone()).text_size(px(12.)).text_color(p.subtle).child(bp))
+                        })
+                        .child(badge(
+                            if ok { ft.clone() } else { mt.clone() },
+                            if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
+                            if ok { p.green } else { p.subtle },
+                        ))
+                        .when(ok && supports_profiles, |d| {
+                            d.child(
+                                Button::new(SharedString::from(format!("add-acc-{}", a.code())))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(add_t.clone())
+                                    .on_click(move |_, _, cx| {
+                                        moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx));
+                                    }),
+                            )
+                        })
+                }),
+            );
+            agents = agents.item(if desc.is_empty() { item } else { item.description(desc) });
+
+            for prof in extra_profiles.iter().filter(|pr| pr.agent_kind() == Some(a)) {
+                let prof_acc = crate::accounts::agent_account_in(a, Some(&prof.config_dir))
+                    .map_or_else(|| no_acc_t.clone(), |acc| acc.display());
+                let prof_login = prof.clone();
+                let prof_id = prof.id.clone();
+                let (si_t, rm_t) = (signin_t.clone(), remove_t.clone());
+                let moe_rm = moe_for_profiles.clone();
+                agents = agents.item(
+                    SettingItem::new(
+                        format!("{} · {}", a.name(), prof.label),
+                        SettingField::render(move |_, _, _| {
+                            let pl = prof_login.clone();
+                            let pid = prof_id.clone();
+                            let m_rm = moe_rm.clone();
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    Button::new(SharedString::from(format!("signin-{pid}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(si_t.clone())
+                                        .on_click(move |_, _, _| {
+                                            if let Err(e) = crate::accounts::launch_profile_login(&pl) {
+                                                tracing::warn!(profile = %pl.id, error = %e, "profile login failed");
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("rm-prof-{pid}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(rm_t.clone())
+                                        .on_click(move |_, _, cx| {
+                                            let id = pid.clone();
+                                            m_rm.update(cx, |m, cx| m.remove_agent_profile(&id, cx));
+                                        }),
+                                )
+                        }),
+                    )
+                    .description(prof_acc),
+                );
+            }
+        }
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);
 
         let sidebar_style = gpui::StyleRefinement::default()

@@ -73,11 +73,27 @@ pub struct Layout {
     pub artifact: Option<(String, Option<u32>)>,
     #[serde(default)]
     pub plugin_view: Option<(String, String)>,
+    /// Active tab in the side dock when `side_split` is false (card #37).
+    #[serde(default)]
+    pub active_tab: Option<Pane>,
+    /// False = tabbed side dock (default); true = split side-by-side panes.
+    #[serde(default)]
+    pub side_split: bool,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Layout { root: Node::Stack { id: 1, dir: Dir::Row, flex: 1., children: vec![Node::Tile { pane: Pane::Chat, flex: 1. }] }, next_id: 2, hidden: false, last_slots: HashMap::new(), last_side: None, artifact: None, plugin_view: None }
+        Layout {
+            root: Node::Stack { id: 1, dir: Dir::Row, flex: 1., children: vec![Node::Tile { pane: Pane::Chat, flex: 1. }] },
+            next_id: 2,
+            hidden: false,
+            last_slots: HashMap::new(),
+            last_side: None,
+            artifact: None,
+            plugin_view: None,
+            active_tab: None,
+            side_split: false,
+        }
     }
 }
 
@@ -98,18 +114,67 @@ impl Layout {
         self.panes().contains(&p)
     }
 
-    /// Shows a hidden pane, opens a closed pane, or closes an already visible pane.
+    pub fn side_panes(&self) -> Vec<Pane> {
+        self.panes().into_iter().filter(|p| *p != Pane::Chat).collect()
+    }
+
+    pub fn active_side_pane(&self) -> Option<Pane> {
+        let side = self.side_panes();
+        self.active_tab.filter(|t| side.contains(t)).or_else(|| side.first().copied())
+    }
+
+    pub fn focus_tab(&mut self, p: Pane) {
+        if self.has(p) {
+            self.hidden = false;
+            self.active_tab = Some(p);
+        }
+    }
+
+    pub fn close_pane(&mut self, p: Pane) {
+        if self.has(p) {
+            self.remove(p);
+            if self.active_tab == Some(p) {
+                self.active_tab = self.side_panes().first().copied();
+            }
+        }
+    }
+
+    pub fn toggle_side_split(&mut self) {
+        self.side_split = !self.side_split;
+    }
+
+    /// True when `p` is currently visible on screen (respecting tabbed mode).
+    pub fn visible(&self, p: Pane) -> bool {
+        if !self.shows(p) {
+            return false;
+        }
+        if p == Pane::Chat || self.side_split {
+            return true;
+        }
+        self.active_side_pane() == Some(p)
+    }
+
+    /// Shows a hidden pane, opens a closed pane, focuses an inactive tab, or closes an active pane.
     pub fn toggle(&mut self, p: Pane, last_flex: f32) -> bool {
         let was_hidden = std::mem::take(&mut self.hidden);
         if self.has(p) {
             if was_hidden {
+                self.active_tab = Some(p);
+                return true;
+            }
+            if !self.side_split && self.side_panes().len() > 1 && self.active_side_pane() != Some(p) {
+                self.active_tab = Some(p);
                 return true;
             }
             self.remove(p);
+            if self.active_tab == Some(p) {
+                self.active_tab = self.side_panes().first().copied();
+            }
             return false;
         }
         if self.has(Pane::Picker) {
             self.replace(Pane::Picker, p);
+            self.active_tab = Some(p);
             return true;
         }
 
@@ -125,6 +190,7 @@ impl Layout {
             let flex = self.last_side.unwrap_or(last_flex).max(MIN_FLEX) * chat;
             children.push(Node::Stack { id, dir: Dir::Column, flex, children: vec![Node::Tile { pane: p, flex: slot.map_or(1., |(_, f)| f) }] });
         }
+        self.active_tab = Some(p);
         true
     }
 
@@ -245,11 +311,34 @@ mod tests {
         assert_eq!(l.panes(), [Pane::Chat, Pane::Terminal], "the picker becomes the pane");
         l.toggle(Pane::Browser, 0.6);
         assert_eq!(l.panes(), [Pane::Chat, Pane::Terminal, Pane::Browser]);
+        assert_eq!(l.active_side_pane(), Some(Pane::Browser));
         assert_eq!(l.side_flex(), Some(0.6));
-        l.toggle(Pane::Terminal, 0.6);
-        l.toggle(Pane::Browser, 0.6);
+        // In tabbed mode, toggling an inactive pane focuses its tab; toggling again closes it.
+        assert!(l.toggle(Pane::Terminal, 0.6));
+        assert_eq!(l.active_side_pane(), Some(Pane::Terminal));
+        assert!(!l.toggle(Pane::Terminal, 0.6));
+        assert_eq!(l.active_side_pane(), Some(Pane::Browser));
+        assert!(!l.toggle(Pane::Browser, 0.6));
         assert_eq!(l.panes(), [Pane::Chat]);
         assert!(!l.side_open());
+    }
+
+    #[test]
+    fn tabbed_dock_switches_tabs_and_toggles_split_mode() {
+        let mut l = Layout::default();
+        l.toggle(Pane::Changes, 0.6);
+        l.toggle(Pane::Tasks, 0.6);
+        assert!(!l.side_split);
+        assert!(l.visible(Pane::Tasks));
+        assert!(!l.visible(Pane::Changes));
+        l.focus_tab(Pane::Changes);
+        assert!(l.visible(Pane::Changes));
+        assert!(!l.visible(Pane::Tasks));
+        l.toggle_side_split();
+        assert!(l.side_split);
+        assert!(l.visible(Pane::Changes) && l.visible(Pane::Tasks));
+        l.close_pane(Pane::Changes);
+        assert_eq!(l.active_side_pane(), Some(Pane::Tasks));
     }
 
     #[test]

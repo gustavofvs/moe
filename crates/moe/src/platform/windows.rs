@@ -258,6 +258,26 @@ pub fn run_in_process_group(mut command: Command, label: &str, timeout: Duration
             Err(e) => break Err(format!("{label}: {e}")),
         }
     };
+    // Close the job before joining: background descendants may still own the output pipes.
+    drop(job);
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     status.map(|s| (s, out, err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exited_shell_cannot_leave_pipe_readers_waiting_on_a_grandchild() {
+        let started = Instant::now();
+        let (status, _, _) = run_in_process_group(
+            shell_command("start /B ping.exe -n 30 127.0.0.1 & exit /b 0", false),
+            "background child",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

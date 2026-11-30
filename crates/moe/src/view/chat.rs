@@ -205,19 +205,101 @@ impl Moe {
             cx.processor(move |this, ix: usize, _window, cx| {
                 let Some(si) = this.sessions.iter().position(|s| s.id == sid) else { return div().into_any_element() };
                 tracing::trace!(row = ix, of = rows.len(), "transcript row built");
+                let is_match = this.chat_find_open && this.chat_find_matches.contains(&ix);
+                let is_active_match = this.chat_find_open && this.chat_find_matches.get(this.chat_find_idx) == Some(&ix);
                 let inner = match rows.get(ix) {
                     Some(&(start, end)) => this.chat_row(si, start, end, ix == 0, &p, cx),
                     None => this.chat_footer(si, &p, cx),
                 };
                 div().w_full().flex().justify_center().child(
-                    v_flex().w_full().max_w(z(COLUMN) + gutter_px * 2.).px(gutter_px).child(inner),
+                    v_flex()
+                        .w_full()
+                        .max_w(z(COLUMN) + gutter_px * 2.)
+                        .px(gutter_px)
+                        .when(is_match, |d| {
+                            d.rounded(z(10.))
+                                .bg(p.amber.opacity(if is_active_match { 0.14 } else { 0.06 }))
+                                .border_1()
+                                .border_color(p.amber.opacity(if is_active_match { 0.55 } else { 0.22 }))
+                        })
+                        .child(inner),
                 ).into_any_element()
             }),
         )
         .w_full()
         .h_full();
+        let find_bar = self.chat_find_open.then(|| {
+            let total = self.chat_find_matches.len();
+            let count_txt = if total == 0 {
+                "0 / 0".to_string()
+            } else {
+                format!("{} / {total}", self.chat_find_idx + 1)
+            };
+            h_flex()
+                .id("chat-find-bar")
+                .absolute()
+                .top(z(10.))
+                .right(z(16.))
+                .w(z(310.))
+                .px(z(8.))
+                .py(z(5.))
+                .gap(z(4.))
+                .items_center()
+                .rounded(z(10.))
+                .bg(p_copy.card)
+                .border_1()
+                .border_color(p_copy.border)
+                .shadow(p_copy.card_shadow())
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.close_chat_find(window, cx);
+                    }
+                }))
+                .child(div().flex_1().min_w_0().child(gpui_component::input::Input::new(&self.chat_find).small().appearance(false)))
+                .child(div().flex_none().text_size(z(11.5)).text_color(p_copy.subtle).child(count_txt))
+                .child(
+                    div()
+                        .id("find-prev")
+                        .size(z(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(z(5.))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p_copy.hover))
+                        .child(icon(ph!("arrow-up"), 12., p_copy.muted))
+                        .on_click(cx.listener(|this, _, _, cx| this.step_chat_find(false, cx))),
+                )
+                .child(
+                    div()
+                        .id("find-next")
+                        .size(z(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(z(5.))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p_copy.hover))
+                        .child(icon(ph!("arrow-down"), 12., p_copy.muted))
+                        .on_click(cx.listener(|this, _, _, cx| this.step_chat_find(true, cx))),
+                )
+                .child(
+                    div()
+                        .id("find-close")
+                        .size(z(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(z(5.))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p_copy.hover))
+                        .child(icon(ph!("x"), 12., p_copy.muted))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_chat_find(window, cx))),
+                )
+        });
         v_flex().relative().flex_1().min_h_0()
             .child(div().id("chat").flex_1().min_h_0().child(body))
+            .when_some(find_bar, gpui::ParentElement::child)
             .when(!self.follow, |d| d.child(
 
                 h_flex().absolute().bottom(z(10.)).left_0().right_0().justify_center().child(
@@ -404,7 +486,7 @@ mod list_tests {
     use moe_core::Tool;
 
     pub(super) fn tool() -> Item {
-        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None })
+        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None, subagent_steps: vec![] })
     }
 
     #[test]

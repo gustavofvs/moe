@@ -12,14 +12,18 @@ use super::Moe;
 use crate::store;
 use crate::toast::APP;
 
-/// Formats an engine + optional model id for dividers and handoff headers.
-fn engine_label(agent: AgentKind, model: Option<&str>, models: &[crate::session::ModelOpt]) -> String {
+/// Formats an engine + optional profile + optional model id for dividers and handoff headers.
+fn engine_label(agent: AgentKind, profile_label: Option<&str>, model: Option<&str>, models: &[crate::session::ModelOpt]) -> String {
+    let base = match profile_label {
+        Some(pl) if !pl.is_empty() => format!("{} ({pl})", agent.name()),
+        _ => agent.name().to_string(),
+    };
     match model {
         Some(id) if !id.is_empty() && id != "default" => {
             let name = models.iter().find(|m| m.id == id).map_or(id, |m| m.name.as_str());
-            format!("{} · {name}", agent.name())
+            format!("{base} · {name}")
         }
-        _ => agent.name().to_string(),
+        _ => base,
     }
 }
 
@@ -34,27 +38,42 @@ fn git_state_summary(dir: &Path) -> Option<String> {
 }
 
 impl Moe {
-    /// Migrates a single session to `(target_agent, target_model)` in place, preserving its
-    /// transcript, worktree, branch, card lease, plan, and queued messages.
+    /// Migrates a single session to `(target_agent, target_model)` on the default profile.
     pub fn migrate_session(&mut self, sid: u64, target_agent: AgentKind, target_model: Option<String>, cx: &mut Context<Self>) {
+        self.migrate_session_to_profile(sid, target_agent, None, target_model, cx);
+    }
+
+    /// Migrates a single session to `(target_agent, target_profile, target_model)` in place,
+    /// preserving its transcript, worktree, branch, card lease, plan, and queued messages.
+    pub fn migrate_session_to_profile(
+        &mut self,
+        sid: u64,
+        target_agent: AgentKind,
+        target_profile: Option<String>,
+        target_model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let target_models = self.models_for(target_agent);
-        let Some((old_agent, old_model, old_models, was_running, cwd, card_id, role)) = self
+        let Some((old_agent, old_profile, old_model, old_models, was_running, cwd, card_id, role)) = self
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .map(|s| (s.agent, s.model.clone(), s.models.clone(), s.running, s.cwd.clone(), s.card_id, s.role.clone()))
+            .map(|s| (s.agent, s.profile_id.clone(), s.model.clone(), s.models.clone(), s.running, s.cwd.clone(), s.card_id, s.role.clone()))
         else {
             return;
         };
 
         let same_engine = old_agent == target_agent;
+        let same_profile = old_profile == target_profile;
         let same_model = target_model.as_deref().is_none_or(|m| old_model.as_deref() == Some(m));
-        if same_engine && same_model {
+        if same_engine && same_profile && same_model {
             return;
         }
 
-        let from_label = engine_label(old_agent, old_model.as_deref(), &old_models);
-        let to_label = engine_label(target_agent, target_model.as_deref(), &target_models);
+        let old_prof_lbl = self.profile_label(old_agent, old_profile.as_deref());
+        let new_prof_lbl = self.profile_label(target_agent, target_profile.as_deref());
+        let from_label = engine_label(old_agent, old_prof_lbl.as_deref(), old_model.as_deref(), &old_models);
+        let to_label = engine_label(target_agent, new_prof_lbl.as_deref(), target_model.as_deref(), &target_models);
 
         // If this is a project's orchestrator, keep its saved preference in sync.
         if role == "coordinator" {
@@ -62,8 +81,8 @@ impl Moe {
             crate::orchestra::set_project_pick(&cwd, "orch_model", target_model.as_deref());
         }
 
-        // Same engine and engine supports live model switch (Claude & Codex): just switch model.
-        if same_engine && matches!(old_agent, AgentKind::Claude | AgentKind::Codex) {
+        // Same engine AND same profile, and engine supports live model switch: just switch model.
+        if same_engine && same_profile && matches!(old_agent, AgentKind::Claude | AgentKind::Codex) {
             if let Some(s) = self.session_mut(sid) {
                 s.model = target_model;
                 s.t.items.push(Item::Migrated { from: from_label.clone(), to: to_label.clone() });
@@ -75,8 +94,8 @@ impl Moe {
             return;
         }
 
-        // Cross-engine (or engine without live model switch): stop old process safely first so
-        // two agents never touch the same worktree concurrently.
+        // Cross-engine or cross-account profile: stop old process safely first so two agents
+        // never touch the same worktree concurrently, and clear resume id (scoped per config dir).
         if was_running {
             self.cancel_turn(sid, cx);
         }
@@ -96,6 +115,7 @@ impl Moe {
             s.t.resume = None;
             let h = build_handoff(&s.t, &from_label, &to_label, git_summary.as_deref(), card_ctx.as_ref(), was_active);
             s.agent = target_agent;
+            s.profile_id = target_profile;
             s.models = target_models;
             s.model = target_model;
             s.effort = None;
@@ -106,7 +126,7 @@ impl Moe {
             s.t.items.push(Item::Migrated { from: from_label.clone(), to: to_label.clone() });
             h
         };
-        tracing::info!(sid, %from_label, %to_label, "session migrated across engines with handoff");
+        tracing::info!(sid, %from_label, %to_label, "session migrated with handoff");
         self.save(sid);
         self.send_system(sid, handoff, "migrate", cx);
         self.board_changed(cx);
@@ -135,9 +155,68 @@ impl Moe {
         }
     }
 
-    /// Suggests migrating non-archived sessions of `from_agent` when a quota/rate limit is hit.
-    pub fn suggest_quota_migration(&mut self, from_agent: AgentKind, cx: &mut Context<Self>) {
-        // Pick the first installed alternate engine (Codex preferred when leaving Claude).
+    /// Suggests migrating non-archived sessions of `(from_agent, from_profile)` when a quota
+    /// limit is hit. Prefers another signed-in profile of the same engine with available quota
+    /// before falling back to an alternate installed engine (ADR 0018).
+    pub fn suggest_quota_migration_from(&mut self, from_agent: AgentKind, from_profile: Option<&str>, cx: &mut Context<Self>) {
+        let count = self
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && s.role != "side" && s.agent == from_agent && s.profile_id.as_deref() == from_profile)
+            .count();
+        if count == 0 {
+            return;
+        }
+
+        // 1. Prefer another signed-in profile of the same engine that is not near its limit.
+        let mut alt_same_engine: Option<(Option<String>, String)> = None;
+        if from_profile.is_some()
+            && crate::accounts::agent_account_in(from_agent, None).is_some()
+            && self.limits_for(from_agent, None).is_none_or(|l| !l.near_limit())
+        {
+            alt_same_engine = Some((None, format!("{} ({})", from_agent.name(), self.i18n.t("set-account-default"))));
+        }
+        if alt_same_engine.is_none() {
+            for prof in &self.agent_profiles {
+                if prof.agent_kind() != Some(from_agent) || from_profile == Some(prof.id.as_str()) {
+                    continue;
+                }
+                if crate::accounts::agent_account_in(from_agent, Some(&prof.config_dir)).is_some()
+                    && self.limits_for(from_agent, Some(&prof.id)).is_none_or(|l| !l.near_limit())
+                {
+                    alt_same_engine = Some((Some(prof.id.clone()), format!("{} · {}", from_agent.name(), prof.label)));
+                    break;
+                }
+            }
+        }
+
+        if let Some((to_profile, to_name)) = alt_same_engine {
+            let from_name = match self.profile_label(from_agent, from_profile) {
+                Some(lbl) => format!("{} · {lbl}", from_agent.name()),
+                None => from_agent.name().to_string(),
+            };
+            let title = self.i18n.ta("migrate-quota-title", &[("agent", from_name.into())]);
+            let body = self.i18n.ta("migrate-quota-body", &[("n", (count as i64).into()), ("to", to_name.clone().into())]);
+            let btn = self.i18n.ta("migrate-quota-btn", &[("to", to_name.into())]);
+            let fp = from_profile.unwrap_or("_");
+            let tp = to_profile.as_deref().unwrap_or("_");
+            let action = format!("migrate-profile:{}:{fp}:{tp}", from_agent.code());
+            self.notify(
+                &format!("quota-{}-{fp}", from_agent.code()),
+                Notification {
+                    title,
+                    body: Some(body),
+                    color: Color::Amber,
+                    progress: Progress::None,
+                    sticky: true,
+                    buttons: vec![Button { label: btn, action }],
+                },
+            );
+            cx.notify();
+            return;
+        }
+
+        // 2. Fallback: pick the first installed alternate engine (Codex preferred when leaving Claude).
         let target = match from_agent {
             AgentKind::Claude => [AgentKind::Codex, AgentKind::Agy],
             AgentKind::Codex => [AgentKind::Claude, AgentKind::Agy],
@@ -154,14 +233,6 @@ impl Moe {
         });
         let Some(target) = target else { return };
 
-        let count = self
-            .sessions
-            .iter()
-            .filter(|s| !s.archived && s.role != "side" && s.agent == from_agent)
-            .count();
-        if count == 0 {
-            return;
-        }
         let title = self.i18n.ta("migrate-quota-title", &[("agent", from_agent.name().into())]);
         let body = self.i18n.ta("migrate-quota-body", &[("n", (count as i64).into()), ("to", target.name().into())]);
         let btn = self.i18n.ta("migrate-quota-btn", &[("to", target.name().into())]);
@@ -183,7 +254,24 @@ impl Moe {
     /// Handles clicks on buttons inside Moe's own app toasts (`plugin == APP`).
     pub(crate) fn app_toast_action(&mut self, toast_id: &str, action: &str, cx: &mut Context<Self>) {
         self.toasts.dismiss(APP, toast_id);
-        if let Some(rest) = action.strip_prefix("migrate:")
+        if let Some(rest) = action.strip_prefix("migrate-profile:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 3
+                && let Some(agent) = AgentKind::from_code(parts[0])
+            {
+                let from_p = (parts[1] != "_").then(|| parts[1].to_string());
+                let to_p = (parts[2] != "_").then(|| parts[2].to_string());
+                let ids: Vec<(u64, Option<String>)> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| !s.archived && s.role != "side" && s.agent == agent && s.profile_id == from_p)
+                    .map(|s| (s.id, s.model.clone()))
+                    .collect();
+                for (id, model) in ids {
+                    self.migrate_session_to_profile(id, agent, to_p.clone(), model, cx);
+                }
+            }
+        } else if let Some(rest) = action.strip_prefix("migrate:")
             && let Some((from_code, to_code)) = rest.split_once(':')
             && let Some(target) = AgentKind::from_code(to_code)
         {

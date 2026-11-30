@@ -75,6 +75,12 @@ fn close_and_remove(listener: &Mutex<Option<UnixListener>>, sock: &Path, id: Soc
 /// Any existing holder for `key` (e.g. a dead one lingering in `GRACE` or dying after `/clear`)
 /// is cleared first so `connect()` never attaches to an exiting agent.
 pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
+    spawn_with_env(key, kind, cwd, &[])
+}
+
+/// Same as [`spawn`], passing `extra_env` (e.g. `CLAUDE_CONFIG_DIR` / `CODEX_HOME`) to the holder
+/// and its child agent process.
+pub fn spawn_with_env(key: &str, kind: AgentKind, cwd: &Path, extra_env: &[(String, String)]) -> Result<PathBuf> {
     check_key(key)?;
     let sock = sock_path(key);
     if alive_at(&sock) {
@@ -91,6 +97,7 @@ pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
         .arg("--")
         .arg(program)
         .args(args)
+        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);

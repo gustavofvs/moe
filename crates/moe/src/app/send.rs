@@ -144,8 +144,13 @@ impl Moe {
         self.send_user(sid, text, images, cx);
     }
 
-    /// A message from the user (or another session): resets the orchestrator's round count.
+    /// A message from the user (or another session): resets the orchestrator's round count
+    /// and captures a hidden git checkpoint of the working tree in the background (ADR 0020).
     pub fn send_user(&mut self, sid: u64, text: String, images: Vec<Img>, cx: &mut Context<Self>) {
+        self.send_user_inner(sid, text, images, true, cx);
+    }
+
+    fn send_user_inner(&mut self, sid: u64, text: String, images: Vec<Img>, capture_ckpt: bool, cx: &mut Context<Self>) {
         let Some(s) = self.session_mut(sid) else { return };
         if s.title.is_empty() {
             s.title = text.lines().next().unwrap_or_default().chars().take(70).collect();
@@ -165,7 +170,19 @@ impl Moe {
             blocks.insert(0, json!({"type": "text", "text": sent}));
         }
         s.idle_compacted_at = None;
+        let msg_idx = s.t.items.len();
+        let (ckpt_dir, ckpt_key) = (s.cwd.clone(), s.key.clone());
         s.t.push_user(text, images);
+        if capture_ckpt {
+            let ref_name = crate::checkpoint::ref_name(&ckpt_key, msg_idx);
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = crate::checkpoint::capture(&ckpt_dir, &ref_name) {
+                        tracing::debug!(ref_name, error = %e, "checkpoint skipped");
+                    }
+                })
+                .detach();
+        }
         self.send_blocks(sid, blocks, cx);
     }
 
@@ -174,7 +191,7 @@ impl Moe {
     pub fn send_system(&mut self, sid: u64, text: String, kind: &str, cx: &mut Context<Self>) {
         let Some(s) = self.session_mut(sid) else { return };
         let n = s.t.items.len();
-        self.send_user(sid, text, vec![], cx);
+        self.send_user_inner(sid, text, vec![], false, cx);
         if let Some(s) = self.session_mut(sid)
             && let Some(Item::User { system, .. }) = s.t.items.get_mut(n)
         {

@@ -29,6 +29,8 @@ pub enum DbError {
     Fenced { card: i64, given: i64, current: i64 },
     #[error("{lane} is not a kanban lane")]
     BadLane { lane: String },
+    #[error("card #{card} cannot depend on #{depends_on}: {reason}")]
+    BadDep { card: i64, depends_on: i64, reason: &'static str },
 }
 
 pub type Result<T, E = DbError> = std::result::Result<T, E>;
@@ -122,6 +124,8 @@ pub struct SessionRow {
     pub acp_id: Option<String>,
     /// Last agent output line applied to `transcript` (holder journal sequence).
     pub last_seq: i64,
+    /// Optional agent account profile id (ADR 0018); `None` = default CLI directory.
+    pub profile_id: Option<String>,
     pub transcript: String,
 }
 
@@ -186,7 +190,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   archived INTEGER NOT NULL DEFAULT 0, perm_mode TEXT NOT NULL DEFAULT 'default',
   last_activity INTEGER NOT NULL DEFAULT 0, ord INTEGER NOT NULL DEFAULT 0,
   role TEXT NOT NULL DEFAULT 'chat', card_id INTEGER, worktree TEXT, acp_id TEXT,
-  last_seq INTEGER NOT NULL DEFAULT 0, transcript TEXT NOT NULL DEFAULT '{}');
+  last_seq INTEGER NOT NULL DEFAULT 0, profile_id TEXT, transcript TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cards(
   id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL,
@@ -200,6 +204,12 @@ CREATE TABLE IF NOT EXISTS card_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER NOT NULL, at INTEGER NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS card_events_card ON card_events(card_id);
+CREATE TABLE IF NOT EXISTS card_deps(
+  card_id INTEGER NOT NULL,
+  depends_on INTEGER NOT NULL,
+  PRIMARY KEY (card_id, depends_on)
+);
+CREATE INDEX IF NOT EXISTS card_deps_dep ON card_deps(depends_on);
 CREATE TABLE IF NOT EXISTS bench_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, suite_run TEXT NOT NULL, at INTEGER NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL,
   passed INTEGER NOT NULL, secs REAL NOT NULL, tokens INTEGER NOT NULL, cost REAL, turns INTEGER NOT NULL,
@@ -250,6 +260,7 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN profile_id TEXT", []);
         tracing::debug!(path = %path.display(), "db open");
         Ok(Db { conn })
     }
@@ -280,15 +291,15 @@ impl Db {
 
     pub fn save_session(&self, s: &SessionRow) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO sessions(key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, transcript)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO sessions(key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, profile_id, transcript)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(key) DO UPDATE SET agent = excluded.agent, cwd = excluded.cwd, title = excluded.title, level = excluded.level,
                model = excluded.model, effort = excluded.effort, branch = excluded.branch, parent = excluded.parent, archived = excluded.archived,
                perm_mode = excluded.perm_mode, last_activity = excluded.last_activity, role = excluded.role, card_id = excluded.card_id,
-               worktree = excluded.worktree, acp_id = excluded.acp_id, last_seq = excluded.last_seq, transcript = excluded.transcript",
+               worktree = excluded.worktree, acp_id = excluded.acp_id, last_seq = excluded.last_seq, profile_id = excluded.profile_id, transcript = excluded.transcript",
             params![
                 s.key, s.agent, s.cwd, s.title, s.level, s.model, s.effort, s.branch, s.parent, s.archived, s.perm_mode, s.last_activity, s.role, s.card_id,
-                s.worktree, s.acp_id, s.last_seq, s.transcript
+                s.worktree, s.acp_id, s.last_seq, s.profile_id, s.transcript
             ],
         )?;
         Ok(())
@@ -302,7 +313,7 @@ impl Db {
     /// Sessions in the user's order (`ord`), then newest first.
     pub fn sessions(&self) -> Result<Vec<SessionRow>> {
         let mut st = self.conn.prepare(
-            "SELECT key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, transcript
+            "SELECT key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, profile_id, transcript
              FROM sessions ORDER BY ord ASC, last_activity DESC",
         )?;
         let rows = st.query_map([], |r| {
@@ -324,7 +335,8 @@ impl Db {
                 worktree: r.get(14)?,
                 acp_id: r.get(15)?,
                 last_seq: r.get(16)?,
-                transcript: r.get(17)?,
+                profile_id: r.get(17)?,
+                transcript: r.get(18)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -488,6 +500,68 @@ impl Db {
     /// The project's cards that count as WIP ([`Card::in_wip`]).
     pub fn wip(&self, project: &str) -> Result<i64> {
         Ok(i64::try_from(self.cards(Some(project))?.iter().filter(|c| c.in_wip()).count()).unwrap_or(i64::MAX))
+    }
+
+    // ---- card dependencies (ADR 0019) ----------------------------------------
+
+    /// Direct dependencies of `card_id`, sorted ascending.
+    pub fn card_deps(&self, card_id: i64) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT depends_on FROM card_deps WHERE card_id = ?1 ORDER BY depends_on ASC")?;
+        let rows = st.query_map([card_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cards that directly depend on `card_id`, sorted ascending.
+    pub fn card_dependents(&self, card_id: i64) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT card_id FROM card_deps WHERE depends_on = ?1 ORDER BY card_id ASC")?;
+        let rows = st.query_map([card_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Dependencies of `card_id` whose lane is not `"done"`: `(dep_id, lane)`.
+    pub fn open_blockers(&self, card_id: i64) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.id, c.lane FROM card_deps d JOIN cards c ON c.id = d.depends_on
+             WHERE d.card_id = ?1 AND c.lane != 'done' ORDER BY c.id ASC",
+        )?;
+        let rows = st.query_map([card_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replaces the dependencies of `card_id`, rejecting self-dependencies and cycles.
+    pub fn set_card_deps(&mut self, card_id: i64, deps: &[i64]) -> Result<()> {
+        let mut unique: Vec<i64> = deps.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for &dep in &unique {
+            if dep == card_id {
+                return Err(DbError::BadDep { card: card_id, depends_on: dep, reason: "a card cannot depend on itself" });
+            }
+            if self.card(dep).is_err() {
+                return Err(DbError::NoCard(dep));
+            }
+            // BFS from `dep` through existing edges to ensure `card_id` is not reachable.
+            let mut visited = std::collections::HashSet::new();
+            let mut queue = std::collections::VecDeque::from([dep]);
+            while let Some(cur) = queue.pop_front() {
+                if !visited.insert(cur) {
+                    continue;
+                }
+                for next in self.card_deps(cur)? {
+                    if next == card_id {
+                        return Err(DbError::BadDep { card: card_id, depends_on: dep, reason: "would create a dependency cycle" });
+                    }
+                    queue.push_back(next);
+                }
+            }
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [card_id])?;
+        for &dep in &unique {
+            tx.execute("INSERT INTO card_deps(card_id, depends_on) VALUES(?1, ?2)", params![card_id, dep])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -668,5 +742,22 @@ mod tests {
         assert_ne!(data, logs);
         assert_ne!(cache, logs);
         assert!(default_path().starts_with(&data));
+    }
+
+    #[test]
+    fn card_dependencies_block_until_done_and_reject_cycles() {
+        let mut db = Db::memory().unwrap();
+        let a = db.add_card(&NewCard { project: "p".into(), title: "a".into(), ..Default::default() }).unwrap();
+        let b = db.add_card(&NewCard { project: "p".into(), title: "b".into(), ..Default::default() }).unwrap();
+        let c = db.add_card(&NewCard { project: "p".into(), title: "c".into(), ..Default::default() }).unwrap();
+        assert!(db.set_card_deps(a, &[a]).is_err(), "self-dependency rejected");
+        db.set_card_deps(b, &[a]).unwrap();
+        db.set_card_deps(c, &[b]).unwrap();
+        assert!(db.set_card_deps(a, &[c]).is_err(), "cycle a->c->b->a rejected");
+        assert_eq!(db.card_deps(b).unwrap(), vec![a]);
+        assert_eq!(db.card_dependents(a).unwrap(), vec![b]);
+        assert_eq!(db.open_blockers(b).unwrap(), vec![(a, "inbox".into())]);
+        db.move_card(a, "done", None, None).unwrap();
+        assert!(db.open_blockers(b).unwrap().is_empty(), "done dependency unblocks");
     }
 }

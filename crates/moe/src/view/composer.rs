@@ -400,7 +400,7 @@ impl Moe {
         let i = &self.i18n;
         let now = std::time::SystemTime::now();
         let label = i.t("idle-compact-label");
-        match s.idle_compact_state(self.idle_compaction_enabled, self.claude_limits.as_ref(), now) {
+        match s.idle_compact_state(self.idle_compaction_enabled, self.limits_for(s.agent, s.profile_id.as_deref()), now) {
             IdleCompactState::Scheduled(at) => {
                 let rem = at.duration_since(now).unwrap_or_default().as_secs();
                 let val = if rem < 60 {
@@ -423,12 +423,8 @@ impl Moe {
     }
 
     pub(super) fn limit_rows(&self) -> Option<Vec<LimitRow>> {
-        let agent = self.cur().map_or(self.agent, |s| s.agent);
-        let lim = match agent {
-            moe_acp::AgentKind::Claude => self.claude_limits.as_ref()?,
-            moe_acp::AgentKind::Codex => self.codex_limits.as_ref()?,
-            moe_acp::AgentKind::Agy => return None,
-        };
+        let (agent, profile_id) = self.cur().map_or((self.agent, None), |s| (s.agent, s.profile_id.as_deref()));
+        let lim = self.limits_for(agent, profile_id)?;
         let i = &self.i18n;
         let now = crate::limits::now_secs();
         let make = |label: String, w: &crate::limits::LimitWindow| LimitRow {

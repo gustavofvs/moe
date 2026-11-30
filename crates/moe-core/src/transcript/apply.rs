@@ -89,6 +89,7 @@ impl Transcript {
                     name: None,
                     input: None,
                     activity: None,
+                    subagent_steps: vec![],
                 };
                 fill_tool(&mut tool, u);
                 // Some adapters re-send tool_call for an id they already announced.

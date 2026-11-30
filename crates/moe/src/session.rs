@@ -66,6 +66,8 @@ pub struct Session {
     pub idle_compacted_at: Option<std::time::SystemTime>,
     /// True while a background idle `/compact` turn is running (hides TurnEnd/user-bubble noise).
     pub idle_compacting: bool,
+    /// Optional agent account profile id (ADR 0018); `None` = default CLI directory.
+    pub profile_id: Option<String>,
 }
 
 /// Default minimum context tokens before idle compaction arms (matches Claude Code `lss = 200_000`).
@@ -305,6 +307,7 @@ impl Session {
             idle_compacting: false,
             queued: vec![],
             queue_collapsed: false,
+            profile_id: None,
         }
     }
 
