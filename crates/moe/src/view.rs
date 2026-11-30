@@ -351,12 +351,11 @@ fn ui_text(v: &serde_json::Value) -> String {
     }
 }
 
-fn queue_preview(message: &crate::session::PendingMessage, i: &moe_i18n::I18n) -> String {
-    if message.images.is_empty() {
-        return message.text.clone();
-    }
-    let images = i.ta("queue-images", &[("n", (message.images.len() as u64).into())]);
-    format!("{} {}", images, message.text)
+/// Thumbnails a queued message shows before collapsing the rest into "+N".
+const THUMBS_SHOWN: usize = 3;
+
+fn extra_thumbs(n: usize) -> usize {
+    n.saturating_sub(THUMBS_SHOWN)
 }
 
 fn eid(name: &'static str, n: u64) -> ElementId {
@@ -1967,11 +1966,19 @@ impl Moe {
             })
     }
 
+    /// The one image thumbnail: hover shows a larger preview, click opens the file in Preview.
+    /// An image the decoder has no texture for falls back to the "[Image]" text.
     fn thumb(&self, image: &Img, max: f32, p: &Pal) -> AnyElement {
-        match self.texture_cached(image) {
-            Some(t) => div().flex_none().rounded(z(8.)).overflow_hidden().border_1().border_color(p.border).child(img(t).max_w(z(max)).max_h(z(max)).object_fit(ObjectFit::Contain)).into_any_element(),
-            None => div().into_any_element(),
-        }
+        let Some(t) = self.texture_cached(image) else {
+            return div().text_color(p.muted).child(self.i18n.ta("queue-images", &[("n", 1u64.into())])).into_any_element();
+        };
+        let (preview, pal, file) = (t.clone(), *p, image.clone());
+        div().id(eid("thumb", (Arc::as_ptr(&image.bytes).cast::<u8>() as u64).wrapping_mul(31).wrapping_add(max as u64)))
+            .flex_none().rounded(z(8.)).overflow_hidden().border_1().border_color(p.border).cursor_pointer()
+            .child(img(t).max_w(z(max)).max_h(z(max)).object_fit(ObjectFit::Contain))
+            .tooltip(move |_, cx| cx.new(|_| ImgPreview(preview.clone(), pal)).into())
+            .on_click(move |_, _, _| open_image(&file))
+            .into_any_element()
     }
 
     fn item(&self, s: &Session, idx: usize, it: &Item, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
@@ -3098,7 +3105,10 @@ impl Moe {
         let i = &self.i18n;
         let header = h_flex().w_full().justify_between().gap(z(8.))
             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(i.ta("queue-count", &[("n", (messages.len() as u64).into())])))
-            .when(s.queue_collapsed, |d| d.child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(queue_preview(first, i))))
+            .when(s.queue_collapsed, |d| d.child(h_flex().flex_1().min_w_0().overflow_hidden().gap(z(6.)).text_color(p.muted)
+                .children(first.images.iter().take(THUMBS_SHOWN).map(|im| self.thumb(im, 20., p)))
+                .when(extra_thumbs(first.images.len()) > 0, |d| d.child(format!("+{}", extra_thumbs(first.images.len()))))
+                .child(div().min_w_0().truncate().child(first.text.clone()))))
             .child(Button::new("queue-toggle").ghost().xsmall()
                 .icon(Icon::empty().path(if s.queue_collapsed { ph!("caret-down") } else { ph!("caret-up") }))
                 .tooltip(i.t(if s.queue_collapsed { "queue-expand" } else { "queue-collapse" }))
@@ -3116,7 +3126,9 @@ impl Moe {
             let labels = labels.clone();
             h_flex().id(eid("queue-row", mid)).items_center().w_full().gap(z(8.)).py(z(5.)).border_t_1().border_color(p.line)
                 .child(icon(if m.steering { ph!("lightning") } else { ph!("clock") }, 15., if m.steering { p.acc } else { p.subtle }))
-                .child(div().flex_1().min_w_0().line_clamp(2).child(queue_preview(m, i)))
+                .child(div().flex_1().min_w_0().line_clamp(2).child(m.text.clone()))
+                .when(!m.images.is_empty(), |d| d.child(h_flex().flex_none().items_center().gap(z(4.)).children(m.images.iter().take(THUMBS_SHOWN).map(|im| self.thumb(im, 28., p)))
+                    .when(extra_thumbs(m.images.len()) > 0, |d| d.child(div().text_color(p.muted).child(format!("+{}", extra_thumbs(m.images.len())))))))
                 .when(m.steering, |d| d.child(Button::new(eid("queue-now", mid)).ghost().xsmall().icon(Icon::empty().path(ph!("paper-plane-tilt")))
                     .tooltip(i.t("queue-now")).disabled(m.changing)
                     .on_click(cx.listener(move |this, _, window, cx| this.queue_action(sid, mid, QueueAction::SendNow, window, cx)))))
@@ -4138,6 +4150,11 @@ fn svg_for_theme(src: &str, dark: bool) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn queue_thumbs_cap_at_three() {
+        assert_eq!([0, 1, 3, 4, 7].map(super::extra_thumbs), [0, 0, 0, 1, 4]);
+    }
+
+    #[test]
     fn legacy_error_text_deduplicates_and_preserves_normal_text() {
         let dup = "You've hit your 5-hour limit · resets 9pm\n\n**Error:** You've hit your 5-hour limit · resets 9pm";
         assert_eq!(super::legacy_error_text(dup), Some("You've hit your 5-hour limit · resets 9pm"));
@@ -4187,6 +4204,27 @@ fn mermaid_view(src: &str, p: &Pal, mono: SharedString) -> AnyElement {
 }
 
 /// HTML/SVG artifacts open in the default browser from a temp file (the browser sandboxes them).
+/// Hover card for a thumbnail: the picture up to 320 px, aspect ratio kept.
+struct ImgPreview(Arc<gpui::Image>, Pal);
+
+impl Render for ImgPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().p(z(4.)).rounded(z(10.)).bg(self.1.card).border_1().border_color(self.1.border).shadow(self.1.card_shadow())
+            .child(img(self.0.clone()).max_w(z(320.)).max_h(z(320.)).object_fit(ObjectFit::Contain))
+    }
+}
+
+/// Full size: Moe has no overlay to reuse, so the system viewer opens the picture.
+fn open_image(image: &Img) {
+    let ext = match image.mime.as_str() { "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp", _ => "png" };
+    let dir = std::env::temp_dir().join("moe-images");
+    let path = dir.join(format!("{:x}.{ext}", image.bytes.iter().fold(image.bytes.len(), |h, b| h.wrapping_mul(31).wrapping_add(*b as usize))));
+    match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &*image.bytes)) {
+        Ok(()) => drop(std::process::Command::new("open").arg(&path).spawn()),
+        Err(e) => tracing::warn!(error = %e, "image not written"),
+    }
+}
+
 fn open_in_browser(content: &str, kind: &str) {
     let dir = std::env::temp_dir().join("moe-artifacts");
     let path = dir.join(format!("{:x}.{}", content.len() ^ content.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)), if kind == "svg" { "svg" } else { "html" }));
