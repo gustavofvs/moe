@@ -16,6 +16,8 @@ pub struct Settings {
     pub projects: Vec<PathBuf>,
     /// Plugin name → enabled, over each plugin's default.
     pub plugins: BTreeMap<String, bool>,
+    /// Plugin name → the permissions the user approved when enabling it (user plugins only run when they still match).
+    pub plugin_approved: BTreeMap<String, Vec<String>>,
     pub thinking: Option<bool>,
     pub thinking_display: Option<String>,
     /// Permission mode new sessions start in (the last one picked).
@@ -55,6 +57,7 @@ impl Settings {
         });
         let map = |k: &str| -> BTreeMap<String, String> { v[k].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default() };
         let plugins = v["plugins"].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_bool().map(|b| (k.clone(), b))).collect()).unwrap_or_default();
+        let plugin_approved = v["plugin_approved"].as_object().map(|o| o.iter().map(|(k, x)| (k.clone(), x.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default())).collect()).unwrap_or_default();
         Settings {
             lang: s("lang"),
             agent: s("agent"),
@@ -62,6 +65,7 @@ impl Settings {
             level: s("level"),
             projects,
             plugins,
+            plugin_approved,
             thinking: v["thinking"].as_bool(),
             thinking_display: s("thinking_display"),
             perm_mode: s("perm_mode"),
@@ -74,7 +78,7 @@ impl Settings {
 
     pub fn save(&self) {
         let v = json!({
-            "lang": self.lang, "agent": self.agent, "cwd": self.cwd, "level": self.level, "projects": self.projects, "plugins": self.plugins,
+            "lang": self.lang, "agent": self.agent, "cwd": self.cwd, "level": self.level, "projects": self.projects, "plugins": self.plugins, "plugin_approved": self.plugin_approved,
             "thinking": self.thinking, "thinking_display": self.thinking_display, "perm_mode": self.perm_mode, "inspector": self.inspector, "sidebar": self.sidebar, "names": self.names, "icons": self.icons,
         });
         crate::store::with("save settings", |db| db.set_setting("app", &v.to_string()));

@@ -64,7 +64,7 @@ function refresh() {
 /** A sticky "CI running" toast while the focused branch's newest run is going, then its outcome. */
 function notifyCi() {
   const run = error ? undefined : headline(pipes, branch);
-  const next = ciToast(run, ci?.id === run?.id ? ci : undefined);
+  const next = ciToast(run, ci, Boolean(error));
   if (!next) {
     if (ci?.state === "running") ui.dismiss("ci");
   } else if (!ci || ci.state !== next.state || ci.id !== next.id) {

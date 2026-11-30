@@ -65,4 +65,8 @@ test("CI toast: running → outcome, quiet for runs that were already finished",
   assert.equal(ciToast(run("success", 2), { state: "running", id: 1 }), undefined);
   assert.equal(ciToast(run("canceled"), { state: "running", id: 1 }), undefined);
   assert.equal(ciToast(undefined, undefined), undefined);
+  // A failed refresh must not dismiss the toast or forget the run, so the red result still shows later.
+  const running = { state: "running", id: 1 };
+  assert.deepEqual(ciToast(undefined, running, true), running);
+  assert.deepEqual(ciToast(run("failed"), ciToast(undefined, running, true)), { state: "failed", id: 1 });
 });
