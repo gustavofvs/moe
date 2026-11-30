@@ -20,6 +20,7 @@ use crate::settings::Settings;
 mod cache;
 mod connect;
 mod mcp;
+mod perm;
 mod plugins;
 mod projects;
 mod queue;
@@ -132,6 +133,8 @@ pub struct Moe {
     /// Inspector "Review" totals per session, keyed by a cheap transcript fingerprint.
     review_cache: std::cell::RefCell<HashMap<u64, (cache::ReviewKey, std::rc::Rc<Vec<(String, usize, usize)>>)>>,
     segments_cache: HashMap<(u64, usize), (usize, Arc<Vec<moe_core::Segment>>)>,
+    /// Persistent permission rules, global and per project (card #66).
+    pub perm_rules: Vec<moe_core::permrules::PermRule>,
     composer_empty: bool,
     notify_scheduled: bool,
     pub selected_sessions: HashSet<u64>,
@@ -282,6 +285,7 @@ impl Moe {
             review_cache: std::cell::RefCell::default(),
             board_prefs: std::cell::RefCell::default(),
             segments_cache: HashMap::new(),
+            perm_rules: perm::load_rules(),
             composer_empty: true,
             notify_scheduled: false,
             selected_sessions: HashSet::new(),

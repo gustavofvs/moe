@@ -27,6 +27,11 @@ pub struct Permission {
     pub rpc_id: Value,
     pub title: String,
     pub command: Option<String>,
+    /// Tool asking (`Bash`, `Edit`, ...) and its main argument, for persistent rules; absent in older transcripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub options: Vec<PermOption>,
     /// Name of the option picked, once answered.
     pub answer: Option<String>,
@@ -238,10 +243,13 @@ impl Transcript {
                     .collect()
             })
             .unwrap_or_default();
+        let tool = tc["_meta"]["moe"]["tool"].as_str();
         self.items.push(Item::Permission(Permission {
             rpc_id,
             title: tc["title"].as_str().unwrap_or_default().to_string(),
             command: command_of(&tc["rawInput"]),
+            tool: tool.map(str::to_string),
+            target: tool.and_then(|t| crate::permrules::main_argument(t, &tc["rawInput"])),
             options,
             answer: None,
             questions: questions_of(&tc["_meta"]["moe"]["questions"]),

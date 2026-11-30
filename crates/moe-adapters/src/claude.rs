@@ -795,6 +795,8 @@ impl Translate {
             tool_call["_meta"] = json!({"moe": {"questions": input["questions"]}});
             json!([{"optionId": "allow", "name": "Answer", "kind": "allow_once"}, {"optionId": "reject", "name": "Skip", "kind": "reject_once"}])
         } else {
+            // Persistent permission rules match on the tool name (the app applies them).
+            tool_call["_meta"]["moe"]["tool"] = json!(name);
             permission_options()
         };
         let weak = Arc::downgrade(me);

@@ -381,7 +381,7 @@ impl Translate {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let is_cmd = method.contains("command");
                 let title = if is_cmd { display_cmd(p["command"].as_str().unwrap_or("command")) } else { p["reason"].as_str().unwrap_or("Apply file changes").to_string() };
-                let tool_call = json!({"toolCallId": p["itemId"], "title": title, "kind": if is_cmd { "execute" } else { "edit" }, "rawInput": {"command": p["command"]}});
+                let tool_call = json!({"toolCallId": p["itemId"], "title": title, "kind": if is_cmd { "execute" } else { "edit" }, "rawInput": {"command": p["command"]}, "_meta": {"moe": {"tool": if is_cmd { "Bash" } else { "Edit" }}}});
                 let weak = Arc::downgrade(me);
                 self.acp.ask_permission(&self.sid, tool_call, permission_options(), move |choice, _| {
                     let decision = match choice.as_deref() {
