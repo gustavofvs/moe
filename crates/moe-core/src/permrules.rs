@@ -147,6 +147,11 @@ pub fn decide<'a>(rules: &'a [PermRule], project: &str, cwd: &str, tool: &str, t
     if let Some(deny) = std::iter::once(t).chain(parts.iter().copied()).find_map(|x| single(Some(x)).filter(|r| r.verdict == Verdict::Deny)) {
         return Some(deny);
     }
+    // The exact command the user approved ("Always in this project") is allowed whole, operators and all.
+    let in_scope = |r: &PermRule| r.project.as_deref().is_none_or(|p| p == project);
+    if let Some(r) = rules.iter().find(|r| r.verdict == Verdict::Allow && r.tool == tool && r.pattern.as_deref() == Some(t) && in_scope(r)) {
+        return Some(r);
+    }
     let hits: Vec<_> = parts.iter().map(|p| single(Some(p))).collect::<Option<_>>()?;
     let first = *hits.first()?;
     let ok = hits.iter().all(|r| r.verdict == Verdict::Allow && (!subst || r.pattern.is_none()));
@@ -254,5 +259,19 @@ mod tests {
         let saved = rule_from_request(Verdict::Allow, "Edit", Some("/wt/card-1/src/a.rs"), "/main", "/wt/card-1");
         assert_eq!(saved.pattern.as_deref(), Some("src/a.rs"));
         assert!(!takes_argument("mcp__x__y") && takes_argument("Edit"));
+    }
+
+    #[test]
+    fn a_saved_compound_command_is_allowed_next_time() {
+        let cmd = "cargo test 2>&1 | tail";
+        let saved = rule_from_request(Verdict::Allow, "Bash", Some(cmd), "/p", "/p");
+        let rules = vec![saved];
+        assert_eq!(decide(&rules, "/p", "/p", "Bash", Some(cmd)).map(|r| r.verdict), Some(Verdict::Allow));
+        // only that exact command, and only in its project
+        assert!(decide(&rules, "/p", "/p", "Bash", Some("cargo test 2>&1 | tail -n 1")).is_none());
+        assert!(decide(&rules, "/q", "/q", "Bash", Some(cmd)).is_none());
+        // a deny rule still wins
+        let both = vec![rules[0].clone(), rule(Verdict::Deny, "Bash", Some("*tail"), None)];
+        assert_eq!(decide(&both, "/p", "/p", "Bash", Some(cmd)).map(|r| r.verdict), Some(Verdict::Deny));
     }
 }
