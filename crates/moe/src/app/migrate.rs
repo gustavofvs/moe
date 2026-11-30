@@ -87,13 +87,14 @@ impl Moe {
 
         let handoff = {
             let Some(s) = self.session_mut(sid) else { return };
+            let was_active = was_running || !s.queued.is_empty();
             crate::app::stop_agent(s);
             s.client = None;
             s.acp_id = None;
             s.running = false;
             s.connecting = false;
             s.t.resume = None;
-            let h = build_handoff(&s.t, &from_label, &to_label, git_summary.as_deref(), card_ctx.as_ref());
+            let h = build_handoff(&s.t, &from_label, &to_label, git_summary.as_deref(), card_ctx.as_ref(), was_active);
             s.agent = target_agent;
             s.models = target_models;
             s.model = target_model;

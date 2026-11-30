@@ -76,18 +76,33 @@ pub fn is_rate_limit_error(err: &str) -> bool {
         || e.contains("overloaded")
 }
 
-/// Builds a concise, structured handoff prompt for the new engine after migrating a session.
+/// Max recent user/agent turns included in the compacted handoff.
+const RECENT_MESSAGES: usize = 8;
+
+/// Builds a compact, structured handoff prompt for the new engine after migrating a session.
+///
+/// Only considers items after the latest compaction/migration boundary (and at most the most
+/// recent turns) so ancient finished tasks from hours ago are never resurrected as the current goal.
+/// When `was_active` is false (the session was idle when migrated), the new agent is instructed to
+/// absorb the compacted context and wait instead of running tools unprompted.
 pub fn build_handoff(
     transcript: &Transcript,
     from_label: &str,
     to_label: &str,
     git_summary: Option<&str>,
     card: Option<&CardContext>,
+    was_active: bool,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "[moe] Session migrated from {from_label} to {to_label}. Continue seamlessly from the state below without redoing completed work.\n"
-    ));
+    if was_active {
+        out.push_str(&format!(
+            "[moe] Session migrated from {from_label} to {to_label}. Continue seamlessly from the compacted state below without redoing completed work.\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "[moe] Session migrated from {from_label} to {to_label} while idle. Absorb this compacted context and reply briefly confirming you are ready — do NOT run tools or restart old tasks until the user asks.\n"
+        ));
+    }
 
     if let Some(c) = card {
         out.push_str(&format!("\n## Card #{}: {}\n", c.id, c.title));
@@ -102,26 +117,16 @@ pub fn build_handoff(
         }
     }
 
-    // Initial goal (first non-system user message, else first worker brief).
-    let user_msgs: Vec<&str> = transcript
+    // Start after the latest completed compaction or previous migration so stale history stays dropped.
+    let start_idx = transcript
         .items
         .iter()
-        .filter_map(|it| match it {
-            Item::User { text, system: None, .. } if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        })
-        .collect();
-    if let Some(first) = user_msgs.first() {
-        out.push_str(&format!("\n## Goal\n{}\n", clip(first, 800)));
-    } else if let Some(brief) = transcript.items.iter().find_map(|it| match it {
-        Item::User { text, system: Some(kind), .. } if kind == "worker" && !text.trim().is_empty() => Some(text.trim()),
-        _ => None,
-    }) {
-        out.push_str(&format!("\n## Worker Brief\n{}\n", clip(brief, 1200)));
-    }
+        .rposition(|it| matches!(it, Item::Compact { done: true, .. } | Item::Migrated { .. }))
+        .map_or(0, |i| i + 1);
+    let recent_items = &transcript.items[start_idx..];
 
-    // Latest plan state.
-    if let Some(steps) = transcript.items.iter().rev().find_map(|it| match it {
+    // Latest plan state (within the active window).
+    if let Some(steps) = recent_items.iter().rev().find_map(|it| match it {
         Item::Plan(steps) if !steps.is_empty() => Some(steps),
         _ => None,
     }) {
@@ -136,9 +141,28 @@ pub fn build_handoff(
         }
     }
 
-    // Files touched across diffs and file tools.
+    // Compacted recent conversation window (chronological, capped to RECENT_MESSAGES).
+    let mut dialogue: Vec<(&'static str, &str)> = Vec::new();
+    for it in recent_items {
+        match it {
+            Item::User { text, system: None, .. } if !text.trim().is_empty() => dialogue.push(("User", text.trim())),
+            Item::User { text, system: Some(kind), .. } if kind == "worker" && !text.trim().is_empty() => dialogue.push(("Brief", text.trim())),
+            Item::Agent { text, .. } if !text.trim().is_empty() => dialogue.push(("Assistant", text.trim())),
+            _ => {}
+        }
+    }
+    if !dialogue.is_empty() {
+        out.push_str("\n## Compacted Recent Context\n");
+        let tail_start = dialogue.len().saturating_sub(RECENT_MESSAGES);
+        for (who, text) in &dialogue[tail_start..] {
+            out.push_str(&format!("- **{who}**: {}\n", clip(text, 700)));
+        }
+    }
+
+    // Files touched in the recent window only (since the last few turns).
+    let file_scan_start = recent_items.len().saturating_sub(60);
     let mut files: BTreeSet<String> = BTreeSet::new();
-    for it in &transcript.items {
+    for it in &recent_items[file_scan_start..] {
         if let Item::Tool(t) = it {
             for df in &t.diffs {
                 if !df.path.trim().is_empty() {
@@ -155,42 +179,18 @@ pub fn build_handoff(
         }
     }
     if !files.is_empty() {
-        out.push_str("\n## Files Touched\n");
-        for f in files.iter().take(25) {
+        out.push_str("\n## Recently Touched Files\n");
+        for f in files.iter().take(20) {
             out.push_str(&format!("- `{f}`\n"));
         }
-        if files.len() > 25 {
-            out.push_str(&format!("- … and {} more\n", files.len() - 25));
-        }
-    }
-
-    // Recent assistant decisions / progress (last 3 non-empty agent messages).
-    let agent_msgs: Vec<&str> = transcript
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Agent { text, .. } if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        })
-        .collect();
-    if !agent_msgs.is_empty() {
-        out.push_str("\n## Recent Progress & Decisions\n");
-        let start = agent_msgs.len().saturating_sub(3);
-        for msg in &agent_msgs[start..] {
-            out.push_str(&format!("- {}\n", clip(msg, 600)));
+        if files.len() > 20 {
+            out.push_str(&format!("- … and {} more\n", files.len() - 20));
         }
     }
 
     // Current git state.
     if let Some(git) = git_summary.map(str::trim).filter(|g| !g.is_empty()) {
         out.push_str(&format!("\n## Git State\n```\n{}\n```\n", clip(git, 800)));
-    }
-
-    // Last user request (if different from the initial goal).
-    if user_msgs.len() > 1
-        && let Some(last) = user_msgs.last()
-    {
-        out.push_str(&format!("\n## Latest User Request\n{}\n", clip(last, 800)));
     }
 
     out
@@ -208,9 +208,15 @@ mod tests {
     use crate::{Diff, Step, Tool, ToolStatus};
 
     #[test]
-    fn handoff_captures_goal_plan_files_git_card_and_latest_request() {
+    fn handoff_uses_only_recent_post_compaction_context_and_respects_idle_flag() {
         let mut t = Transcript::default();
-        t.items.push(Item::User { text: "Add dark mode toggle".into(), images: vec![], at: 1, system: None });
+        // Ancient task before compaction must NOT leak into the migrated handoff.
+        t.items.push(Item::User { text: "Build the old GitLab plugin".into(), images: vec![], at: 1, system: None });
+        t.items.push(Item::Agent { text: "Old GitLab plugin finished.".into(), images: vec![] });
+        t.items.push(Item::Compact { done: true, from: 120_000, to: Some(15_000), idle: false });
+
+        // Recent active work after compaction.
+        t.items.push(Item::User { text: "Add dark mode toggle".into(), images: vec![], at: 2, system: None });
         t.items.push(Item::Plan(vec![
             Step { content: "Add theme state".into(), status: StepStatus::Done },
             Step { content: "Wire settings button".into(), status: StepStatus::Running },
@@ -231,7 +237,7 @@ mod tests {
             activity: None,
         }));
         t.items.push(Item::Agent { text: "Added theme enum and persistence.".into(), images: vec![] });
-        t.items.push(Item::User { text: "Now finish the settings button please".into(), images: vec![], at: 2, system: None });
+        t.items.push(Item::User { text: "Now finish the settings button please".into(), images: vec![], at: 3, system: None });
 
         let card = CardContext {
             id: 76,
@@ -240,19 +246,18 @@ mod tests {
             note: Some("halfway done".into()),
             branch: Some("moe/card-76".into()),
         };
-        let h = build_handoff(&t, "Claude Code · Opus", "Codex · GPT-6.2-Sol", Some("M src/theme.rs"), Some(&card));
-        assert!(h.contains("Claude Code · Opus to Codex · GPT-6.2-Sol"));
-        assert!(h.contains("Card #76: Dark mode"));
-        assert!(h.contains("moe/card-76"));
-        assert!(h.contains("Add dark mode toggle"));
-        assert!(h.contains("[x] Add theme state"));
-        assert!(h.contains("[~] Wire settings button"));
-        assert!(h.contains("[ ] Add tests"));
-        assert!(h.contains("`src/theme.rs`"));
-        assert!(h.contains("`src/settings.rs`"));
-        assert!(h.contains("Added theme enum and persistence."));
-        assert!(h.contains("M src/theme.rs"));
-        assert!(h.contains("Now finish the settings button please"));
+        let active = build_handoff(&t, "Claude Code · Opus", "Codex · GPT-6.2-Sol", Some("M src/theme.rs"), Some(&card), true);
+        assert!(!active.contains("GitLab plugin"), "pre-compaction history must not leak");
+        assert!(active.contains("Continue seamlessly"));
+        assert!(active.contains("Card #76: Dark mode"));
+        assert!(active.contains("[x] Add theme state"));
+        assert!(active.contains("[~] Wire settings button"));
+        assert!(active.contains("`src/theme.rs`"));
+        assert!(active.contains("`src/settings.rs`"));
+        assert!(active.contains("Now finish the settings button please"));
+
+        let idle = build_handoff(&t, "Claude Code · Opus", "Codex · GPT-6.2-Sol", None, None, false);
+        assert!(idle.contains("do NOT run tools or restart old tasks"));
     }
 
     #[test]
@@ -281,7 +286,6 @@ mod tests {
         assert_eq!(select_batch(&all, &BatchScope::ActiveWorkers { project: "/p".into() }, "codex", Some("gpt-6.2-sol")), vec![2]);
         assert_eq!(select_batch(&all, &BatchScope::ProjectSessions { project: "/p".into() }, "codex", Some("gpt-6.2-sol")), vec![1, 2, 3]);
         assert_eq!(select_batch(&all, &BatchScope::EngineSessions { from_agent: "claude".into() }, "codex", None), vec![1, 2, 3, 6]);
-        // Same engine, different model keeps claude sessions whose model != sonnet.
         assert_eq!(select_batch(&all, &BatchScope::ProjectSessions { project: "/p".into() }, "claude", Some("sonnet")), vec![1, 2, 3, 4]);
     }
 }
