@@ -393,6 +393,8 @@ panel-artifact = Artifacts
 panel-plugin = Plugin
 panel-plugins-section = Plugins
 panel-plugin-empty = No plugin views available.
+panel-plugin-loading = Loading plugin…
+panel-plugin-updating = Updating…
 panel-add = Add panel
 panel-close = Close panel
 panel-show = Show panels
@@ -575,3 +577,25 @@ migrate-quota-body = Move { $n ->
    *[other] { $n } sessions
 } to { $to } without losing context?
 migrate-quota-btn = Migrate to { $to }
+
+img-dialog-title = Image
+img-open = Open
+img-download = Download
+
+changes-commit-placeholder = Commit message…
+changes-commit = Commit
+changes-commit-suggest = Suggest
+changes-push = Push
+changes-open-pr = Open PR
+changes-open-mr = Open MR
+changes-stage-all = Stage all
+changes-unstage-all = Unstage all
+changes-stage-needed = Stage at least one file first.
+changes-msg-needed = Enter a commit message first.
+changes-base-warn = You are on base branch { $branch }. Click Commit again to confirm.
+changes-copy-diff = Copy
+changes-select-text = Select text
+changes-comment-mode = Comment mode
+changes-committed = Committed.
+changes-pushed = Pushed.
+changes-pr-opened = Opened PR/MR in browser.

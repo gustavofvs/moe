@@ -55,8 +55,9 @@ The board now:
 }
 
 pub(super) fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str) -> String {
-    let cargo = if dir.join("Cargo.toml").exists() && let Some(s) = sccache() {
-        format!("\n- Run cargo with RUSTC_WRAPPER={} so compiled crates are shared with the other checkouts. Your target/ started as a copy-on-write clone of the project's (ADR 0011): keep it, and never point CARGO_TARGET_DIR at another checkout's target: same-named crates overwrite each other there.", s.display())
+    let cargo = if dir.join("Cargo.toml").exists() {
+        let wrapper = sccache().map(|s| format!(" RUSTC_WRAPPER={} SCCACHE_CACHE_SIZE=4G", s.display())).unwrap_or_default();
+        format!("\n- Run cargo with `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only{wrapper}` so builds avoid multi-GB incremental caches and share compiled crates across checkouts. Keep this worktree's own target/ (ADR 0013), and never point CARGO_TARGET_DIR at another checkout's target.")
     } else {
         String::new()
     };

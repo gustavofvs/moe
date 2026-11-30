@@ -597,15 +597,18 @@ impl Moe {
                 .overflow_y_scroll()
                 .on_scroll(move |ev, window, cx| {
                     let d = ev.delta.pixel_delta(window.line_height());
-                    if d.x.abs() > d.y.abs() {
+                    if ev.modifiers.shift || d.x.abs() > d.y.abs() {
+                        let dx = if d.x.abs() > d.y.abs() { d.x } else { d.y };
                         let max_x = lane_h_scroll.max_offset().x;
                         if max_x > gpui::px(0.) {
                             let mut off = lane_h_scroll.offset();
-                            off.x = (off.x + d.x).clamp(-max_x, gpui::px(0.));
+                            off.x = (off.x + dx).clamp(-max_x, gpui::px(0.));
                             lane_h_scroll.set_offset(off);
-                            cx.stop_propagation();
                         }
                     }
+                    // Never let plain vertical scroll bubble up to `lanes` (GPUI's
+                    // overflow_x_scroll converts vertical wheel deltas into horizontal scroll).
+                    cx.stop_propagation();
                 });
             if in_lane.is_empty() {
                 list = list.child(

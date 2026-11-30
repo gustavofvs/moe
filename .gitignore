@@ -11,3 +11,4 @@
 /plugins/private-*/
 /assets/plugins/private-*
 .DS_Store
+.wrangler/

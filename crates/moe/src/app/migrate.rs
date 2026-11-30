@@ -99,6 +99,10 @@ impl Moe {
             s.models = target_models;
             s.model = target_model;
             s.effort = None;
+            // Clear the previous engine's context window stats until the new engine reports its own.
+            s.t.context = None;
+            s.t.usage.ctx_used = 0;
+            s.t.usage.ctx_size = 0;
             s.t.items.push(Item::Migrated { from: from_label.clone(), to: to_label.clone() });
             h
         };

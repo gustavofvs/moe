@@ -261,22 +261,27 @@ impl Moe {
                 );
             }
         }
+        let busy_plugins = self.plugins.busy_plugins();
         for ((plugin, _), panel) in panels {
+            let is_busy = busy_plugins.contains(&plugin);
             content = content.child({
                 let action = panel.action.clone();
                 let plugin2 = plugin.clone();
                 v_flex()
                     .child(div().h(z(1.)).my(z(8.)).bg(p.line))
                     .child(
-                        div()
+                        h_flex()
                             .id(SharedString::from(format!("panel-{plugin}")))
                             .px(z(4.))
                             .pt(z(6.))
                             .pb(z(6.))
+                            .gap(z(6.))
+                            .items_center()
                             .text_size(z(13.))
                             .text_color(p.subtle)
                             .when(action.is_some(), |d| d.cursor_pointer().hover(move |st| st.text_color(p.text)))
                             .child(panel.title.clone())
+                            .when(is_busy, |d| d.child(crate::spinner::ispinner(SharedString::from(format!("insp-pl-sp-{plugin}")), 12., p.muted)))
                             .on_click(cx.listener(move |this, _, _, _| {
                                 if let Some(a) = &action {
                                     this.plugin_action(&plugin2, a.clone());

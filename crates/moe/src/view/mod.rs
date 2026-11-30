@@ -44,7 +44,6 @@ use artifacts::diff_view;
 use markdown::leading_card_id;
 use items::legacy_error_text;
 use artifacts::mermaid_view;
-use artifacts::open_image;
 use popovers::render_limit_rows;
 use popovers::session_context_usage;
 use tools::steps_summary;

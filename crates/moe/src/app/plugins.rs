@@ -121,22 +121,33 @@ impl Moe {
         self.limits_in_flight = true;
         self.limits_fetched = Some(Instant::now());
         cx.spawn(async move |this, cx| {
-            let (fetched, idle_on) = cx
+            let (fetched_claude, fetched_codex, idle_on) = cx
                 .background_executor()
-                .spawn(async { (crate::limits::fetch_claude_limits(), crate::session::idle_compaction_enabled()) })
+                .spawn(async {
+                    (
+                        crate::limits::fetch_claude_limits(),
+                        crate::limits::fetch_codex_limits(),
+                        crate::session::idle_compaction_enabled(),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.limits_in_flight = false;
-                let changed = this.idle_compaction_enabled != idle_on;
+                let mut changed = this.idle_compaction_enabled != idle_on;
                 this.idle_compaction_enabled = idle_on;
-                if let Some(lim) = fetched {
+                if let Some(lim) = fetched_codex {
+                    this.codex_limits = Some(lim);
+                    changed = true;
+                }
+                if let Some(lim) = fetched_claude {
                     let hit_5h = lim.five_hour.as_ref().is_some_and(|w| w.utilization >= 0.99 || w.status.as_deref() == Some("rejected"));
                     this.claude_limits = Some(lim);
                     if hit_5h {
                         this.suggest_quota_migration(AgentKind::Claude, cx);
                     }
-                    cx.notify();
-                } else if changed {
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });

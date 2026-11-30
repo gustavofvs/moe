@@ -423,7 +423,12 @@ impl Moe {
     }
 
     pub(super) fn limit_rows(&self) -> Option<Vec<LimitRow>> {
-        let lim = self.claude_limits.as_ref()?;
+        let agent = self.cur().map_or(self.agent, |s| s.agent);
+        let lim = match agent {
+            moe_acp::AgentKind::Claude => self.claude_limits.as_ref()?,
+            moe_acp::AgentKind::Codex => self.codex_limits.as_ref()?,
+            moe_acp::AgentKind::Agy => return None,
+        };
         let i = &self.i18n;
         let now = crate::limits::now_secs();
         let make = |label: String, w: &crate::limits::LimitWindow| LimitRow {
@@ -500,17 +505,20 @@ impl Moe {
             tokens_label: i.t("st-tokens"),
             turns_label: i.ta("st-turns", &[("n", turns.into())]),
         };
-        div()
-            .id("composer-ctx-ring")
-            .size(z(26.))
-            .flex_none()
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(move |st| st.bg(p.hover))
-            .tooltip(move |_, cx| cx.new(|_| popover.clone()).into())
-            .child(img(context_ring_img(pct, &p)).size(z(16.)))
+        gpui_component::popover::Popover::new("composer-ctx-popover")
+            .anchor(gpui::Anchor::BottomRight)
+            .appearance(false)
+            .trigger(
+                Button::new("composer-ctx-ring")
+                    .ghost()
+                    .xsmall()
+                    .rounded_full()
+                    .w(z(26.))
+                    .h(z(26.))
+                    .p_0()
+                    .child(img(context_ring_img(pct, &p)).size(z(16.))),
+            )
+            .content(move |_, _, cx| cx.new(|_| popover.clone()))
             .into_any_element()
     }
 

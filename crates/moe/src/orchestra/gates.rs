@@ -46,9 +46,34 @@ pub(super) fn sccache() -> Option<PathBuf> {
     }
 }
 
+/// Timeout for the gates command (from `gates_timeout` in `.moe/worktree.toml`, default 20 min).
+pub fn gates_timeout(dir: &Path) -> Duration {
+    Duration::from_secs(worktree_scripts(dir).and_then(|s| s.gates_timeout).unwrap_or(20 * 60))
+}
+
 /// Runs the gates (blocking; call off the UI thread). (passed, last lines of output)
 pub fn run_gates(dir: &Path) -> (bool, String) {
-    run_gates_within(dir, Duration::from_secs(worktree_scripts(dir).and_then(|s| s.timeout).unwrap_or(20 * 60)))
+    run_gates_within(dir, gates_timeout(dir))
+}
+
+/// Lightweight Cargo env for disposable worker worktrees and gates: disables incremental
+/// caches (saves GBs per worktree and allows sccache hits), uses line-tables-only debuginfo,
+/// and caps sccache size when not overridden by the user.
+pub(super) fn cargo_worker_env(dir: &Path) -> Vec<(&'static str, String)> {
+    if !dir.join("Cargo.toml").exists() {
+        return vec![];
+    }
+    let mut env = vec![
+        ("CARGO_INCREMENTAL", "0".into()),
+        ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only".into()),
+    ];
+    if let Some(s) = sccache() {
+        env.push(("RUSTC_WRAPPER", s.display().to_string()));
+        if std::env::var_os("SCCACHE_CACHE_SIZE").is_none() {
+            env.push(("SCCACHE_CACHE_SIZE", "4G".into()));
+        }
+    }
+    env
 }
 
 fn run_gates_within(dir: &Path, timeout: Duration) -> (bool, String) {
@@ -57,10 +82,8 @@ fn run_gates_within(dir: &Path, timeout: Duration) -> (bool, String) {
     let started = std::time::Instant::now();
     let mut command = crate::platform::shell_command(&format!("{cmd} 2>&1"), true);
     command.current_dir(dir).env("PATH", moe_acp::search_path());
-    if dir.join("Cargo.toml").exists()
-        && let Some(s) = sccache()
-    {
-        command.env("RUSTC_WRAPPER", s);
+    for (k, v) in cargo_worker_env(dir) {
+        command.env(k, v);
     }
     let r = run_process(command, "gates", timeout);
     let tail = |text: &str| text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -115,6 +138,31 @@ mod tests {
         let (ok, out) = run_gates_within(&d, Duration::from_secs(1));
         assert!(!ok && out.contains("timed out"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(10), "the join must not wait for the grandchild");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gates_timeout_is_independent_of_script_timeout() {
+        let d = std::env::temp_dir().join(format!("moe-gates-to-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        std::fs::write(d.join(".moe/worktree.toml"), "timeout = 5\n").unwrap();
+        assert_eq!(gates_timeout(&d), Duration::from_secs(20 * 60), "script timeout must not shrink gates");
+        std::fs::write(d.join(".moe/worktree.toml"), "timeout = 5\ngates_timeout = 90\n").unwrap();
+        assert_eq!(gates_timeout(&d), Duration::from_secs(90));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cargo_worker_env_applies_only_to_cargo_dirs() {
+        let d = std::env::temp_dir().join(format!("moe-cargo-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(cargo_worker_env(&d), vec![]);
+        std::fs::write(d.join("Cargo.toml"), "").unwrap();
+        let env = cargo_worker_env(&d);
+        assert!(env.iter().any(|(k, v)| *k == "CARGO_INCREMENTAL" && v == "0"));
+        assert!(env.iter().any(|(k, v)| *k == "CARGO_PROFILE_DEV_DEBUG" && v == "line-tables-only"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

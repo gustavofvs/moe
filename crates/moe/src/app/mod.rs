@@ -155,6 +155,8 @@ pub struct Moe {
     pub card_flags: Arc<HashMap<i64, (bool, bool)>>,
     /// Claude plan rate limits (5h session, 7d weekly) from `/api/oauth/usage` and `rate_limit_event`.
     pub claude_limits: Option<crate::limits::PlanLimits>,
+    /// Codex plan rate limits (5h primary, 7d secondary) from `~/.codex/sessions`.
+    pub codex_limits: Option<crate::limits::PlanLimits>,
     limits_fetched: Option<Instant>,
     limits_in_flight: bool,
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
@@ -306,6 +308,7 @@ impl Moe {
             cards_by_id: Arc::new(load_cards_map()),
             card_flags: Arc::default(),
             claude_limits: None,
+            codex_limits: None,
             limits_fetched: None,
             limits_in_flight: false,
             coord_queue: HashMap::new(),

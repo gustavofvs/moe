@@ -114,12 +114,14 @@ impl Codex {
         me.call("initialize", json!({"clientInfo": {"name": "moe", "title": "Moe", "version": env!("CARGO_PKG_VERSION")}}))?;
         me.send(&json!({"jsonrpc": "2.0", "method": "initialized"}));
         let config = thread_config(mcp);
+        let bypass = choice.permission_mode.as_deref() == Some("bypassPermissions");
+        let (approval, sandbox) = if bypass { ("never", "danger-full-access") } else { ("on-request", "workspace-write") };
         let t = match &choice.resume {
             Some(id) => {
-                tracing::info!(thread = %id, "resuming codex thread");
-                me.call("thread/resume", json!({"threadId": id, "cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write", "config": config}))?
+                tracing::info!(thread = %id, approval, sandbox, "resuming codex thread");
+                me.call("thread/resume", json!({"threadId": id, "cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox, "config": config}))?
             }
-            None => me.call("thread/start", json!({"cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write", "config": config}))?,
+            None => me.call("thread/start", json!({"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox, "config": config}))?,
         };
         let thread = t["thread"]["id"].as_str().ok_or(AdapterError::Backend("thread/start returned no thread id".into()))?.to_string();
         tracing::info!(%thread, "codex thread ready");
@@ -159,7 +161,7 @@ impl Backend for Codex {
     }
 
     fn prompt(&self, blocks: &[Value], choice: &Choice, done: Done) {
-        if choice.model.is_some() || choice.effort.is_some() {
+        if choice.model.is_some() || choice.effort.is_some() || choice.permission_mode.is_some() {
             *self.choice.lock().unwrap() = choice.clone();
         }
         *self.done.lock().unwrap() = Some(done);
@@ -175,9 +177,15 @@ impl Backend for Codex {
         if let Some(e) = c.effort {
             params["effort"] = json!(e);
         }
-        // Moe's "bypass" mode: no approval prompts at all.
+        // Moe's "bypass" mode: no approval prompts and full sandbox access (network, localhost, fs).
         if let Some(m) = c.permission_mode {
-            params["approvalPolicy"] = json!(if m == "bypassPermissions" { "never" } else { "on-request" });
+            let bypass = m == "bypassPermissions";
+            params["approvalPolicy"] = json!(if bypass { "never" } else { "on-request" });
+            params["sandboxPolicy"] = if bypass {
+                json!({"type": "dangerFullAccess"})
+            } else {
+                json!({"type": "workspaceWrite"})
+            };
         }
         let done = self.done.clone();
         self.request(
@@ -374,13 +382,17 @@ fn models_from_local_cache() -> Option<Value> {
     m["availableModels"].as_array().is_some_and(|a| !a.is_empty()).then_some(m)
 }
 
-/// `/bin/zsh -lc 'cargo test'` → `cargo test`: the shell wrapper is noise in the UI.
+/// `/bin/zsh -lc 'cargo test'` or `/bin/zsh -c 'ls'` → `cargo test` / `ls`: the shell wrapper is noise in the UI.
 fn display_cmd(c: &str) -> String {
     for pre in [
         "/bin/zsh -lc ",
+        "/bin/zsh -c ",
         "/bin/bash -lc ",
+        "/bin/bash -c ",
         "bash -lc ",
+        "bash -c ",
         "zsh -lc ",
+        "zsh -c ",
         "cmd /c ",
         "cmd /C ",
         "cmd.exe /c ",

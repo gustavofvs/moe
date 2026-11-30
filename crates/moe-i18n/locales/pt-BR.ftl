@@ -393,6 +393,8 @@ panel-artifact = Artefatos
 panel-plugin = Plugin
 panel-plugins-section = Plugins
 panel-plugin-empty = Nenhuma visualização de plugin disponível.
+panel-plugin-loading = Carregando plugin…
+panel-plugin-updating = Atualizando…
 panel-add = Adicionar painel
 panel-close = Fechar painel
 panel-show = Mostrar painéis
@@ -575,3 +577,25 @@ migrate-quota-body = Migrar { $n ->
    *[other] { $n } sessões
 } pra { $to } sem perder o contexto?
 migrate-quota-btn = Migrar pra { $to }
+
+img-dialog-title = Imagem
+img-open = Abrir
+img-download = Baixar
+
+changes-commit-placeholder = Mensagem do commit…
+changes-commit = Commitar
+changes-commit-suggest = Sugerir
+changes-push = Push
+changes-open-pr = Abrir PR
+changes-open-mr = Abrir MR
+changes-stage-all = Marcar todos
+changes-unstage-all = Desmarcar todos
+changes-stage-needed = Marque pelo menos um arquivo primeiro.
+changes-msg-needed = Digite uma mensagem de commit primeiro.
+changes-base-warn = Você está na branch base { $branch }. Clique em Commitar de novo pra confirmar.
+changes-copy-diff = Copiar
+changes-select-text = Selecionar texto
+changes-comment-mode = Modo comentário
+changes-committed = Commit feito.
+changes-pushed = Push enviado.
+changes-pr-opened = PR/MR aberto no navegador.

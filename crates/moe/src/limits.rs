@@ -226,6 +226,64 @@ pub fn fetch_claude_limits() -> Option<PlanLimits> {
     parse_oauth_usage(&body, sub)
 }
 
+/// Parses a Codex `rate_limits` object (`primary` = 5h window, `secondary` = 7d window).
+pub fn parse_codex_rate_limits(v: &Value) -> Option<PlanLimits> {
+    let parse_win = |w: &Value| -> Option<LimitWindow> {
+        let pct = w["used_percent"].as_f64()? as f32;
+        Some(LimitWindow {
+            utilization: (pct / 100.0).clamp(0.0, 1.0),
+            resets_at: w["resets_at"].as_i64(),
+            status: None,
+        })
+    };
+    let lim = PlanLimits {
+        subscription: v["plan_type"].as_str().map(str::to_string),
+        five_hour: v.get("primary").and_then(parse_win),
+        seven_day: v.get("secondary").and_then(parse_win),
+        ..PlanLimits::default()
+    };
+    (!lim.is_empty()).then_some(lim)
+}
+
+/// Reads the latest Codex `rate_limits` snapshot from `~/.codex/sessions`.
+pub fn fetch_codex_limits() -> Option<PlanLimits> {
+    let home = moe_db::home_dir();
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    let root = home.join(".codex/sessions");
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && let Ok(meta) = entry.metadata()
+                && let Ok(mtime) = meta.modified()
+            {
+                files.push((mtime, path));
+            }
+        }
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in files.into_iter().take(5) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines().rev() {
+            if !line.contains("rate_limits") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let rl = v["payload"].get("rate_limits").or_else(|| v.get("rate_limits"));
+            if let Some(lim) = rl.and_then(parse_codex_rate_limits) {
+                return Some(lim);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +313,19 @@ mod tests {
         assert_eq!(format_reset_in(1000 + 45 * 60, 1000).as_deref(), Some("45m"));
         assert_eq!(format_reset_in(1000 + 2 * 3600 + 15 * 60, 1000).as_deref(), Some("2h 15m"));
         assert_eq!(format_reset_in(1000 + 3 * 86_400 + 4 * 3600, 1000).as_deref(), Some("3d 4h"));
+    }
+
+    #[test]
+    fn parses_codex_rate_limits_payload() {
+        let v = json!({
+            "plan_type": "plus",
+            "primary": {"used_percent": 2.0, "window_minutes": 300, "resets_at": 1_796_064_873},
+            "secondary": {"used_percent": 16.0, "window_minutes": 10080, "resets_at": 1_796_576_223}
+        });
+        let lim = parse_codex_rate_limits(&v).unwrap();
+        assert_eq!(lim.subscription.as_deref(), Some("plus"));
+        assert!((lim.five_hour.as_ref().unwrap().utilization - 0.02).abs() < 1e-4);
+        assert!((lim.seven_day.as_ref().unwrap().utilization - 0.16).abs() < 1e-4);
+        assert_eq!(lim.five_hour.as_ref().unwrap().resets_at, Some(1_796_064_873));
     }
 }

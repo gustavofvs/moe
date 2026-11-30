@@ -24,7 +24,7 @@ mod platform;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -120,12 +120,19 @@ pub struct Shared {
     pub plugins: Vec<Manifest>,
     /// Name of the plugin being loaded right now (startup screen).
     pub loading: Option<String>,
-    /// All plugins are loaded (or failed).
+    /// Plugins currently initializing (`load`) or handling an event/action (shown with a spinner).
+    pub busy: HashSet<String>,
+    /// All plugins are instantiated (or failed); slow `load` work continues asynchronously per plugin.
     pub ready: bool,
 }
 
 enum Msg {
-    Emit { event: wit::Event, only: Option<String> },
+    Emit { event: Arc<wit::Event>, only: Option<String> },
+    Stop,
+}
+
+enum PluginMsg {
+    Emit(Arc<wit::Event>),
     Stop,
 }
 
@@ -654,11 +661,37 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
 /// Epoch ticks (100 ms each) one event may run: 30 s, enough for an MCP call.
 const EPOCH_BUDGET: u64 = 300;
 
+/// Marks a plugin as busy in `Shared` for the lifetime of a `dispatch` or startup load.
+struct BusyGuard<'a> {
+    name: &'a str,
+    shared: &'a Mutex<Shared>,
+}
+
+impl<'a> BusyGuard<'a> {
+    fn enter(name: &'a str, shared: &'a Mutex<Shared>) -> Self {
+        let mut sh = shared.lock().unwrap();
+        if sh.busy.insert(name.to_string()) {
+            sh.version += 1;
+        }
+        Self { name, shared }
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        let mut sh = self.shared.lock().unwrap();
+        if sh.busy.remove(self.name) {
+            sh.version += 1;
+        }
+    }
+}
+
 fn dispatch(l: &mut Live, event: &wit::Event, shared: &Mutex<Shared>) {
     // Card events carry board data: only plugins that may read the board see them.
     if l.dead || matches!(event, wit::Event::CardMoved(_)) && !l.store.data().has("board") {
         return;
     }
+    let _busy = BusyGuard::enter(&l.m.name, shared);
     l.store.set_epoch_deadline(l.budget);
     let st = l.store.data_mut();
     (st.exec_ticks, st.refund_left) = (0, REFUND_CAP);
@@ -742,38 +775,83 @@ impl Host {
                     ticker.increment_epoch();
                 }
             });
-            let mut live: Vec<Live> = vec![];
-            for (m, wasm) in found {
-                if m.enabled {
-                    sh.lock().unwrap().loading = Some(m.name.clone());
-                    let started = Instant::now();
-                    let r = instantiate(&engine, &m, &wasm, &sh);
-                    tracing::info!(plugin = %m.name, ms = started.elapsed().as_millis() as u64, "plugin compile+instantiate");
-                    match r {
-                        Ok(l) => {
-                            tracing::info!(plugin = %m.name, version = %m.version, builtin = m.builtin, perms = ?m.permissions, "plugin loaded");
-                            live.push(l);
-                        }
-                        Err(e) => {
-                            tracing::error!(plugin = %m.name, error = %e, "plugin failed to load");
-                            if let Some(x) = sh.lock().unwrap().plugins.iter_mut().find(|x| x.name == m.name) {
-                                x.error = Some(format!("{e:#}"));
-                            }
-                        }
-                    }
-                }
-            }
-            for l in &mut live {
-                dispatch(l, &wit::Event::Load, &sh);
-            }
-            live.retain(|l| !l.dead);
-            {
+            let enabled: Vec<(Manifest, Vec<u8>)> = found.into_iter().filter(|(m, _)| m.enabled).collect();
+            let remaining = Arc::new(AtomicUsize::new(enabled.len()));
+            let mut workers: Vec<(String, mpsc::Sender<PluginMsg>)> = Vec::with_capacity(enabled.len());
+
+            if enabled.is_empty() {
                 let mut s = sh.lock().unwrap();
                 s.loading = None;
                 s.ready = true;
                 s.version += 1;
+            } else {
+                {
+                    let mut s = sh.lock().unwrap();
+                    s.loading = enabled.first().map(|(m, _)| m.name.clone());
+                    for (m, _) in &enabled {
+                        s.busy.insert(m.name.clone());
+                    }
+                    s.version += 1;
+                }
+                for (m, wasm) in enabled {
+                    let (ptx, prx) = mpsc::channel::<PluginMsg>();
+                    let name = m.name.clone();
+                    let engine_c = engine.clone();
+                    let sh_c = sh.clone();
+                    let rem_c = remaining.clone();
+                    let spawned_worker = std::thread::Builder::new().name(format!("moe-plugin-{name}")).spawn(move || {
+                        let started = Instant::now();
+                        let r = instantiate(&engine_c, &m, &wasm, &sh_c);
+                        tracing::info!(plugin = %m.name, ms = started.elapsed().as_millis() as u64, "plugin compile+instantiate");
+                        let mut live = match r {
+                            Ok(l) => {
+                                tracing::info!(plugin = %m.name, version = %m.version, builtin = m.builtin, perms = ?m.permissions, "plugin loaded");
+                                Some(l)
+                            }
+                            Err(e) => {
+                                tracing::error!(plugin = %m.name, error = %e, "plugin failed to load");
+                                let mut s = sh_c.lock().unwrap();
+                                if let Some(x) = s.plugins.iter_mut().find(|x| x.name == m.name) {
+                                    x.error = Some(format!("{e:#}"));
+                                }
+                                s.busy.remove(&m.name);
+                                s.version += 1;
+                                None
+                            }
+                        };
+                        // Mark host ready as soon as all plugins finish instantiating;
+                        // slow `load` work (e.g. CLI exec) runs asynchronously per plugin.
+                        if rem_c.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let mut s = sh_c.lock().unwrap();
+                            s.loading = None;
+                            s.ready = true;
+                            s.version += 1;
+                        }
+                        let Some(ref mut l) = live else { return };
+                        dispatch(l, &wit::Event::Load, &sh_c);
+                        if !l.dead {
+                            run_plugin(l, &prx, &sh_c);
+                        }
+                    });
+                    match spawned_worker {
+                        Ok(_) => workers.push((name, ptx)),
+                        Err(e) => {
+                            tracing::error!(plugin = %name, error = %e, "plugin worker thread not started");
+                            let mut s = sh.lock().unwrap();
+                            if let Some(x) = s.plugins.iter_mut().find(|x| x.name == name) {
+                                x.error = Some(format!("worker thread: {e}"));
+                            }
+                            s.busy.remove(&name);
+                            if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                s.loading = None;
+                                s.ready = true;
+                            }
+                            s.version += 1;
+                        }
+                    }
+                }
             }
-            run(&mut live, &rx, &sh);
+            route(&workers, &rx);
         });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "plugin thread not started");
@@ -784,7 +862,7 @@ impl Host {
 
     /// Delivers an event to every plugin.
     pub fn emit(&self, event: wit::Event) {
-        let _ = self.tx.send(Msg::Emit { event, only: None });
+        let _ = self.tx.send(Msg::Emit { event: Arc::new(event), only: None });
     }
 
     /// A card changed lane (`from` is the lane it left; `card` holds the new one): tells the
@@ -799,12 +877,12 @@ impl Host {
             to_lane: card.lane.clone(),
             external_id: card.external_id.clone(),
         });
-        let _ = self.tx.send(Msg::Emit { event, only: None });
+        let _ = self.tx.send(Msg::Emit { event: Arc::new(event), only: None });
     }
 
     /// A click on something a plugin drew.
     pub fn action(&self, plugin: &str, action: String, session: Option<wit::Session>) {
-        let _ = self.tx.send(Msg::Emit { event: wit::Event::Action(wit::ActionEvent { action, session }), only: Some(plugin.into()) });
+        let _ = self.tx.send(Msg::Emit { event: Arc::new(wit::Event::Action(wit::ActionEvent { action, session })), only: Some(plugin.into()) });
     }
 
     pub fn take_notes(&self) -> Vec<NoteOp> {
@@ -839,6 +917,18 @@ impl Host {
         self.shared.lock().unwrap().ready
     }
 
+    pub fn is_busy(&self, plugin: &str) -> bool {
+        self.shared.lock().unwrap().busy.contains(plugin)
+    }
+
+    pub fn any_busy(&self) -> bool {
+        !self.shared.lock().unwrap().busy.is_empty()
+    }
+
+    pub fn busy_plugins(&self) -> HashSet<String> {
+        self.shared.lock().unwrap().busy.clone()
+    }
+
     /// Blocks until loading finished (tests, CLI).
     pub fn wait_ready(&self, timeout: Duration) -> bool {
         let start = Instant::now();
@@ -858,29 +948,47 @@ impl Drop for Host {
     }
 }
 
-fn run(live: &mut Vec<Live>, rx: &mpsc::Receiver<Msg>, shared: &Mutex<Shared>) {
+fn route(workers: &[(String, mpsc::Sender<PluginMsg>)], rx: &mpsc::Receiver<Msg>) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Msg::Emit { event, only } => {
+                for (name, tx) in workers {
+                    if only.as_ref().is_none_or(|o| o == name) {
+                        let _ = tx.send(PluginMsg::Emit(event.clone()));
+                    }
+                }
+            }
+            Msg::Stop => break,
+        }
+    }
+    for (_, tx) in workers {
+        let _ = tx.send(PluginMsg::Stop);
+    }
+    tracing::info!("plugin router stopped");
+}
+
+fn run_plugin(l: &mut Live, rx: &mpsc::Receiver<PluginMsg>, shared: &Mutex<Shared>) {
     let start = Instant::now();
     // First tick runs after `every` seconds (plugins that want work at startup use `load`).
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(Msg::Emit { event, only }) => {
-                for l in live.iter_mut().filter(|l| only.as_ref().is_none_or(|o| o == &l.m.name)) {
-                    dispatch(l, &event, shared);
-                }
-            }
-            Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(PluginMsg::Emit(event)) => dispatch(l, &event, shared),
+            Ok(PluginMsg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        if l.dead {
+            break;
+        }
         let now = start.elapsed().as_secs();
-        for l in live.iter_mut() {
-            if l.m.every > 0 && now >= l.next {
-                l.next = now + l.m.every;
-                dispatch(l, &wit::Event::Tick(now), shared);
+        if l.m.every > 0 && now >= l.next {
+            l.next = now + l.m.every;
+            dispatch(l, &wit::Event::Tick(now), shared);
+            if l.dead {
+                break;
             }
         }
-        live.retain(|l| !l.dead);
     }
-    tracing::info!("plugin thread stopped");
+    tracing::info!(plugin = %l.m.name, "plugin worker stopped");
 }
 
 #[cfg(test)]
@@ -1051,14 +1159,15 @@ mod tests {
         let Ok(wasm) = std::fs::read(dir.join("stats-band.wasm")) else { return };
         let m = parse_manifest(&std::fs::read_to_string(dir.join("stats-band.json")).unwrap(), true, Some(dir.to_path_buf())).unwrap();
         let shared = Arc::new(Mutex::new(Shared { plugins: vec![m.clone()], ..Shared::default() }));
-        let mut live = vec![instantiate(&engine().unwrap(), &m, &wasm, &shared).unwrap()];
-        live[0].budget = 0; // the epoch deadline is already due: the first event traps
+        let mut live = instantiate(&engine().unwrap(), &m, &wasm, &shared).unwrap();
+        live.budget = 0; // the epoch deadline is already due: the first event traps
         let (tx, rx) = mpsc::channel();
-        tx.send(Msg::Emit { event: wit::Event::Load, only: None }).unwrap();
-        tx.send(Msg::Stop).unwrap();
-        run(&mut live, &rx, &shared);
-        assert!(live.is_empty(), "the poisoned plugin leaves `live`");
+        tx.send(PluginMsg::Emit(Arc::new(wit::Event::Load))).unwrap();
+        tx.send(PluginMsg::Stop).unwrap();
+        run_plugin(&mut live, &rx, &shared);
+        assert!(live.dead, "the poisoned plugin is marked dead");
         assert!(shared.lock().unwrap().plugins[0].error.is_some(), "Settings can show why");
+        assert!(shared.lock().unwrap().busy.is_empty(), "trapped plugin is no longer busy");
     }
 
     #[test]
@@ -1159,5 +1268,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the plugin never re-rendered in pt-BR after set_lang");
+    }
+
+    #[test]
+    fn busy_guard_tracks_loading_and_bumps_version() {
+        let shared = Mutex::new(Shared::default());
+        assert_eq!(shared.lock().unwrap().version, 0);
+        assert!(shared.lock().unwrap().busy.is_empty());
+        {
+            let _g = BusyGuard::enter("demo", &shared);
+            let s = shared.lock().unwrap();
+            assert!(s.busy.contains("demo"));
+            assert_eq!(s.version, 1);
+        }
+        let s = shared.lock().unwrap();
+        assert!(!s.busy.contains("demo"));
+        assert_eq!(s.version, 2);
+    }
+
+    #[test]
+    fn empty_host_is_immediately_ready_and_not_busy() {
+        let host = Host::start(Path::new("/nonexistent"), Path::new("/nonexistent"), &BTreeMap::new(), &BTreeMap::new(), "en");
+        assert!(host.wait_ready(Duration::from_secs(5)));
+        assert!(!host.any_busy());
+        assert!(!host.is_busy("any"));
     }
 }

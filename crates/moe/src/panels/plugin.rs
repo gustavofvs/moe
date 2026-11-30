@@ -179,8 +179,36 @@ impl Moe {
         let p = *p;
         let mono = cx.theme().mono_font_family.clone();
         let Some(((plugin, view_id), view)) = self.active_plugin_view(sid, plugin_views) else {
+            let busy = self.plugins.busy_plugins();
             return div()
                 .id("plugin-view-empty")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(z(24.))
+                .child(if busy.is_empty() {
+                    v_flex()
+                        .items_center()
+                        .gap(z(8.))
+                        .child(crate::view::icon(ph!("lightning"), 26., p.subtle))
+                        .child(div().text_size(z(13.)).text_color(p.subtle).child(self.i18n.t("panel-plugin-empty")))
+                } else {
+                    v_flex()
+                        .items_center()
+                        .gap(z(10.))
+                        .child(crate::spinner::ispinner("plugin-view-loading", 22., p.muted))
+                        .child(div().text_size(z(13.)).text_color(p.subtle).child(self.i18n.t("panel-plugin-loading")))
+                })
+                .into_any_element();
+        };
+
+        let is_busy = self.plugins.is_busy(plugin);
+        let mut body = v_flex().w_full().min_w_0().p(z(12.)).gap(z(14.));
+
+        if is_busy && view.sections.is_empty() {
+            return div()
+                .id(SharedString::from(format!("pv-loading-{plugin}-{view_id}")))
                 .size_full()
                 .flex()
                 .items_center()
@@ -189,14 +217,26 @@ impl Moe {
                 .child(
                     v_flex()
                         .items_center()
-                        .gap(z(8.))
-                        .child(crate::view::icon(ph!("lightning"), 26., p.subtle))
-                        .child(div().text_size(z(13.)).text_color(p.subtle).child(self.i18n.t("panel-plugin-empty"))),
+                        .gap(z(10.))
+                        .child(crate::spinner::ispinner(SharedString::from(format!("pv-sp-{plugin}-{view_id}")), 22., p.muted))
+                        .child(div().text_size(z(13.)).text_color(p.subtle).child(self.i18n.t("panel-plugin-loading"))),
                 )
                 .into_any_element();
-        };
+        }
 
-        let mut body = v_flex().w_full().min_w_0().p(z(12.)).gap(z(14.));
+        if is_busy {
+            body = body.child(
+                h_flex()
+                    .px(z(8.))
+                    .py(z(5.))
+                    .gap(z(7.))
+                    .items_center()
+                    .rounded(z(6.))
+                    .bg(p.fill)
+                    .child(crate::spinner::ispinner(SharedString::from(format!("pv-busy-{plugin}-{view_id}")), 13., p.muted))
+                    .child(div().text_size(z(11.5)).text_color(p.muted).child(self.i18n.t("panel-plugin-updating"))),
+            );
+        }
 
         if let Some(sub) = &view.subtitle {
             body = body.child(

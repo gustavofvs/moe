@@ -184,8 +184,15 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
                 s.t = t;
             }
             Err(e) => {
-                tracing::error!(key = %s.key, error = %e, "transcript unreadable; session kept without history and never saved over the stored row");
-                s.transcript_unreadable = true;
+                match backup_unreadable_transcript(&data_dir().join("corrupt-transcripts"), &s.key, &r.transcript) {
+                    Ok(path) => {
+                        tracing::error!(key = %s.key, error = %e, backup = %path.display(), "transcript unreadable; backed up original and continuing so new turns are saved");
+                    }
+                    Err(be) => {
+                        tracing::error!(key = %s.key, error = %e, backup_error = %be, "transcript unreadable and backup failed; session kept without history and never saved over the stored row");
+                        s.transcript_unreadable = true;
+                    }
+                }
             }
         }
         out.push((s, r.parent));
@@ -200,6 +207,17 @@ pub fn load_all(mut next_id: impl FnMut() -> u64) -> Vec<Session> {
         .collect()
 }
 
+/// Saves a copy of an unreadable transcript so the original data is never lost, allowing the
+/// session to continue saving new turns normally.
+fn backup_unreadable_transcript(dir: &std::path::Path, key: &str, raw: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let safe_key: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let ts = secs(SystemTime::now());
+    let path = dir.join(format!("{safe_key}-{ts}.json"));
+    std::fs::write(&path, raw)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +228,19 @@ mod tests {
         assert!(row_of(&s, None).is_some());
         s.transcript_unreadable = true;
         assert!(row_of(&s, None).is_none(), "saving would write {{}} over the real transcript");
+    }
+
+    #[test]
+    fn unreadable_transcript_backup_preserves_original_and_allows_new_turns() {
+        let dir = std::env::temp_dir().join(format!("moe-corrupt-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = r#"{"items": [broken json"#;
+        let path = backup_unreadable_transcript(&dir, "abc/123", raw).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let mut s = Session::new(1, AgentKind::Claude, PathBuf::from("/tmp"), Level::default());
+        s.t.items.push(moe_core::Item::User { text: "new turn".into(), images: vec![], at: 0, system: None });
+        let row = row_of(&s, None).expect("backed-up session saves new turns");
+        assert!(row.transcript.contains("new turn"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
