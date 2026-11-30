@@ -1,7 +1,9 @@
 # Worker targets start as an APFS clone of the project's target
 
-Status: accepted
-Date: 2026-11-29
+Status: superseded by [ADR 0013](0013-projects-declare-worktree-setup-run-archive-scripts-in-moe-w.md)
+Date: 2026-11-29 (superseded 2026-11-30)
+
+The APFS clone and `.fingerprint` cleanup described here are no longer hardcoded in Moe; projects declare them as a `setup` script in `.moe/worktree.toml` (this repo uses `scripts/worktree-setup.sh`).
 
 ## Context
 

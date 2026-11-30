@@ -1,2 +1,4 @@
-# Worker worktrees keep the default cargo target clone (ADR 0011); the gates match CI.
+# Warm worker worktrees with an APFS copy-on-write clone of target/ (ADR 0013).
+setup = "sh scripts/worktree-setup.sh"
+# Gates match CI.
 gates = "cargo build --workspace --quiet && cargo test --workspace --quiet && cargo clippy --workspace --all-targets --quiet -- -D warnings"

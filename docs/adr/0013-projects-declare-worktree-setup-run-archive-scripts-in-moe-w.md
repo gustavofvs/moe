@@ -3,7 +3,7 @@
 Status: accepted
 Date: 2026-11-29
 
-Extends [ADR 0011](0011-worker-targets-start-as-an-apfs-clone-of-the-project-s-targe.md): its `clone_target` stays the default; this only makes the preparation of a new worktree overridable.
+Supersedes [ADR 0011](0011-worker-targets-start-as-an-apfs-clone-of-the-project-s-targe.md): Moe no longer hardcodes Cargo's `clone_target`; projects declare their own worktree warm-start in `.moe/worktree.toml` (`setup`).
 
 ## Context
 
@@ -18,7 +18,7 @@ A project commits `.moe/worktree.toml` with optional keys `setup`, `run`, `archi
 - `run` is a command the worker or user can start (a dev server). Moe does not start it: it adds it to the worker's brief.
 - Scripts run via `/bin/sh -c` in their own process group, cwd = the worktree, off the UI thread, with MOE_PROJECT (main checkout), MOE_WORKTREE, MOE_BRANCH and MOE_CARD; stdout/stderr go to tracing. On timeout the whole group is killed.
 - A failing or timed-out setup is logged and noted on the card, and the worker starts anyway. A failing archive is logged and the worktree is removed anyway.
-- With no `setup` (no file, invalid file, or no key) the ADR 0011 `clone_target` runs, so nothing changes for projects without scripts. ADR 0008 still holds.
+- With no `setup` (no file, invalid file, or no key) no extra preparation runs and the worktree starts clean. ADR 0008 still holds.
 
 Example `setup` scripts:
 
@@ -32,4 +32,4 @@ One executable per script (.moe/setup, .moe/run, .moe/archive): needs no parser,
 
 ## Consequences
 
-Non-cargo projects get warm worktrees. Scripts from the repo run unsandboxed with the user's rights on spawn, like any build script of the project, so only projects the user already trusts should have them. A custom Rust setup can break the fingerprint rule of ADR 0011. This repo ships no `.moe/worktree.toml`: the default already does what it needs.
+Non-cargo projects get warm worktrees, and Moe's core stays stack-agnostic. Scripts from the repo run unsandboxed with the user's rights on spawn, like any build script of the project, so only projects the user already trusts should have them. This repo ships `.moe/worktree.toml` with `setup = "sh scripts/worktree-setup.sh"`, implementing the APFS `target/` clone and path-package `.fingerprint` cleanup from ADR 0011.
