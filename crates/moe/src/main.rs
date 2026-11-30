@@ -152,6 +152,8 @@ fn open_main_window(cx: &mut App) {
                 // Center traffic lights vertically on the 48pt workspace bar (z(BAR_H) = 40*1.2 = 48pt → center 23.5pt, button_h/2 ≈ 7pt → y = 16.5pt).
                 #[cfg(target_os = "macos")]
                 titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(16.), px(16.5))) }),
+                #[cfg(not(target_os = "macos"))]
+                titlebar: Some(gpui::TitlebarOptions { title: Some("Moe".into()), appears_transparent: true, traffic_light_position: None }),
                 ..TitleBar::window_options()
             },
             |window, cx| {
@@ -219,6 +221,7 @@ fn main() -> Result<()> {
 
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
+        cx.set_app_identity("br.com.zesmoi.moe", "Moe");
         load_fonts(cx);
         #[cfg(target_os = "macos")]
         cx.bind_keys([

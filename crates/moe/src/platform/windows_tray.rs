@@ -17,11 +17,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, IDOK, LoadIconW,
-    MB_ICONWARNING, MB_OKCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, IDOK, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MB_ICONWARNING, MB_OKCANCEL, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPED,
 };
 
 const TRAY_ID: u32 = 1;
@@ -190,8 +191,16 @@ fn add_tray_icon(hwnd: HWND) {
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_CALLBACK;
-    // SAFETY: passing null `HINSTANCE` with system `IDI_APPLICATION` loads the standard icon.
-    nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    // SAFETY: null module handle returns the current executable's `HINSTANCE`.
+    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    // SAFETY: resource ID `1` is an integer Win32 MAKEINTRESOURCE identifier linked via `build.rs`.
+    let app_icon = unsafe { LoadImageW(hinstance, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) };
+    nid.hIcon = if app_icon.is_null() {
+        // SAFETY: passing null `HINSTANCE` with system `IDI_APPLICATION` loads the fallback system icon.
+        unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
+    } else {
+        app_icon as HICON
+    };
     copy_utf16_buf(&mut nid.szTip, "Moe");
     // SAFETY: `nid` has valid `cbSize`, `hWnd`, and initialized buffers.
     unsafe {
