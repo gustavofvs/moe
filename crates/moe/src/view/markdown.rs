@@ -184,6 +184,7 @@ mod note_tests {
                     lease_until: None,
                     heartbeat_at: None,
                     attempts: 0,
+                    heal_attempts: 0,
                     budget_tokens: None,
                     spent_tokens: 0,
                     external_id: None,

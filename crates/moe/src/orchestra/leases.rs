@@ -144,6 +144,7 @@ impl Moe {
         let Some(c) = s.card_id.and_then(|c| store::with("card", |db| db.card(c))) else { return };
         if c.lane == "needs_you" && c.session_key.as_deref() == Some(s.key.as_str()) {
             tracing::info!(sid, card = c.id, "worker resumed; card back to building");
+            store::with("heal reset", |db| db.reset_heal_attempts(c.id));
             let _ = self.move_card(c.id, "building", None, Some("o worker retomou"), cx);
         }
     }

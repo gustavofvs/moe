@@ -131,6 +131,8 @@ pub struct WorktreeScripts {
     pub timeout: Option<u64>,
     /// Seconds the gates command may take (default 1200).
     pub gates_timeout: Option<u64>,
+    /// Maximum consecutive auto-heal rounds on failed gates before escalating to `needs_you` (default 3, max 10).
+    pub max_heal_attempts: Option<u32>,
 }
 
 /// The scripts of the worktree `dir`; None when there is no file, or when it does not parse (logged).
@@ -196,8 +198,8 @@ mod tests {
 
     #[test]
     fn worktree_toml_parses_and_rejects_typos() {
-        let s: WorktreeScripts = toml::from_str("setup = 'cp -cRp \"$MOE_PROJECT/target\" .'\narchive = 'true'\ntimeout = 5").unwrap();
-        assert_eq!((s.setup.as_deref(), s.run, s.timeout), (Some("cp -cRp \"$MOE_PROJECT/target\" ."), None, Some(5)));
+        let s: WorktreeScripts = toml::from_str("setup = 'cp -cRp \"$MOE_PROJECT/target\" .'\narchive = 'true'\ntimeout = 5\nmax_heal_attempts = 4").unwrap();
+        assert_eq!((s.setup.as_deref(), s.run, s.timeout, s.max_heal_attempts), (Some("cp -cRp \"$MOE_PROJECT/target\" ."), None, Some(5), Some(4)));
         assert_eq!(toml::from_str::<WorktreeScripts>("").unwrap(), WorktreeScripts::default());
         assert!(toml::from_str::<WorktreeScripts>("setpu = 'x'").is_err());
     }

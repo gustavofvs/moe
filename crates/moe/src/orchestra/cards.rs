@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::app::Moe;
 use crate::store;
-use super::{short, run_gates, base_branch, reviewer_prompt, project_key, git, wip_limit, list_adrs, cards_json, write_adr, commit_adr, adr_on_base, set_base_branch, ensure_worktree, project_pick, global_pick, effective_pick, LEASE, worker_prompt, setup_worktree, worktree_dir, integrate_branch};
+use super::{short, run_gates, base_branch, reviewer_prompt, project_key, git, wip_limit, list_adrs, cards_json, write_adr, commit_adr, adr_on_base, set_base_branch, ensure_worktree, project_pick, global_pick, effective_pick, LEASE, worker_prompt, setup_worktree, worktree_dir, integrate_branch, max_heal_attempts, extract_gate_failure};
 
 /// The role rules of the sessions MCP: what a session of `role` may call. `from_lane`/`to_lane`
 /// matter only for `board_move`. Coordinators, chats and outside callers (empty role) may do all.
@@ -28,6 +28,28 @@ pub fn tool_allowed(role: &str, tool: &str, from_lane: Option<&str>, to_lane: Op
 /// on the card would fight the first over its branch.
 fn holds_session<'a>(key: Option<&str>, mut sessions: impl Iterator<Item = (&'a str, bool)>) -> bool {
     key.is_some_and(|k| sessions.any(|(sk, archived)| sk == k && !archived))
+}
+
+/// What happens to a card whose gates failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateFailureAction {
+    /// Send it back to its worker to fix (attempt is within the limit and budget).
+    AutoHeal,
+    /// Too many consecutive failed attempts: a person decides.
+    EscalateLimit,
+    /// The card's token budget is spent: a person decides.
+    EscalateBudget,
+}
+
+/// Pure rule for a failed gate run: `attempt` is the consecutive failure count (already bumped).
+pub(crate) fn decide_gate_failure(attempt: i64, limit: u32, spent: i64, budget: Option<i64>) -> GateFailureAction {
+    if budget.is_some_and(|b| b > 0 && spent >= b) {
+        return GateFailureAction::EscalateBudget;
+    }
+    if attempt > i64::from(limit) {
+        return GateFailureAction::EscalateLimit;
+    }
+    GateFailureAction::AutoHeal
 }
 
 impl Moe {
@@ -121,12 +143,32 @@ impl Moe {
         }
         if ok {
             // Gates pass: a reviewer with a clean context reads the diff before "ready".
+            store::with("heal reset", |db| db.reset_heal_attempts(id));
             store::with("gate log", |db| db.log(id, "gate", "gates passed; clean-context review started"));
             self.spawn_reviewer(&card, cx);
             return;
         }
-        let note = format!("gates failed:\n{}", short(out, 1500));
-        let _ = self.move_card(id, "building", None, Some(&note), cx);
+        let dir = card.worktree.clone().map_or_else(|| PathBuf::from(&card.project), PathBuf::from);
+        let limit = max_heal_attempts(&dir);
+        let attempt = store::with("heal bump", |db| db.bump_heal_attempts(id)).unwrap_or(card.heal_attempts + 1);
+        let excerpt = extract_gate_failure(out, 2_000);
+        match decide_gate_failure(attempt, limit, card.spent_tokens, card.budget_tokens) {
+            GateFailureAction::AutoHeal => {
+                tracing::info!(card = id, attempt, limit, "gates failed; auto-heal round");
+                let note = format!("gates failed (auto-heal {attempt}/{limit}):\n{excerpt}");
+                let _ = self.move_card(id, "building", None, Some(&note), cx);
+            }
+            GateFailureAction::EscalateLimit => {
+                tracing::warn!(card = id, attempt, limit, "gates keep failing; escalating to the user");
+                let note = format!("gates failed {attempt} times in a row (auto-heal limit {limit}); a person needs to look:\n{excerpt}");
+                let _ = self.move_card(id, "needs_you", None, Some(&note), cx);
+            }
+            GateFailureAction::EscalateBudget => {
+                tracing::warn!(card = id, spent = card.spent_tokens, budget = ?card.budget_tokens, "gates failed with the token budget spent; escalating");
+                let note = format!("gates failed and the card's token budget is spent ({} / {}); a person needs to look:\n{excerpt}", card.spent_tokens, card.budget_tokens.unwrap_or_default());
+                let _ = self.move_card(id, "needs_you", None, Some(&note), cx);
+            }
+        }
     }
 
     /// The worktree could not be made: the worker never started, so its lease and session go
@@ -370,5 +412,17 @@ mod tests {
         assert!(!holds_session(Some("b"), s.into_iter()), "archived");
         assert!(!holds_session(Some("z"), s.into_iter()));
         assert!(!holds_session(None, s.into_iter()));
+    }
+
+    #[test]
+    fn gate_failures_heal_until_the_limit_or_budget() {
+        use GateFailureAction::*;
+        assert_eq!(decide_gate_failure(1, 3, 0, None), AutoHeal);
+        assert_eq!(decide_gate_failure(3, 3, 0, None), AutoHeal);
+        assert_eq!(decide_gate_failure(4, 3, 0, None), EscalateLimit);
+        assert_eq!(decide_gate_failure(1, 0, 0, None), EscalateLimit, "limit 0 disables auto-heal");
+        assert_eq!(decide_gate_failure(1, 3, 500, Some(500)), EscalateBudget);
+        assert_eq!(decide_gate_failure(1, 3, 499, Some(500)), AutoHeal);
+        assert_eq!(decide_gate_failure(1, 3, 10, Some(0)), AutoHeal, "zero budget means unset");
     }
 }

@@ -46,6 +46,134 @@ pub(super) fn sccache() -> Option<PathBuf> {
     }
 }
 
+/// Default maximum consecutive auto-heal attempts when gates fail.
+pub const DEFAULT_MAX_HEAL_ATTEMPTS: u32 = 3;
+
+/// Maximum consecutive auto-heal attempts allowed for `dir` (`.moe/worktree.toml`, clamped `0..=10`).
+pub fn max_heal_attempts(dir: &Path) -> u32 {
+    worktree_scripts(dir).and_then(|s| s.max_heal_attempts).unwrap_or(DEFAULT_MAX_HEAL_ATTEMPTS).min(10)
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for ch in it.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(ch) = it.next() {
+                        if ch == '\x07' || (ch == '\x1b' && it.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                it.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_signal_line(line: &str) -> bool {
+    let l = line.trim();
+    if l.is_empty() {
+        return false;
+    }
+    let low = l.to_ascii_lowercase();
+    l.starts_with("error[")
+        || l.starts_with("error:")
+        || l.contains("panicked at")
+        || l.contains("assertion ")
+        || l.contains("--- FAIL:")
+        || l.starts_with("FAIL ")
+        || l.starts_with("FAILED ")
+        || l.contains(": error TS")
+        || low.starts_with("typeerror:")
+        || low.starts_with("syntaxerror:")
+        || low.starts_with("referenceerror:")
+        || low.starts_with("assertionerror")
+        || low.starts_with("fatal:")
+        || low.starts_with("caused by:")
+        || low.contains("test failed")
+        || low.starts_with("traceback (most recent call last)")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{keep}…")
+}
+
+/// Strips ANSI escapes and extracts concise high-signal failure blocks from gate output,
+/// falling back to the trailing 40 non-empty lines when no known failure markers appear.
+pub fn extract_gate_failure(raw: &str, max_chars: usize) -> String {
+    let clean = strip_ansi(raw);
+    let lines: Vec<&str> = clean.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        if is_signal_line(line) {
+            let start = i.saturating_sub(1);
+            let end = (i + 3).min(lines.len() - 1);
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1 + 1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+    }
+    let body = if ranges.is_empty() {
+        lines
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        let mut blocks: Vec<String> = vec![];
+        for (start, end) in ranges {
+            let block = lines[start..=end].join("\n").trim().to_string();
+            if !block.is_empty() && blocks.last().is_none_or(|prev| prev != &block) {
+                blocks.push(block);
+            }
+        }
+        blocks.join("\n...\n")
+    };
+    truncate_chars(&body, max_chars)
+}
+
 /// Timeout for the gates command (from `gates_timeout` in `.moe/worktree.toml`, default 20 min).
 pub fn gates_timeout(dir: &Path) -> Duration {
     Duration::from_secs(worktree_scripts(dir).and_then(|s| s.gates_timeout).unwrap_or(20 * 60))
@@ -90,7 +218,10 @@ fn run_gates_within(dir: &Path, timeout: Duration) -> (bool, String) {
     let ok = r.as_ref().is_ok_and(|(s, ..)| s.success());
     tracing::info!(dir = %dir.display(), ok, secs = started.elapsed().as_secs(), "gates finished");
     match r {
-        Ok((_, out, _)) => (ok, format!("$ {cmd}\n{}", tail(&out))),
+        Ok((_, out, _)) => {
+            let summary = if ok { tail(&out) } else { extract_gate_failure(&out, 4_000) };
+            (ok, format!("$ {cmd}\n{summary}"))
+        }
         Err(e) => (false, format!("gates timed out or failed to run: {e}")),
     }
 }
@@ -163,6 +294,47 @@ mod tests {
         let env = cargo_worker_env(&d);
         assert!(env.iter().any(|(k, v)| *k == "CARGO_INCREMENTAL" && v == "0"));
         assert!(env.iter().any(|(k, v)| *k == "CARGO_PROFILE_DEV_DEBUG" && v == "line-tables-only"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extract_gate_failure_filters_ansi_and_cargo_noise() {
+        let raw = "\x1b[32m   Compiling\x1b[0m foo v0.1.0\r\n   Compiling bar v0.1.0\r\n   Compiling baz v0.1.0\r\n\x1b[1;31merror[E0308]\x1b[0m: mismatched types\r\n  --> src/lib.rs:12:5\r\n   |\r\n12 |     42\r\n";
+        let out = extract_gate_failure(raw, 2_000);
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains("Compiling foo"));
+        assert!(out.contains("error[E0308]: mismatched types"), "{out}");
+        assert!(out.contains("src/lib.rs:12:5"), "{out}");
+    }
+
+    #[test]
+    fn extract_gate_failure_handles_ts_pytest_go_and_fallback() {
+        let mixed = "src/app.ts(10,3): error TS2322: Type 'number' is not assignable to type 'string'.\nline after\nok line\n--- FAIL: TestAuth (0.02s)\n    auth_test.go:19: wrong status\nFAILED tests/test_api.py::test_login - assert 500 == 200\n";
+        let out = extract_gate_failure(mixed, 2_000);
+        assert!(out.contains("error TS2322"), "{out}");
+        assert!(out.contains("--- FAIL: TestAuth"), "{out}");
+        assert!(out.contains("FAILED tests/test_api.py::test_login"), "{out}");
+
+        let noisy = (1..=60).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let fb = extract_gate_failure(&noisy, 5_000);
+        assert!(!fb.contains("line 10\n"));
+        assert!(fb.contains("line 60"));
+
+        let cut = extract_gate_failure("error: muito longo áéíóú", 12);
+        assert_eq!(cut.chars().count(), 12);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn max_heal_attempts_defaults_and_clamps() {
+        let d = std::env::temp_dir().join(format!("moe-heal-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        assert_eq!(max_heal_attempts(&d), DEFAULT_MAX_HEAL_ATTEMPTS);
+        std::fs::write(d.join(".moe/worktree.toml"), "max_heal_attempts = 99\n").unwrap();
+        assert_eq!(max_heal_attempts(&d), 10);
+        std::fs::write(d.join(".moe/worktree.toml"), "max_heal_attempts = 0\n").unwrap();
+        assert_eq!(max_heal_attempts(&d), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

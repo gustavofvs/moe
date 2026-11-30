@@ -144,6 +144,7 @@ pub struct Card {
     pub lease_until: Option<i64>,
     pub heartbeat_at: Option<i64>,
     pub attempts: i64,
+    pub heal_attempts: i64,
     pub budget_tokens: Option<i64>,
     pub spent_tokens: i64,
     /// Id in an outside tracker (e.g. `backboard:42`), unique.
@@ -197,7 +198,7 @@ CREATE TABLE IF NOT EXISTS cards(
   spec TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT 'inbox', urgent INTEGER NOT NULL DEFAULT 0,
   session_key TEXT, branch TEXT, worktree TEXT,
   lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, heartbeat_at INTEGER,
-  attempts INTEGER NOT NULL DEFAULT 0, budget_tokens INTEGER, spent_tokens INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0, heal_attempts INTEGER NOT NULL DEFAULT 0, budget_tokens INTEGER, spent_tokens INTEGER NOT NULL DEFAULT 0,
   external_id TEXT UNIQUE, note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS cards_project ON cards(project, lane);
 CREATE TABLE IF NOT EXISTS card_events(
@@ -217,7 +218,7 @@ CREATE TABLE IF NOT EXISTS bench_runs(
 CREATE INDEX IF NOT EXISTS bench_task ON bench_runs(task, agent, at);
 ";
 
-const CARD_COLS: &str = "id, project, title, spec, lane, urgent, session_key, branch, worktree, lease_epoch, lease_until, heartbeat_at, attempts, budget_tokens, spent_tokens, external_id, note, created_at, updated_at";
+const CARD_COLS: &str = "id, project, title, spec, lane, urgent, session_key, branch, worktree, lease_epoch, lease_until, heartbeat_at, attempts, budget_tokens, spent_tokens, external_id, note, created_at, updated_at, heal_attempts";
 
 fn card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
     Ok(Card {
@@ -240,6 +241,7 @@ fn card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
         note: r.get(16)?,
         created_at: r.get(17)?,
         updated_at: r.get(18)?,
+        heal_attempts: r.get(19)?,
     })
 }
 
@@ -261,6 +263,8 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN profile_id TEXT", []);
+        // Idempotent migration for existing moe.db files created before `heal_attempts`.
+        let _ = conn.execute("ALTER TABLE cards ADD COLUMN heal_attempts INTEGER NOT NULL DEFAULT 0", []);
         tracing::debug!(path = %path.display(), "db open");
         Ok(Db { conn })
     }
@@ -482,6 +486,24 @@ impl Db {
 
     pub fn add_spent(&self, id: i64, tokens: i64) -> Result<()> {
         self.conn.execute("UPDATE cards SET spent_tokens = spent_tokens + ?2 WHERE id = ?1", params![id, tokens])?;
+        Ok(())
+    }
+
+    /// Increments consecutive auto-heal attempts after a failed gate check and returns the updated count.
+    pub fn bump_heal_attempts(&self, id: i64) -> Result<i64> {
+        let n = self.conn.execute("UPDATE cards SET heal_attempts = heal_attempts + 1, updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+        if n == 0 {
+            return Err(DbError::NoCard(id));
+        }
+        Ok(self.card(id)?.heal_attempts)
+    }
+
+    /// Resets consecutive auto-heal attempts back to zero (after gates pass or human intervention).
+    pub fn reset_heal_attempts(&self, id: i64) -> Result<()> {
+        let n = self.conn.execute("UPDATE cards SET heal_attempts = 0, updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+        if n == 0 {
+            return Err(DbError::NoCard(id));
+        }
         Ok(())
     }
 
@@ -759,5 +781,46 @@ mod tests {
         assert_eq!(db.open_blockers(b).unwrap(), vec![(a, "inbox".into())]);
         db.move_card(a, "done", None, None).unwrap();
         assert!(db.open_blockers(b).unwrap().is_empty(), "done dependency unblocks");
+    }
+
+    #[test]
+    fn heal_attempts_bump_and_reset() {
+        let db = Db::memory().unwrap();
+        let id = card(&db, "heal", false);
+        assert_eq!(db.card(id).unwrap().heal_attempts, 0);
+        assert_eq!(db.bump_heal_attempts(id).unwrap(), 1);
+        assert_eq!(db.bump_heal_attempts(id).unwrap(), 2);
+        assert_eq!(db.card(id).unwrap().heal_attempts, 2);
+        db.reset_heal_attempts(id).unwrap();
+        assert_eq!(db.card(id).unwrap().heal_attempts, 0);
+        assert!(matches!(db.bump_heal_attempts(999_999), Err(DbError::NoCard(999_999))));
+    }
+
+    #[test]
+    fn open_migrates_legacy_cards_table_missing_heal_attempts() {
+        let dir = std::env::temp_dir().join(format!("moe-db-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("moe.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cards(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL,
+                  spec TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT 'inbox', urgent INTEGER NOT NULL DEFAULT 0,
+                  session_key TEXT, branch TEXT, worktree TEXT,
+                  lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, heartbeat_at INTEGER,
+                  attempts INTEGER NOT NULL DEFAULT 0, budget_tokens INTEGER, spent_tokens INTEGER NOT NULL DEFAULT 0,
+                  external_id TEXT UNIQUE, note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                INSERT INTO cards(project, title, created_at, updated_at) VALUES('p', 'legacy', 1, 1);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let cards = db.cards(Some("p")).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].heal_attempts, 0);
+        assert_eq!(db.bump_heal_attempts(cards[0].id).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
