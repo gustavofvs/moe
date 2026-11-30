@@ -6,7 +6,7 @@ Moe is a desktop app, written in Rust with GPUI, that runs coding agents such as
 
 ## Requirements
 
-- macOS on Apple Silicon for now: it is the only platform Moe builds and is tested on
+- macOS (Apple Silicon) or Windows (x86_64 MSVC)
 - Rust (stable toolchain)
 - [bun](https://bun.sh), to build the plugins
 - The agent CLIs you want to use (for example `claude` and `codex`), installed and signed in
@@ -14,13 +14,13 @@ Moe is a desktop app, written in Rust with GPUI, that runs coding agents such as
 ## Build and run
 
 ```sh
-./bundle.sh        # builds dist/Moe.app (debug profile by default)
+./bundle.sh        # macOS: builds dist/Moe.app (debug profile by default)
 open dist/Moe.app
 ```
 
-`PROFILE=release ./bundle.sh` builds an optimized bundle. `cargo run` starts the app without bundling.
+`PROFILE=release ./bundle.sh` builds an optimized bundle on macOS. `cargo run` starts the app directly on macOS and Windows.
 
-Logs are written to `~/Library/Logs/Moe/moe.log` (`MOE_LOG=debug` for more). Settings, projects and plugin toggles live in `~/Library/Application Support/Moe/settings.json`.
+Logs are written to `~/Library/Logs/Moe/moe.log` on macOS and `%LOCALAPPDATA%\Moe\logs\moe.log` on Windows (`MOE_LOG=debug` for more). Settings, projects and the database live in `~/Library/Application Support/Moe/` on macOS and `%LOCALAPPDATA%\Moe\` on Windows.
 
 ## Architecture
 
