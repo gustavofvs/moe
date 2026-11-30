@@ -404,7 +404,7 @@ mod list_tests {
     use moe_core::Tool;
 
     pub(super) fn tool() -> Item {
-        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None })
+        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None, subagent_steps: vec![] })
     }
 
     #[test]

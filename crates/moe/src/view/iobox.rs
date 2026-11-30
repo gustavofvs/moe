@@ -286,7 +286,7 @@ mod tests {
     use super::*;
 
     fn tool(kind: &str, title: &str) -> Tool {
-        Tool { id: String::new(), title: title.into(), kind: kind.into(), status: moe_core::ToolStatus::Done, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None }
+        Tool { id: String::new(), title: title.into(), kind: kind.into(), status: moe_core::ToolStatus::Done, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None, subagent_steps: vec![] }
     }
 
     #[test]

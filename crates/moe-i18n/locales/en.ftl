@@ -117,6 +117,7 @@ review = Review
 subagents = Subagents · { $n }
 subagents-more = More · { $n }
 subagents-less = Less
+subagent-steps = Steps · { $n }
 agents-more = More · { $n } { $n ->
     [one] agent
    *[other] agents

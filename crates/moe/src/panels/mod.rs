@@ -76,6 +76,8 @@ pub struct Panels {
     pub tasks_done_closed: bool,
     /// Sessions whose Subagentes list is expanded past `SUBS_SHOWN` rows.
     pub subs_open: HashSet<u64>,
+    /// Expanded subagent tool rows in the Inspector (`(session_id, tool_id)`).
+    pub sub_detail_open: HashSet<(u64, String)>,
     /// Orchestrators whose agent list in the sidebar is expanded past `SUBS_SHOWN`.
     pub agents_open: HashSet<u64>,
     /// A 1 s redraw is pending for the live elapsed times.
@@ -116,6 +118,7 @@ impl Panels {
             tasks_open: HashSet::new(),
             tasks_done_closed: false,
             subs_open: HashSet::new(),
+            sub_detail_open: HashSet::new(),
             agents_open: HashSet::new(),
             tasks_tick: false,
         }

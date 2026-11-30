@@ -504,21 +504,68 @@ pub(crate) fn result_content(c: &Value) -> Vec<Value> {
     }
 }
 
+/// Extracts a short, single-line summary of a subagent tool call's input (path, command, query…).
+fn subagent_tool_detail(input: &Value) -> Option<String> {
+    let raw = input["file_path"]
+        .as_str()
+        .or_else(|| input["path"].as_str())
+        .or_else(|| input["command"].as_str())
+        .or_else(|| input["pattern"].as_str())
+        .or_else(|| input["query"].as_str())
+        .or_else(|| input["description"].as_str())
+        .or_else(|| input["url"].as_str())?;
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let truncated = if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(79).collect::<String>())
+    } else {
+        line.to_string()
+    };
+    Some(truncated)
+}
+
 /// A subagent's message (one with `parent_tool_use_id`) stays out of the main conversation, as in
-/// Claude Desktop: `None` for the main agent's own messages, otherwise only the updates that count
-/// the subagent's tool calls on its parent Agent row ("Read · 4").
+/// Claude Desktop: `None` for the main agent's own messages, otherwise only the updates that record
+/// the subagent's tool calls and completions on its parent Agent row ("Read · 4" + full step list).
 fn subagent_updates(counts: &mut HashMap<String, u32>, v: &Value) -> Option<Vec<Value>> {
     let parent = v["parent_tool_use_id"].as_str()?;
     if !matches!(v["type"].as_str(), Some("assistant" | "user" | "stream_event")) {
         return None;
     }
     let mut out = vec![];
-    for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| v["type"] == "assistant" && b["type"] == "tool_use") {
-        let name = b["name"].as_str().unwrap_or_default();
-        let latest = mcp_parts(name).map_or_else(|| name.to_string(), |(server, tool)| crate::mcp_label(server, tool, None));
-        let n = counts.entry(parent.to_string()).or_default();
-        *n += 1;
-        out.push(json!({"sessionUpdate": "tool_call_update", "toolCallId": parent, "_meta": {"moe": {"subagent": {"latest": latest, "count": *n}}}}));
+    if v["type"] == "assistant" {
+        for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+            let name = b["name"].as_str().unwrap_or_default();
+            let latest = mcp_parts(name).map_or_else(|| name.to_string(), |(server, tool)| crate::mcp_label(server, tool, None));
+            let call_id = b["id"].as_str().unwrap_or_default();
+            let detail = subagent_tool_detail(&b["input"]);
+            let n = counts.entry(parent.to_string()).or_default();
+            *n += 1;
+            out.push(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": parent,
+                "_meta": {"moe": {"subagent": {
+                    "latest": latest,
+                    "count": *n,
+                    "call": {"id": call_id, "name": latest, "detail": detail}
+                }}}
+            }));
+        }
+    } else if v["type"] == "user" {
+        for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+            if let Some(call_id) = b["tool_use_id"].as_str() {
+                let failed = b["is_error"] == true;
+                out.push(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": parent,
+                    "_meta": {"moe": {"subagent": {
+                        "result": {"id": call_id, "failed": failed}
+                    }}}
+                }));
+            }
+        }
     }
     Some(out)
 }
@@ -977,7 +1024,9 @@ mod tests {
         let delta = json!({"type": "stream_event", "parent_tool_use_id": "agent-1", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}}});
         assert_eq!(subagent_updates(&mut counts, &delta), Some(vec![]));
         let result = json!({"type": "user", "parent_tool_use_id": "agent-1", "message": {"content": [{"type": "tool_result", "tool_use_id": "s1", "content": "ok"}]}});
-        assert_eq!(subagent_updates(&mut counts, &result), Some(vec![]));
+        let res_ups = subagent_updates(&mut counts, &result).unwrap();
+        assert_eq!(res_ups.len(), 1);
+        assert_eq!(res_ups[0]["_meta"]["moe"]["subagent"]["result"], json!({"id": "s1", "failed": false}));
         let tools = json!({"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
             {"type": "tool_use", "id": "s1", "name": "Read", "input": {}},
             {"type": "tool_use", "id": "s2", "name": "mcp__backboard__list_tasks", "input": {}},

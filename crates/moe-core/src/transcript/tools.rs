@@ -19,6 +19,19 @@ impl ToolStatus {
     }
 }
 
+/// One tool call executed inside a subagent (stored on its parent `Agent` tool row, card #36).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentStep {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub failed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Diff {
     pub path: String,
@@ -62,6 +75,9 @@ pub struct Tool {
     /// how many it called, shown as "Read · 4" while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<(String, u32)>,
+    /// Ordered list of tool calls executed by this subagent (card #36).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_steps: Vec<SubagentStep>,
 }
 
 impl Tool {
@@ -142,6 +158,32 @@ pub(super) fn fill_tool(t: &mut Tool, u: &Value) {
     let sub = &u["_meta"]["moe"]["subagent"];
     if let (Some(latest), Some(n)) = (sub["latest"].as_str(), sub["count"].as_u64()) {
         t.activity = Some((latest.to_string(), n as u32));
+    }
+    if let Some(call) = sub.get("call").filter(|c| c.is_object())
+        && let Some(name) = call["name"].as_str().filter(|s| !s.is_empty())
+    {
+        let id = call["id"].as_str().unwrap_or_default().to_string();
+        let detail = call["detail"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        if !id.is_empty() && let Some(existing) = t.subagent_steps.iter_mut().find(|s| s.id == id) {
+            existing.name = name.to_string();
+            if detail.is_some() {
+                existing.detail = detail;
+            }
+        } else if t.subagent_steps.len() < 200 {
+            t.subagent_steps.push(SubagentStep { id, name: name.to_string(), detail, done: false, failed: false });
+        }
+    }
+    if let Some(res) = sub.get("result").filter(|r| r.is_object())
+        && let Some(id) = res["id"].as_str()
+        && let Some(step) = t.subagent_steps.iter_mut().find(|s| s.id == id)
+    {
+        step.done = true;
+        step.failed = res["failed"].as_bool().unwrap_or(false);
+    }
+    if matches!(t.status, ToolStatus::Done | ToolStatus::Failed) {
+        for step in &mut t.subagent_steps {
+            step.done = true;
+        }
     }
     if let Some(content) = u["content"].as_array() {
         let mut out = String::new();

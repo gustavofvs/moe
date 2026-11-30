@@ -212,26 +212,81 @@ impl Moe {
                     },
                     SubKey::Own(tid) => {
                         let Some(t) = own.iter().find(|t| t.id == tid) else { continue };
+                        let has_steps = !t.subagent_steps.is_empty();
+                        let expanded = has_steps && self.panels.sub_detail_open.contains(&(s.id, tid.clone()));
+                        let tid_hash = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            (s.id, &tid).hash(&mut h);
+                            h.finish()
+                        };
                         let dot = div().size(z(5.)).flex_none().rounded_full().bg(if r.running { p.acc } else if t.status == moe_core::ToolStatus::Failed { p.red } else { p.green });
                         let dot = if r.running {
-                            dot.with_animation(eid("subpulse", { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (s.id, &tid).hash(&mut h); h.finish() }), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), gpui::Styled::opacity).into_any_element()
+                            dot.with_animation(eid("subpulse", tid_hash), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), gpui::Styled::opacity).into_any_element()
                         } else {
                             dot.into_any_element()
                         };
-                        content.child(
+                        let tid_click = tid.clone();
+                        let base_dir = format!("{}/", s.cwd.display());
+                        let mut block = v_flex().w_full().child(
                             h_flex()
+                                .id(eid("subown", tid_hash))
                                 .w_full()
                                 .h(z(ROW_H))
                                 .pl(z(4.))
                                 .pr(z(8.))
-                                .gap(z(8.))
+                                .gap(z(6.))
+                                .rounded(z(6.))
                                 .text_size(z(13.5))
                                 .text_color(p.muted)
+                                .when(has_steps, |d| d.cursor_pointer().hover(move |st| st.bg(p.hover).text_color(p.text)))
                                 .child(icon_slot(img(format!("agents/{}.svg", s.agent.code())).size(z(15.))))
                                 .child(div().flex_1().min_w_0().truncate().child(t.title.trim_start_matches("Agent: ").to_string()))
                                 .when_some(t.activity.as_ref().filter(|_| r.running), |d, (l, n)| d.child(div().flex_none().text_size(z(11.)).text_color(p.subtle).child(format!("{l} · {n}"))))
-                                .child(dot),
-                        )
+                                .when(!r.running && has_steps, |d| d.child(div().flex_none().text_size(z(11.)).text_color(p.subtle).child(t.subagent_steps.len().to_string())))
+                                .when(has_steps, |d| d.child(icon(if expanded { ph!("caret-down") } else { ph!("caret-right") }, 11., p.subtle)))
+                                .child(dot)
+                                .when(has_steps, |d| {
+                                    d.on_click(cx.listener(move |this, _, _, cx| {
+                                        let key = (sid, tid_click.clone());
+                                        if !this.panels.sub_detail_open.remove(&key) {
+                                            this.panels.sub_detail_open.insert(key);
+                                        }
+                                        cx.notify();
+                                    }))
+                                }),
+                        );
+                        if expanded {
+                            block = block.child(
+                                v_flex()
+                                    .w_full()
+                                    .pl(z(24.))
+                                    .pr(z(8.))
+                                    .pb(z(6.))
+                                    .gap(z(3.))
+                                    .children(t.subagent_steps.iter().enumerate().map(|(si, st)| {
+                                        let st_ic: AnyElement = if !st.done {
+                                            crate::spinner::ispinner(eid("isubsp", tid_hash.wrapping_add(si as u64)), 10., p.muted).into_any_element()
+                                        } else if st.failed {
+                                            icon(ph!("x"), 10., p.red).into_any_element()
+                                        } else {
+                                            icon(ph!("check"), 10., p.green).into_any_element()
+                                        };
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap(z(6.))
+                                            .items_center()
+                                            .text_size(z(11.5))
+                                            .child(st_ic)
+                                            .child(div().flex_none().text_color(if st.failed { p.red } else { p.text }).child(st.name.clone()))
+                                            .when_some(st.detail.as_ref(), |row, det| {
+                                                row.child(div().flex_1().min_w_0().truncate().text_color(p.subtle).child(det.replace(&base_dir, "")))
+                                            })
+                                    })),
+                            );
+                        }
+                        content.child(block)
                     }
                 };
             }

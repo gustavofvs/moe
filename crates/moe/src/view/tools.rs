@@ -185,11 +185,17 @@ impl Moe {
         let live = matches!(t.status, ToolStatus::Pending | ToolStatus::Running);
         let (rem, add) = t.diffs.iter().map(Diff::stats).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         let label = tool_label(i, t, &base, &p, &eid("tool-sh", k));
-        // A running subagent: "<latest tool> · <count>", the name cut at 24 characters like Claude's.
-        let activity = t.activity.as_ref().filter(|_| live).map(|(name, n)| {
-            let name = if name.chars().count() > 24 { name.chars().take(23).collect::<String>() + "…" } else { name.clone() };
-            format!("{name} · {n}")
-        });
+        // A running subagent: "<latest tool> · <count>", or finished step count when collapsed.
+        let activity = if live {
+            t.activity.as_ref().map(|(name, n)| {
+                let name = if name.chars().count() > 24 { name.chars().take(23).collect::<String>() + "…" } else { name.clone() };
+                format!("{name} · {n}")
+            })
+        } else if !t.subagent_steps.is_empty() {
+            Some(i.ta("subagent-steps", &[("n", (t.subagent_steps.len() as i64).into())]))
+        } else {
+            None
+        };
         let mcard = self.moe_card_for(t);
         let generic = h_flex()
             .id(eid("tool", k))
@@ -245,6 +251,45 @@ impl Moe {
             .min_w_0()
             .mt(z(6.))
             .gap(z(6.))
+            .when(!t.subagent_steps.is_empty(), |d| {
+                let steps_title = i.ta("subagent-steps", &[("n", (t.subagent_steps.len() as i64).into())]);
+                let mono_s = mono.clone();
+                d.child(div().text_size(z(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(steps_title))
+                    .child(
+                        v_flex()
+                            .id(eid("substeps", k))
+                            .w_full()
+                            .min_w_0()
+                            .max_h(z(240.))
+                            .overflow_y_scroll()
+                            .rounded(z(8.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.code_bg)
+                            .p(z(8.))
+                            .gap(z(4.))
+                            .children(t.subagent_steps.iter().enumerate().map(|(si, st)| {
+                                let status_ic: AnyElement = if !st.done {
+                                    crate::spinner::ispinner(eid("substep", k * 1000 + si as u64), 11., p.muted).into_any_element()
+                                } else if st.failed {
+                                    icon(ph!("x"), 11., p.red).into_any_element()
+                                } else {
+                                    icon(ph!("check"), 11., p.green).into_any_element()
+                                };
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(z(8.))
+                                    .items_center()
+                                    .text_size(z(12.))
+                                    .child(status_ic)
+                                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if st.failed { p.red } else { p.text }).child(st.name.clone()))
+                                    .when_some(st.detail.as_ref(), |row, det| {
+                                        row.child(div().flex_1().min_w_0().truncate().font_family(mono_s.clone()).text_size(z(11.5)).text_color(p.subtle).child(rel(det)))
+                                    })
+                            })),
+                    )
+            })
             .when_some(input.clone(), |d, c| {
                 let (shown, _) = iobox::compact(&c, iobox::INPUT_LINES);
                 let prefix = t.command.is_some().then_some(folder);
@@ -273,7 +318,7 @@ mod tests {
     fn steps_summary_reads_like_claude() {
         use moe_core::{Tool, ToolStatus};
         use moe_i18n::{I18n, Lang};
-        let t = |kind: &str, status| Tool { id: String::new(), title: "x".into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None };
+        let t = |kind: &str, status| Tool { id: String::new(), title: "x".into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None, subagent_steps: vec![] };
         let ok = ToolStatus::Done;
         let ts = [t("execute", ok), t("read", ok), t("execute", ToolStatus::Failed), t("read", ok), t("execute", ok), t("other", ok)];
         let refs: Vec<&Tool> = ts.iter().collect();
