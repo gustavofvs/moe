@@ -1171,6 +1171,12 @@ mod tests {
         t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "2", "title": "backboard: list tasks", "kind": "other", "status": "in_progress", "_meta": {"moe": {"server": "backboard"}}})));
         t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "2", "status": "completed"})));
         assert_eq!(t.tools().nth(1).unwrap().server.as_deref(), Some("backboard"));
+        // Moe's own tools keep their name and raw input for the card view.
+        t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "3", "title": "moe: integrate", "kind": "other", "status": "in_progress", "rawInput": {"card": 33}, "_meta": {"moe": {"server": "moe", "tool": "integrate"}}})));
+        t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "3", "status": "completed"})));
+        let moe = t.tools().nth(2).unwrap();
+        assert_eq!((moe.name.as_deref(), moe.input.as_ref().map(|i| i["card"].clone())), (Some("integrate"), Some(json!(33))));
+        assert_eq!(t.tools().next().unwrap().name, None);
     }
 
     #[test]

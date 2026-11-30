@@ -482,3 +482,7 @@ mc-name-wrap_up = wrap up
 mc-name-update_plan = update plan
 mc-failed = Could not {$what}
 mc-moved = {$n} moved
+mc-how-sent = {""}
+mc-how-steered = (steering)
+mc-how-queued = (queued)
+mc-how-interrupted = (interrupting)

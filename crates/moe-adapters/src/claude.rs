@@ -877,6 +877,7 @@ mod tests {
         let (a, b) = (tool_call(&v, &c[0]), tool_call(&v, &c[1]));
         assert_eq!((a["title"].as_str(), a["_meta"]["moe"]["server"].as_str()), (Some("backboard: list tasks"), Some("backboard")));
         assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-pack: Fetch an order"), Some("acme-pack")));
+        assert_eq!((a["_meta"]["moe"]["tool"].as_str(), b["_meta"]["moe"]["tool"].as_str()), (Some("list_tasks"), Some("get_order")));
         let plain = tool_call(&json!({}), &json!({"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/a"}}));
         assert_eq!((plain["title"].as_str(), plain.get("_meta")), (Some("Read /a"), None));
     }

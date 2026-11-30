@@ -128,8 +128,9 @@ pub fn card(name: &str, input: &Value, output: &str, state: State, look: &Lookup
         "send_message" => {
             let how = output.split(':').next().unwrap_or_default().trim();
             // "sent" / "steered" / "queued" / "interrupted" come from the app's answer.
-            let how = if matches!(how, "sent" | "steered" | "queued" | "interrupted") { how } else { "" };
-            c.args.push(("what", how.to_string()));
+            // An i18n key, translated by the view.
+            let how = if matches!(how, "sent" | "steered" | "queued" | "interrupted") { format!("mc-how-{how}") } else { String::new() };
+            c.args.push(("what", how));
             c.detail = c.detail.or_else(|| text("message").map(|m| clip(m, 300)));
         }
         "set_base_branch" => c.args.push(("what", text("branch").unwrap_or_default().to_string())),
@@ -178,6 +179,10 @@ pub struct Moved {
 }
 
 pub fn moved(text: &str) -> Option<Moved> {
+    // Queued notes are joined with "\n[moe] ": one card per line, never two moves in one.
+    if text.contains("\n[moe] ") {
+        return None;
+    }
     let rest = text.strip_prefix("[moe] card #")?;
     let (id, rest) = rest.split_once(' ')?;
     let rest = rest.strip_prefix('"')?;
@@ -223,7 +228,7 @@ mod tests {
         let c = run("spawn_worker", json!({"card": 33, "brief": "b"}), r#"{"session_id":"k","branch":"moe/card-34"}"#, State::Done).unwrap();
         assert_eq!(c.args[1], ("what", "moe/card-34".to_string()));
         let c = run("send_message", json!({"session_id": 7, "message": "hi"}), "interrupted: session 7's turn was stopped", State::Done).unwrap();
-        assert_eq!((c.args[0].1.as_str(), c.args[1].1.as_str(), c.target), ("#39", "interrupted", Some(Target::Card(39))));
+        assert_eq!((c.args[0].1.as_str(), c.args[1].1.as_str(), c.target), ("#39", "mc-how-interrupted", Some(Target::Card(39))));
         let c = run("send_message", json!({"session_id": "9", "message": "hi"}), "sent: x", State::Done).unwrap();
         assert_eq!((c.args[0].1.as_str(), c.target), ("@9", Some(Target::Session(9))));
         assert_eq!(run("adr", json!({"title": "T", "decision": "d"}), "ADR written: x", State::Done).unwrap().title.as_deref(), Some("T"));
@@ -256,6 +261,7 @@ mod tests {
         assert_eq!((m.id, m.title.as_str(), m.from.as_str(), m.to.as_str()), (19, "Fila: x", "inbox", "needs_you"));
         assert!(m.note.unwrap().starts_with("preciso"));
         assert_eq!(moved("[moe] card #3 \"t\" moved ready → done").unwrap().note, None);
+        assert!(moved("[moe] card #19 \"a\" moved inbox → building: x\n[moe] card #20 \"b\" moved inbox → ready").is_none());
         assert!(moved("[moe] Message from session 2:\nhi").is_none());
     }
 }

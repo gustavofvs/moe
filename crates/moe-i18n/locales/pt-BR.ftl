@@ -482,3 +482,7 @@ mc-name-wrap_up = encerrar turno
 mc-name-update_plan = atualizar plano
 mc-failed = Não deu pra {$what}
 mc-moved = {$n} movido
+mc-how-sent = {""}
+mc-how-steered = (direcionando)
+mc-how-queued = (na fila)
+mc-how-interrupted = (interrompendo)

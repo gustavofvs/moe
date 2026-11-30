@@ -2044,25 +2044,40 @@ impl Moe {
                     _ => text.lines().next().unwrap_or_default().trim_start_matches("[moe] ").to_string(),
                 };
                 let more = kind != "note" || text.lines().count() > 1;
-                // "[moe] card #N … moved A → B: note" reads as a card.
-                let moved = if kind == "note" { crate::moe_cards::moved(text) } else { None };
-                let mcard = moved.map(|m| crate::moe_cards::MoeCard {
-                    icon: ph!("columns"),
-                    key: "mc-moved".into(),
-                    args: vec![("n", format!("#{}", m.id))],
-                    title: Some(m.title),
-                    lane: Some((m.from, m.to)),
-                    detail: m.note,
-                    failed: false,
-                    live: false,
-                    target: Some(crate::moe_cards::Target::Card(m.id)),
-                });
+                // "[moe] card #N … moved A → B: note" reads as a card; queued notes (joined with
+                // "\n[moe] ") get one card each. Any other line keeps the compact row.
+                let moves: Vec<Option<crate::moe_cards::Moved>> = if kind == "note" {
+                    text.split("\n[moe] ").enumerate().map(|(n, seg)| crate::moe_cards::moved(&if n == 0 { seg.to_string() } else { format!("[moe] {seg}") })).collect()
+                } else {
+                    vec![]
+                };
+                let mcards: Vec<crate::moe_cards::MoeCard> = if !moves.is_empty() && moves.iter().all(Option::is_some) {
+                    moves
+                        .into_iter()
+                        .flatten()
+                        .map(|m| crate::moe_cards::MoeCard {
+                            icon: ph!("columns"),
+                            key: "mc-moved".into(),
+                            args: vec![("n", format!("#{}", m.id))],
+                            title: Some(m.title),
+                            lane: Some((m.from, m.to)),
+                            detail: m.note,
+                            failed: false,
+                            live: false,
+                            target: Some(crate::moe_cards::Target::Card(m.id)),
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                if !mcards.is_empty() {
+                    let cards: Vec<AnyElement> = mcards.iter().enumerate().map(|(n, c)| self.moe_card_header(c, k.wrapping_add(n as u64 * 1_000_003), open, sid, idx, &p, cx)).collect();
+                    return v_flex().w_full().gap(z(6.)).children(cards).into_any_element();
+                }
                 v_flex()
                     .w_full()
                     .gap(z(6.))
-                    .child(if let Some(c) = &mcard {
-                        self.moe_card_header(c, k, open, sid, idx, &p, cx)
-                    } else {
+                    .child(
                         h_flex()
                             .id(eid("sys", k))
                             .gap(z(8.))
@@ -2072,9 +2087,8 @@ impl Moe {
                             .when(more, |d| d.cursor_pointer().hover(move |st| st.text_color(p.muted)).on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx))))
                             .child(icon(if kind == "note" { ph!("lightning") } else { ph!("tree-structure") }, 14., p.subtle))
                             .child(div().min_w_0().truncate().child(label))
-                            .when(more, |d| d.child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 13., p.subtle)))
-                            .into_any_element()
-                    })
+                            .when(more, |d| d.child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 13., p.subtle))),
+                    )
                     .child(reveal(
                         eid("sysc", k),
                         open && more,
@@ -2481,8 +2495,8 @@ impl Moe {
     fn moe_card_header(&self, c: &crate::moe_cards::MoeCard, k: u64, open: bool, sid: u64, idx: usize, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
         use crate::moe_cards::Target;
         let (i, p) = (&self.i18n, *p);
-        let args: Vec<(&str, moe_i18n::Value)> = c.args.iter().map(|(n, v)| (*n, if *n == "what" && v.starts_with("mc-name-") { i.t(v).into() } else { v.clone().into() })).collect();
-        let headline = i.ta(&c.key, &args);
+        let args: Vec<(&str, moe_i18n::Value)> = c.args.iter().map(|(n, v)| (*n, if *n == "what" && v.starts_with("mc-") { i.t(v).into() } else { v.clone().into() })).collect();
+        let headline = i.ta(&c.key, &args).trim_end().to_string();
         let tint = if c.failed { p.red } else { p.muted };
         let chip = |lane: &str| {
             let a = crate::board_view::lane_accent(lane, &p);
