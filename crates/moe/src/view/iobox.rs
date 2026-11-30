@@ -73,10 +73,52 @@ fn fence(text: &str, lang: &str) -> String {
     format!("{f}{lang}\n{text}\n{f}")
 }
 
+/// Strips ANSI CSI/OSC escape sequences (e.g. `\x1b[31m`) so terminal tool output reads cleanly.
+pub(super) fn strip_ansi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for ch in it.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(ch) = it.next() {
+                        if ch == '\x07' || (ch == '\x1b' && it.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                it.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Highlighted, selectable mono text (the markdown renderer's fenced-code highlighting).
 pub(super) fn code(id: ElementId, text: &str, lang: &str) -> TextView {
+    let clean = strip_ansi(text);
     let block = gpui::StyleRefinement::default().rounded(z(8.));
-    TextView::markdown(id, fence(text, lang)).style(TextViewStyle::default().code_block(block)).selectable(true)
+    TextView::markdown(id, fence(&clean, lang)).style(TextViewStyle::default().code_block(block)).selectable(true)
 }
 
 /// Highlighted, selectable mono text with no inner card/border/language badge — for inline
@@ -183,5 +225,11 @@ mod tests {
         t.input = Some(serde_json::json!({"a": 1}));
         assert_eq!(input_text(&t).as_deref(), Some("{\n  \"a\": 1\n}"));
         assert_eq!(input_text(&tool("other", "x")), None);
+    }
+
+    #[test]
+    fn ansi_escape_sequences_are_stripped() {
+        assert_eq!(strip_ansi("\x1b[31m✘ \x1b[41;97mERROR\x1b[0m failed"), "✘ ERROR failed");
+        assert_eq!(strip_ansi("plain text"), "plain text");
     }
 }
