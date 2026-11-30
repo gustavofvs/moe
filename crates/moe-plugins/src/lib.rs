@@ -90,6 +90,13 @@ pub enum Command {
     OpenView { plugin: String, id: String },
 }
 
+/// A notification change from a plugin, or from the app itself (plugin "Moe").
+#[derive(Clone, Debug)]
+pub enum NoteOp {
+    Set { plugin: String, id: String, n: wit_ui::Notification },
+    Dismiss { plugin: String, id: String },
+}
+
 /// What plugins currently show and contribute. The UI reads it every frame.
 #[derive(Default)]
 pub struct Shared {
@@ -102,6 +109,8 @@ pub struct Shared {
     /// (plugin, server).
     pub mcp: Vec<(String, bindings::moe::plugin::mcp::Server)>,
     pub outbox: Vec<Command>,
+    /// Notification changes the app has not applied to its toast stack yet.
+    pub notes: Vec<NoteOp>,
     pub lang: String,
     /// Bumped on every UI change, so the app repaints only when needed.
     pub version: u64,
@@ -361,6 +370,16 @@ impl ui::Host for State {
             Some(b) => drop(sh.bands.insert(key, b)),
             None => drop(sh.bands.remove(&key)),
         })
+    }
+
+    fn notify(&mut self, id: String, n: ui::Notification) -> std::result::Result<(), String> {
+        let plugin = self.name.clone();
+        self.ui("ui.notify", |sh| sh.notes.push(NoteOp::Set { plugin, id, n }))
+    }
+
+    fn dismiss(&mut self, id: String) -> std::result::Result<(), String> {
+        let plugin = self.name.clone();
+        self.ui("ui.dismiss", |sh| sh.notes.push(NoteOp::Dismiss { plugin, id }))
     }
 
     fn set_panel(&mut self, id: String, panel: Option<ui::Panel>) -> std::result::Result<(), String> {
@@ -637,6 +656,10 @@ impl Host {
         let _ = self.tx.send(Msg::Emit { event: wit::Event::Action(wit::ActionEvent { action, session }), only: Some(plugin.into()) });
     }
 
+    pub fn take_notes(&self) -> Vec<NoteOp> {
+        std::mem::take(&mut self.shared.lock().unwrap().notes)
+    }
+
     pub fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.shared.lock().unwrap().outbox)
     }
@@ -733,6 +756,10 @@ mod tests {
         assert!(ui::Host::set_band(&mut s, "b".into(), None).is_err());
         assert!(ui::Host::set_view(&mut s, "v".into(), None).is_err());
         assert!(ui::Host::open_view(&mut s, "v".into()).is_err());
+        let note = || wit_ui::Notification { title: "T".into(), body: None, color: wit_ui::Color::Green, progress: wit_ui::Progress::Fraction(0.5), sticky: false, buttons: vec![] };
+        assert!(ui::Host::notify(&mut s, "n".into(), note()).is_err());
+        assert!(ui::Host::dismiss(&mut s, "n".into()).is_err());
+        assert!(s.shared.lock().unwrap().notes.is_empty());
         let mut u = state(&["ui"]);
         let band = wit_ui::Band { chips: vec![], buttons: vec![], metrics: vec![wit_ui::Metric { label: "a".into(), value: "1".into(), sub: None }], notice: None };
         assert!(ui::Host::set_band(&mut u, "b".into(), Some(band)).is_ok());
@@ -742,6 +769,9 @@ mod tests {
         assert_eq!(u.shared.lock().unwrap().views.len(), 1);
         assert!(ui::Host::open_view(&mut u, "v".into()).is_ok());
         assert_eq!(u.shared.lock().unwrap().outbox, vec![Command::OpenView { plugin: "t".into(), id: "v".into() }]);
+        assert!(ui::Host::notify(&mut u, "n".into(), note()).is_ok());
+        assert!(ui::Host::dismiss(&mut u, "n".into()).is_ok());
+        assert!(matches!(&u.shared.lock().unwrap().notes[..], [NoteOp::Set { plugin, id, .. }, NoteOp::Dismiss { .. }] if plugin == "t" && id == "n"));
         assert!(ui::Host::set_view(&mut u, "v".into(), None).is_ok());
         assert!(u.shared.lock().unwrap().views.is_empty());
     }

@@ -4397,6 +4397,7 @@ impl Render for Moe {
                     }),
             )
             .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(&p, cx)))
+            .child(self.toast_stack(&p, cx))
             .when(booting, |d| d.child(self.splash(&p)))
     }
 }

@@ -240,6 +240,25 @@ interface ui {
         sections: list<section>,
     }
 
+    /// Progress of a notification.
+    variant progress { none, indeterminate, fraction(f64) }
+
+    /// A toast in the corner of the main window.
+    record notification {
+        title: string,
+        body: option<string>,
+        color: color,
+        progress: progress,
+        /// Stays until dismissed; otherwise it fades after a few seconds (never while it has progress).
+        sticky: bool,
+        /// Clicks come back through the `action` event.
+        buttons: list<button>,
+    }
+
+    /// Shows a notification, or updates in place the one this plugin already has under `id`.
+    notify: func(id: string, n: notification) -> result<_, string>;
+    /// Removes this plugin's notification `id` (no error if it is gone).
+    dismiss: func(id: string) -> result<_, string>;
     /// Shows, replaces (same id) or, with none, removes a band.
     set-band: func(id: string, band: option<band>) -> result<_, string>;
     /// Shows, replaces (same id) or, with none, removes a sidebar panel.

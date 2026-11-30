@@ -22,6 +22,15 @@ export type Lane = "inbox" | "building" | "validating" | "needs_you" | "ready" |
 export type NewCard = Partial<Omit<rawBoard.NewCard, "project" | "title" | "lane">> & Pick<rawBoard.NewCard, "project" | "title"> & { lane?: Lane };
 export type Band = Partial<rawUi.Band>;
 export type Panel = rawUi.Panel;
+/** A toast. `progress`: omitted = none, "indeterminate", or 0–1. Omitted `sticky` = fades after ~6 s (never while it has progress). */
+export type Notification = {
+  title: string;
+  body?: string;
+  color?: rawUi.Color;
+  progress?: "indeterminate" | number;
+  sticky?: boolean;
+  buttons?: rawUi.Button[];
+};
 export type PanelItem = rawUi.Item;
 export type Color = rawUi.Color;
 export type ButtonStyle = rawUi.ButtonStyle;
@@ -154,6 +163,20 @@ export const ui = {
     wrap("ui.band", () => rawUi.setBand(id, { chips: band.chips ?? [], buttons: band.buttons ?? [], metrics: band.metrics ?? [], notice: band.notice }));
   },
   clearBand: (id: string) => wrap("ui.band", () => rawUi.setBand(id, undefined)),
+  /** Shows a toast, or updates in place this plugin's toast with the same id; button clicks arrive as `action` events. */
+  notify: (id: string, n: Notification) =>
+    wrap("ui.notify", () =>
+      rawUi.notify(id, {
+        title: n.title,
+        body: n.body,
+        color: n.color ?? "accent",
+        progress: n.progress === undefined ? { tag: "none" } : n.progress === "indeterminate" ? { tag: "indeterminate" } : { tag: "fraction", val: Math.min(1, Math.max(0, n.progress)) },
+        sticky: n.sticky ?? false,
+        buttons: n.buttons ?? [],
+      }),
+    ),
+  /** Removes this plugin's toast (no error if it is gone). */
+  dismiss: (id: string) => wrap("ui.dismiss", () => rawUi.dismiss(id)),
   /** Shows or replaces a sidebar section. */
   panel: (id: string, panel: Panel) => wrap("ui.panel", () => rawUi.setPanel(id, panel)),
   clearPanel: (id: string) => wrap("ui.panel", () => rawUi.setPanel(id, undefined)),

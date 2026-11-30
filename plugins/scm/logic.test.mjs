@@ -1,7 +1,7 @@
 // Run: node logic.test.mjs (from plugins/scm). Shapes follow `gh pr/run list --json` and `glab mr/ci list -F json`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ago, branchOf, commands, detectProvider, errorText, headline, parseMrs, parsePipelines, statusColor } from "./src/logic.ts";
+import { ago, branchOf, commands, detectProvider, errorText, headline, ciToast, parseMrs, parsePipelines, statusColor } from "./src/logic.ts";
 
 test("detects the provider from git remote -v", () => {
   assert.equal(detectProvider("origin\thttps://github.com/ry-diffusion/backboard.git (fetch)\n"), "github");
@@ -54,4 +54,15 @@ test("colors, ages, branch, errors", () => {
   assert.equal(branchOf("moe:feat/a:b"), "feat/a:b");
   assert.equal(branchOf(undefined), undefined);
   assert.equal(errorText("", "          \n   ERROR  \n          \n  No git remotes found.   \n"), "No git remotes found.");
+});
+
+test("CI toast: running → outcome, quiet for runs that were already finished", () => {
+  const run = (status, id = 1) => ({ id, status, ref: "b", sha: "", url: "", updated: 0 });
+  assert.deepEqual(ciToast(run("pending"), undefined), { state: "running", id: 1 });
+  assert.deepEqual(ciToast(run("success"), { state: "running", id: 1 }), { state: "success", id: 1 });
+  assert.deepEqual(ciToast(run("failed"), { state: "running", id: 1 }), { state: "failed", id: 1 });
+  assert.equal(ciToast(run("failed"), undefined), undefined);
+  assert.equal(ciToast(run("success", 2), { state: "running", id: 1 }), undefined);
+  assert.equal(ciToast(run("canceled"), { state: "running", id: 1 }), undefined);
+  assert.equal(ciToast(undefined, undefined), undefined);
 });

@@ -435,3 +435,5 @@ set-perm-read = Read
 set-perm-mcp = MCP
 set-perm-open = Open
 set-perm-exec = Exec
+
+toast-more = +{ $n } more

@@ -22,3 +22,8 @@ panel-mrs = { $n ->
     [one] 1 open
    *[other] { $n } open
 }
+
+toast-ci-running = CI running on { $branch }
+toast-ci-success = CI passed on { $branch }
+toast-ci-failed = CI failed on { $branch }
+toast-view = View

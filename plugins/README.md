@@ -34,13 +34,28 @@ Every call that leaves the sandbox needs a permission in `plugin.json`:
 | call | permission |
 |---|---|
 | `log.*`, `i18n.*`, `app.lang()`, `app.home()` | always |
-| `ui.band`, `ui.panel`, `ui.view`, `ui.openView` | `ui` |
+| `ui.band`, `ui.panel`, `ui.view`, `ui.openView`, `ui.notify`, `ui.dismiss` | `ui` |
 | `app.send`, `app.copy` | `send`, `copy` |
 | `app.open` | `open:<path prefix>` |
 | `fs.readText`, `fs.readJson`, `fs.exists` | `read:<path prefix>` |
 | `mcp.register`, `mcp.call` | `mcp:<command prefix>` |
 | `exec.run` | `exec:<command prefix>` (an exact path, e.g. `exec:~/.cargo/bin/deploy`; no shell) |
 | `board.list`, `board.upsert`, `board.link`, `board.move`, `cardMoved` event | `board` |
+
+## Notifications (toasts)
+
+`ui.notify(id, { title, body?, color?, progress?, sticky?, buttons? })` shows a toast in the corner of the window; calling it again with the same `id` updates it in place. `ui.dismiss(id)` removes it. Needs `ui`.
+
+```ts
+ui.notify("deploy", { title: "Deploying app → prod", progress: "indeterminate" });   // stays while it has progress
+ui.notify("deploy", { title: "Deployed v1.2.3", color: "green" });                    // fades after ~6 s
+ui.notify("deploy", { title: "Deploy failed", color: "red", sticky: true, buttons: [{ label: "View", action: "open-view" }] });
+```
+
+- `progress`: omitted = none, `"indeterminate"` (animated bar) or a fraction 0–1. A toast with progress never fades; update it without progress to let it go.
+- `sticky: true` stays until dismissed (by the user's ×, or `ui.dismiss`). Otherwise it fades after ~6 s.
+- `buttons` clicks come back through the `action` event, like band buttons. A click does not close the toast.
+- Up to 4 show at once, newest on top, then "+N more". `color` is `accent` (default), `red`, `amber`, `green` or `muted`.
 
 ## Localization (Fluent `.ftl`)
 

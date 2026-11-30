@@ -3,7 +3,7 @@
 // The forge comes from `git remote -v`: GitHub goes through gh, GitLab through glab, run in the
 // session's folder. Read-only; a click opens the PR/MR or run in the browser.
 import { app, definePlugin, exec, i18n, log, ui, type Session, type ViewBlock } from "@moe/plugin-sdk";
-import { ago, branchOf, commands, detectProvider, errorText, headline, parseMrs, parsePipelines, statusColor, type Mr, type Pipeline, type Provider } from "./logic.ts";
+import { ago, branchOf, ciToast, type CiToast, commands, detectProvider, errorText, headline, parseMrs, parsePipelines, statusColor, type Mr, type Pipeline, type Provider } from "./logic.ts";
 
 const GIT = "/usr/bin/git";
 // shortcut: Apple Silicon Homebrew paths only; add /usr/local/bin/* to plugin.json for Intel Macs.
@@ -19,6 +19,8 @@ let provider: Provider | undefined;
 let mrs: Mr[] = [];
 let pipes: Pipeline[] = [];
 let error: string | undefined;
+let ci: CiToast | undefined;
+let ciRun: Pipeline | undefined;
 
 /** Runs a CLI in the session's folder; a failure sets `error`. */
 function run(path: string, args: string[], missing: string): string | undefined {
@@ -55,7 +57,24 @@ function refresh() {
       }
     }
   }
+  notifyCi();
   render();
+}
+
+/** A sticky "CI running" toast while the focused branch's newest run is going, then its outcome. */
+function notifyCi() {
+  const run = error ? undefined : headline(pipes, branch);
+  const next = ciToast(run, ci?.id === run?.id ? ci : undefined);
+  if (!next) {
+    if (ci?.state === "running") ui.dismiss("ci");
+  } else if (!ci || ci.state !== next.state || ci.id !== next.id) {
+    const args = { branch: run?.ref ?? "" };
+    const view = [{ label: i18n.t("toast-view"), action: run?.url ? `open:${run.url}` : "open-view" }];
+    if (next.state === "running") ui.notify("ci", { title: i18n.t("toast-ci-running", args), body: run?.sha, progress: "indeterminate", sticky: true });
+    else if (next.state === "success") ui.notify("ci", { title: i18n.t("toast-ci-success", args), color: "green", buttons: view });
+    else ui.notify("ci", { title: i18n.t("toast-ci-failed", args), color: "red", sticky: true, buttons: view });
+  }
+  ci = next;
 }
 
 function render() {
