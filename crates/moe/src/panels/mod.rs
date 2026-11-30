@@ -21,6 +21,7 @@ use crate::tiles::Pane;
 
 mod browser;
 mod changes;
+mod diff;
 mod layout;
 mod plugin;
 mod side;
@@ -58,6 +59,10 @@ pub struct Panels {
     /// `git diff HEAD -- file` of the open file, fetched in the background: (file, text).
     change_diff: Option<(String, String)>,
     changes_busy: bool,
+    /// Pending review comments per session; the line being commented/edited, and its input.
+    comments: HashMap<u64, Vec<diff::Comment>>,
+    comment_edit: Option<diff::Comment>,
+    comment_input: gpui::Entity<TextareaState>,
     changes_scope: Option<(u64, std::path::PathBuf)>,
     last_save: Option<Instant>,
     /// Tarefas: background tasks expanded to their summary, and "Concluído" folded.
@@ -91,6 +96,9 @@ impl Panels {
             change_open: None,
             change_diff: None,
             changes_busy: false,
+            comments: HashMap::new(),
+            comment_edit: None,
+            comment_input: cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6)),
             changes_scope: None,
             last_save: None,
             tasks_open: HashSet::new(),

@@ -85,6 +85,33 @@ impl Moe {
         self.submit_message(window, false, cx);
     }
 
+    pub(super) fn is_busy(&self, sid: u64) -> bool {
+        self.sessions.iter().find(|s| s.id == sid).is_some_and(|s| s.running || s.connecting)
+    }
+
+    /// Busy session: the message joins the running turn (steer, ADR 0012); agy can't steer,
+    /// so it queues and goes out when the turn ends.
+    pub(super) fn queue_message(&mut self, sid: u64, text: String, images: Vec<Img>, defer: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let steers = s.running && s.agent != AgentKind::Agy && !defer;
+        let message = PendingMessage::new(text, images, None);
+        let mid = message.id;
+        s.queued.push(message);
+        if steers {
+            self.steer(sid, mid, false, cx);
+        }
+        self.jump_to_latest(cx);
+    }
+
+    /// Line comments from the Changes panel, as one prompt: queued/steered when the agent is busy.
+    pub fn send_review(&mut self, sid: u64, text: String, cx: &mut Context<Self>) {
+        if self.is_busy(sid) {
+            self.queue_message(sid, text, vec![], false, cx);
+        } else {
+            self.send_user(sid, text, vec![], cx);
+        }
+    }
+
     pub(super) fn submit_message(&mut self, window: &mut Window, defer: bool, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
@@ -95,20 +122,10 @@ impl Moe {
         // can't steer, so it queues and goes out when the turn ends.
         if text != "/clear"
             && let Some(id) = self.current
-            && let Some(s) = self.session_mut(id)
-            && (s.running || s.connecting)
+            && self.is_busy(id)
         {
-            let steers = s.running && s.agent != AgentKind::Agy && !defer;
             let images = std::mem::take(&mut self.attachments);
-            let message = PendingMessage::new(text, images, None);
-            let mid = message.id;
-            if let Some(s) = self.session_mut(id) {
-                s.queued.push(message);
-            }
-            if steers {
-                self.steer(id, mid, false, cx);
-            }
-            self.jump_to_latest(cx);
+            self.queue_message(id, text, images, defer, cx);
             return;
         }
         // Moe's own command: a fresh conversation (the agent is stopped; nothing is sent).
