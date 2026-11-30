@@ -586,6 +586,9 @@ pub struct Transcript {
     /// Prompt cache TTL in seconds observed on this live session (3600 for 1h, 300 for 5m).
     #[serde(skip)]
     pub cache_ttl_secs: Option<u64>,
+    /// The agent's guess at the next user message (Moe's `_meta.moe.suggestion`); live, cleared by the next prompt.
+    #[serde(skip)]
+    pub suggestion: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -670,6 +673,7 @@ impl Transcript {
         self.items.push(Item::User { text, images, at, system: None });
         // From here the prompt's own turn shows the work.
         self.awake = None;
+        self.suggestion = None;
     }
 
     /// Folds one task event from Moe's Claude adapter: `event` is started, progress, done
@@ -909,6 +913,9 @@ impl Transcript {
                 }
                 if let Some(a) = m["awake"].as_bool() {
                     self.awake = a.then_some(at);
+                }
+                if let Some(s) = m["suggestion"].as_str() {
+                    self.suggestion = Some(s.trim().to_string()).filter(|s| !s.is_empty());
                 }
                 if let Some(ttl) = m["cacheTtlSecs"].as_u64() {
                     self.cache_ttl_secs = Some(ttl);
@@ -1239,6 +1246,18 @@ mod tests {
         let moe = t.tools().nth(2).unwrap();
         assert_eq!((moe.name.as_deref(), moe.input.as_ref().map(|i| i["card"].clone())), (Some("integrate"), Some(json!(33))));
         assert_eq!(t.tools().next().unwrap().name, None);
+    }
+
+    #[test]
+    fn suggestion_arrives_after_a_turn_and_the_next_prompt_clears_it() {
+        let mut t = Transcript::default();
+        t.apply(&task(&json!({"suggestion": " run the tests "})));
+        assert_eq!(t.suggestion.as_deref(), Some("run the tests"));
+        t.apply(&task(&json!({"suggestion": ""})));
+        assert_eq!(t.suggestion, None);
+        t.apply(&task(&json!({"suggestion": "x"})));
+        t.push_user("go".into(), vec![]);
+        assert_eq!(t.suggestion, None);
     }
 
     #[test]

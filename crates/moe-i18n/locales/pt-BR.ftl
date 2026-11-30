@@ -510,3 +510,5 @@ tray-detached = { $n ->
    *[other] { $n } agentes rodando em segundo plano
 }
 tray-quit-app = Fechar só o app (os agentes continuam)
+
+suggest-example = Explique a arquitetura deste projeto
