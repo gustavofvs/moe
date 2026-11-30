@@ -121,6 +121,13 @@ impl Moe {
             self.sessions.iter().find(|s| s.key == v).map(|s| s.id).ok_or_else(|| format!("no session {v}: use a session_id from list_sessions (numeric ids change when Moe restarts)"))
         };
         let from = req.from.as_deref().and_then(resolve);
+        {
+            // The one role guard of this entry point; board_tool keeps only the own-card/epoch check.
+            let role = from.and_then(|f| self.sessions.iter().find(|s| s.id == f)).map_or("", |s| s.role.as_str());
+            let card = a["card"].as_i64().or_else(|| a["card"].as_str().and_then(|s| s.trim_start_matches('#').parse().ok()));
+            let from_lane = card.filter(|_| req.tool == "board_move").and_then(|c| crate::store::with("card", |db| db.card(c))).map(|c| c.lane);
+            crate::orchestra::tool_allowed(role, &req.tool, from_lane.as_deref(), a["lane"].as_str())?;
+        }
         match req.tool.as_str() {
             "list_sessions" => Ok(serde_json::to_string_pretty(&self.sessions.iter().map(|s| self.session_json(s)).collect::<Vec<_>>()).unwrap_or_default()),
             "get_session" => {
@@ -217,6 +224,9 @@ impl Moe {
             "dismiss_task" => {
                 let id = target("session_id")?;
                 let s = self.sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
+                if let Some(f) = from.and_then(|f| self.sessions.iter().find(|s| s.id == f)) {
+                    may_stop(f.id, &f.role, id, s.parent)?;
+                }
                 if let (Some(c), Some(acp)) = (&s.client, &s.acp_id) {
                     c.cancel(acp);
                 }

@@ -45,6 +45,7 @@ impl Moe {
                 s.model = model;
             }
         }
+        self.save(id);
         tracing::info!(id, project = %project.display(), "orchestrator started");
         let instructions = coordinator_prompt(&project, &board_now);
         match request {

@@ -297,7 +297,10 @@ mod native {
                     }
                 });
             }
-            Act::QuitApp => cx.update(|cx| cx.quit()),
+            Act::QuitApp => cx.update(|cx| {
+                crate::save_sessions(cx);
+                cx.quit();
+            }),
             Act::QuitAll => quit_all(snap, cx).await,
         }
     }
@@ -334,7 +337,10 @@ mod native {
         });
         let _ = rx.await;
         tracing::info!("quitting Moe and all agents from the menu bar");
-        let () = cx.update(|cx| cx.quit());
+        let () = cx.update(|cx| {
+            crate::save_sessions(cx);
+            cx.quit();
+        });
     }
 
     fn confirm(snap: &Snapshot, busy: usize) -> bool {

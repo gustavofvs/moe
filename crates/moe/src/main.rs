@@ -100,6 +100,16 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
     ]
 }
 
+/// Saves every session: a session is otherwise saved only when a turn ends, so quitting would lose the rest.
+pub fn save_sessions(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if let Some(m) = cx.try_global::<tray::CurrentMoe>().and_then(|g| g.0.upgrade()) {
+        m.read(cx).save_all();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cx;
+}
+
 /// Relaunches Moe (after it rebuilt itself): a detached shell reopens the bundle once
 /// this process is gone. Agents survive because each runs under its own `moe hold`.
 pub fn restart(cx: &mut App) {
@@ -116,7 +126,10 @@ pub fn restart(cx: &mut App) {
         std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
     };
     match spawned {
-        Ok(_) => cx.quit(),
+        Ok(_) => {
+            save_sessions(cx);
+            cx.quit();
+        }
         Err(e) => tracing::error!(error = %e, "restart failed; Moe keeps running"),
     }
 }
@@ -245,7 +258,10 @@ fn main() -> Result<()> {
         cx.bind_keys([KeyBinding::new("up", AskUp, ask), KeyBinding::new("down", AskDown, ask), KeyBinding::new("enter", AskEnter, ask), KeyBinding::new("cmd-enter", AskSubmit, ask)]);
         let lang = settings::Settings::load().lang.as_deref().and_then(moe_i18n::Lang::from_code).unwrap_or_else(moe_i18n::Lang::detect);
         cx.set_menus(menus(&I18n::new(lang)));
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            save_sessions(cx);
+            cx.quit();
+        });
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

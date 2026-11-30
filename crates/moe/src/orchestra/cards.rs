@@ -7,7 +7,28 @@ use serde_json::{Value, json};
 
 use crate::app::Moe;
 use crate::store;
-use super::{short, run_gates, base_branch, reviewer_prompt, project_key, git, wip_limit, list_adrs, cards_json, write_adr, set_base_branch, ensure_worktree, project_pick, global_pick, effective_pick, LEASE, worker_prompt, setup_worktree, integrate_branch};
+use super::{short, run_gates, base_branch, reviewer_prompt, project_key, git, wip_limit, list_adrs, cards_json, write_adr, commit_adr, adr_on_base, set_base_branch, ensure_worktree, project_pick, global_pick, effective_pick, LEASE, worker_prompt, setup_worktree, worktree_dir, integrate_branch};
+
+/// The role rules of the sessions MCP: what a session of `role` may call. `from_lane`/`to_lane`
+/// matter only for `board_move`. Coordinators, chats and outside callers (empty role) may do all.
+pub fn tool_allowed(role: &str, tool: &str, from_lane: Option<&str>, to_lane: Option<&str>) -> Result<(), String> {
+    let r = match role {
+        "worker" | "reviewer" if matches!(tool, "spawn_worker" | "integrate" | "set_base_branch" | "board_add" | "start_session" | "spawn_task" | "restart_app") => Err(format!("a {role} cannot call {tool}; ask the orchestrator with a note on your card")),
+        "worker" if tool == "board_move" && !matches!(to_lane, Some("building" | "validating" | "needs_you")) => Err("a worker moves its card only to building, validating or needs_you".into()),
+        "reviewer" if tool == "board_move" && !(from_lane == Some("validating") && matches!(to_lane, Some("ready" | "building"))) => Err("a reviewer moves a card only out of validating, to ready or building".into()),
+        _ => Ok(()),
+    };
+    if let Err(e) = &r {
+        tracing::warn!(role, tool, ?from_lane, ?to_lane, "sessions MCP call refused: {e}");
+    }
+    r
+}
+
+/// Whether the card's `session_key` still names a live (non-archived) session: a second worker
+/// on the card would fight the first over its branch.
+fn holds_session<'a>(key: Option<&str>, mut sessions: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    key.is_some_and(|k| sessions.any(|(sk, archived)| sk == k && !archived))
+}
 
 impl Moe {
     /// Moves a card from the UI or a tool, then reacts (gates, notes, plugins).
@@ -15,7 +36,7 @@ impl Moe {
         let before = store::with("card", |db| db.card(id)).ok_or("no such card")?;
         let card = store::with("move card", |db| db.move_card(id, lane, epoch, note)).ok_or("move refused (stale lease epoch or bad lane)")?;
         let project = PathBuf::from(&card.project);
-        if lane == "validating" {
+        if lane == "validating" && before.lane != "validating" {
             self.run_card_gates(card.clone(), cx);
         }
         // Sent back from validating (review or gates) with a note: the worker that owns the
@@ -69,6 +90,7 @@ impl Moe {
             s.card_id = Some(card.id);
             s.title = format!("review #{} {}", card.id, card.title);
         }
+        self.save(sid);
         tracing::info!(card = card.id, sid, "clean-context reviewer started");
         self.send_system(sid, reviewer_prompt(card, &base, card.lease_epoch), "worker", cx);
         self.board_changed(cx);
@@ -88,6 +110,19 @@ impl Moe {
         }
         let note = format!("gates failed:\n{}", short(out, 1500));
         let _ = self.move_card(id, "building", None, Some(&note), cx);
+    }
+
+    /// The worktree could not be made: the worker never started, so its lease and session go
+    /// and the card returns to the inbox with the reason.
+    fn worker_not_started(&mut self, sid: u64, card: i64, err: &str, cx: &mut Context<Self>) {
+        tracing::error!(sid, card, error = %err, "worker worktree failed; spawn undone");
+        if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+            store::delete(&s.key);
+        }
+        self.sessions.retain(|s| s.id != sid);
+        store::with("release", |db| db.release(card));
+        let _ = self.move_card(card, "inbox", None, Some(&format!("worker could not start: {err}")), cx);
+        cx.notify();
     }
 
     /// The sessions MCP's kanban tools.
@@ -133,11 +168,25 @@ impl Moe {
                 Ok(format!("card #{} is now in {}{}", c.id, c.lane, if c.lane == "validating" { "; Moe is running the gates" } else { "" }))
             }
             "adr" => {
-                let (file, committed) = write_adr(&project, a)?;
+                let (file, commit) = write_adr(&project, a)?;
                 if let Some(c) = a["card"].as_i64() {
                     store::with("decision", |db| db.log(c, "decision", &format!("ADR {}", file.display())));
                 }
-                Ok(format!("ADR written: {}{}", file.display(), if committed { " (committed)" } else { " (not committed: the checkout is not on the base branch; commit it with the work)" }))
+                if !adr_on_base(&project) {
+                    return Ok(format!("ADR written: {} (not committed: the checkout is not on the base branch; commit it with the work)", file.display()));
+                }
+                let (p, card) = (project.clone(), a["card"].as_i64());
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = commit_adr(&p, &commit) {
+                            tracing::warn!(error = %e, "ADR commit failed");
+                            if let Some(c) = card {
+                                store::with("adr note", |db| db.log(c, "note", &format!("ADR commit failed, commit it by hand: {e}")));
+                            }
+                        }
+                    })
+                    .detach();
+                Ok(format!("ADR written: {} (committing in the background; a failure is logged as a note on the card)", file.display()))
             }
             "set_base_branch" => {
                 let b = a["branch"].as_str().ok_or("branch is required")?.trim();
@@ -164,11 +213,12 @@ impl Moe {
                     return Err(format!("WIP limit reached ({wip}/{limit} workers busy). Wait for one to finish, or do it yourself."));
                 }
                 let card = store::with("card", |db| db.card(id)).ok_or("no such card")?;
-                if card.session_key.as_ref().is_some_and(|k| self.sessions.iter().any(|s| &s.key == k && (s.running || s.connecting))) {
-                    return Err(format!("card #{id} already has a working worker"));
+                if holds_session(card.session_key.as_deref(), self.sessions.iter().map(|s| (s.key.as_str(), s.archived))) {
+                    return Err(format!("card #{id} already has a worker session; call stop_session(end) on it first, then spawn again"));
                 }
                 let base = base_branch(&project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
-                let (dir, branch, created) = ensure_worktree(&project, id, &base)?;
+                // Paths are known up front; the git work (worktree add) runs in the background below.
+                let (dir, branch) = (worktree_dir(&project, id), format!("moe/card-{id}"));
                 // The user's pick for workers (project override, else global) wins over the orchestrator's.
                 let proj_worker = project_pick(&project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
                 let picked = proj_worker.or_else(|| global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c)));
@@ -189,19 +239,28 @@ impl Moe {
                         s.model = model;
                     }
                     s.card_id = Some(id);
+                    s.branch_name = Some(branch.clone());
                     s.worktree = Some(dir.clone());
                     s.title = format!("#{id} {}", card.title);
                 }
+                self.save(sid);
                 let card = store::with("card", |db| db.card(id)).unwrap_or(card);
                 let prompt = worker_prompt(&card, &dir, &branch, epoch, &brief);
                 // The brief goes out once the warm target is in place, so no cargo runs mid-clone.
-                let (proj, wdir, br) = (project.clone(), dir.clone(), branch.clone());
+                let (proj, wdir, br, base) = (project.clone(), dir.clone(), branch.clone(), base);
                 cx.spawn(async move |this, cx| {
-                    let failed = cx.background_executor().spawn(async move { setup_worktree(&proj, &wdir, &br, id, created) }).await;
-                    if let Some(e) = failed {
-                        store::with("setup note", |db| db.log(id, "note", &e));
+                    let r = cx.background_executor().spawn(async move { ensure_worktree(&proj, id, &base).map(|(_, _, created)| (created, setup_worktree(&proj, &wdir, &br, id, created))) }).await;
+                    match r {
+                        Ok((_, failed)) => {
+                            if let Some(e) = failed {
+                                store::with("setup note", |db| db.log(id, "note", &e));
+                            }
+                            let _ = this.update(cx, |this, cx| this.send_system(sid, prompt, "worker", cx));
+                        }
+                        Err(e) => {
+                            let _ = this.update(cx, |this, cx| this.worker_not_started(sid, id, &e, cx));
+                        }
                     }
-                    let _ = this.update(cx, |this, cx| this.send_system(sid, prompt, "worker", cx));
                 })
                 .detach();
                 self.board_changed(cx);
@@ -232,5 +291,42 @@ impl Moe {
             }
             other => Err(format!("unknown board tool {other}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_limit_the_tools() {
+        for role in ["worker", "reviewer"] {
+            for t in ["spawn_worker", "integrate", "set_base_branch", "board_add", "start_session", "spawn_task", "restart_app"] {
+                assert!(tool_allowed(role, t, None, None).is_err(), "{role} {t}");
+                assert!(tool_allowed("coordinator", t, None, None).is_ok());
+            }
+            assert!(tool_allowed(role, "board_list", None, None).is_ok());
+        }
+        assert!(tool_allowed("", "integrate", None, None).is_ok(), "outside callers");
+        for to in ["building", "validating", "needs_you"] {
+            assert!(tool_allowed("worker", "board_move", Some("building"), Some(to)).is_ok(), "{to}");
+        }
+        for to in ["ready", "done", "inbox", "wontdo"] {
+            assert!(tool_allowed("worker", "board_move", Some("building"), Some(to)).is_err(), "{to}");
+        }
+        assert!(tool_allowed("reviewer", "board_move", Some("validating"), Some("ready")).is_ok());
+        assert!(tool_allowed("reviewer", "board_move", Some("validating"), Some("building")).is_ok());
+        assert!(tool_allowed("reviewer", "board_move", Some("building"), Some("ready")).is_err());
+        assert!(tool_allowed("reviewer", "board_move", Some("validating"), Some("done")).is_err());
+        assert!(tool_allowed("coordinator", "board_move", Some("ready"), Some("done")).is_ok());
+    }
+
+    #[test]
+    fn a_card_with_any_unarchived_session_refuses_a_second_worker() {
+        let s = [("a", false), ("b", true)];
+        assert!(holds_session(Some("a"), s.into_iter()), "idle but not archived");
+        assert!(!holds_session(Some("b"), s.into_iter()), "archived");
+        assert!(!holds_session(Some("z"), s.into_iter()));
+        assert!(!holds_session(None, s.into_iter()));
     }
 }

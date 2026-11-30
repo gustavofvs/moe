@@ -186,22 +186,30 @@ impl Moe {
     /// changes would be lost; the error shows in a notification).
     pub fn switch_branch(&mut self, project: PathBuf, branch: String, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_component::WindowExt as _;
-        let out = std::process::Command::new("git").arg("-C").arg(&project).args(["switch", &branch]).output();
-        match out {
-            Ok(o) if o.status.success() => {
-                tracing::info!(project = %project.display(), %branch, "branch switched");
-                window.push_notification(self.i18n.ta("branch-switched", &[("branch", branch.into())]), cx);
-                self.refresh_git(project.clone(), cx);
-                self.discover_worktrees(project, cx);
-            }
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                tracing::warn!(project = %project.display(), %branch, %err, "branch switch refused");
-                window.push_notification(gpui_component::notification::Notification::error(err), cx);
-            }
-            Err(e) => tracing::error!(error = %e, "git not runnable"),
-        }
-        cx.notify();
+        // git switch can take long on a big checkout (hooks, LFS): off the UI thread.
+        let (p, br) = (project.clone(), branch.clone());
+        let task = cx.background_executor().spawn(async move { std::process::Command::new("git").arg("-C").arg(&p).args(["switch", &br]).output() });
+        cx.spawn_in(window, async move |this, cx| {
+            let out = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match out {
+                    Ok(o) if o.status.success() => {
+                        tracing::info!(project = %project.display(), %branch, "branch switched");
+                        window.push_notification(this.i18n.ta("branch-switched", &[("branch", branch.into())]), cx);
+                        this.refresh_git(project.clone(), cx);
+                        this.discover_worktrees(project, cx);
+                    }
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        tracing::warn!(project = %project.display(), %branch, %err, "branch switch refused");
+                        window.push_notification(gpui_component::notification::Notification::error(err), cx);
+                    }
+                    Err(e) => tracing::error!(error = %e, "git not runnable"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The project's name in the sidebar: the user's, else its folder's.

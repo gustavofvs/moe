@@ -158,6 +158,8 @@ impl Moe {
                 // Plugins (e.g. Backboard) hear about it; they never block the chat.
                 let ev = wit::Event::SessionStart(wit_session(s));
                 self.plugins.emit(ev);
+                // The acp id is the resume token: without a save a crash before the first turn ends loses it.
+                self.save(sid);
                 let Some(s) = self.session_mut(sid) else { return };
                 for blocks in std::mem::take(&mut s.queue) {
                     self.send_blocks(sid, blocks, cx);

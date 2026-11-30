@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::short;
 
 /// Where a card's worker gets its own checkout, outside the repo.
-fn worktree_dir(project: &Path, card: i64) -> PathBuf {
+pub(super) fn worktree_dir(project: &Path, card: i64) -> PathBuf {
     let name = project.file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
     let h = project.display().to_string().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
     moe_db::data_dir().join("worktrees").join(format!("{name}-{h:08x}")).join(format!("card-{card}"))
@@ -140,16 +140,17 @@ fn script_command(script: &str, project: &Path, dir: &Path, branch: &str, card: 
     c
 }
 
-/// Runs one script and logs its output; Err says why it failed (non-zero exit, timeout). Blocking.
-fn run_script(kind: &str, script: &str, timeout: Option<u64>, project: &Path, dir: &Path, branch: &str, card: i64) -> Result<(), String> {
+/// Spawns `command` in its own process group, drains stdout/stderr, and kills the whole group at
+/// `timeout` (grandchildren such as cargo or cp would otherwise keep the pipes open forever).
+/// Err says why it did not finish; Ok is (exit status, stdout, stderr). Blocking.
+pub(super) fn run_process(mut command: std::process::Command, label: &str, timeout: std::time::Duration) -> Result<(std::process::ExitStatus, String, String), String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
-    // Own process group, so a timeout can kill the grandchildren too (cp, sleep) that hold the pipes.
-    let mut child = script_command(script, project, dir, branch, card).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{kind} script did not start: {e}"))?;
+    let mut child = command.process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{label} did not start: {e}"))?;
     // Drained on threads so a chatty script can't fill the pipe and stall.
     let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || r.map(|mut r| { let mut b = String::new(); let _ = r.read_to_string(&mut b); b }).unwrap_or_default());
     let (out, err) = (drain(child.stdout.take().map(|r| Box::new(r) as _)), drain(child.stderr.take().map(|r| Box::new(r) as _)));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout.unwrap_or(600));
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
@@ -157,18 +158,21 @@ fn run_script(kind: &str, script: &str, timeout: Option<u64>, project: &Path, di
                 let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("{kind} script timed out after {}s", timeout.unwrap_or(600)));
+                break Err(format!("{label} timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(e) => break Err(format!("{kind} script: {e}")),
+            Err(e) => break Err(format!("{label}: {e}")),
         }
     };
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    status.map(|s| (s, out, err))
+}
+
+/// Runs one script and logs its output; Err says why it failed (non-zero exit, timeout). Blocking.
+fn run_script(kind: &str, script: &str, timeout: Option<u64>, project: &Path, dir: &Path, branch: &str, card: i64) -> Result<(), String> {
+    let (status, out, err) = run_process(script_command(script, project, dir, branch, card), &format!("{kind} script"), std::time::Duration::from_secs(timeout.unwrap_or(600)))?;
     tracing::info!(card, kind, stdout = %out.trim(), stderr = %err.trim(), "worktree script output");
-    match status? {
-        s if s.success() => Ok(()),
-        s => Err(format!("{kind} script failed ({s}): {}", short(err.trim(), 400))),
-    }
+    if status.success() { Ok(()) } else { Err(format!("{kind} script failed ({status}): {}", short(err.trim(), 400))) }
 }
 
 /// Prepares a new worker worktree: the project's setup script, else the cargo default (ADR 0011).
