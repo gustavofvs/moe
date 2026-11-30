@@ -144,6 +144,8 @@ pub struct Moe {
     pub board_version: u64,
     /// Cached board cards by id (refreshed on startup and board changes) for `#<id>` hover previews.
     pub cards_by_id: Arc<HashMap<i64, moe_db::Card>>,
+    /// Per card, rebuilt with the cache: (sent back to building, a reviewer is open). Feeds the sidebar badges.
+    pub card_flags: Arc<HashMap<i64, (bool, bool)>>,
     /// Claude plan rate limits (5h session, 7d weekly) from `/api/oauth/usage` and `rate_limit_event`.
     pub claude_limits: Option<crate::limits::PlanLimits>,
     limits_fetched: Option<Instant>,
@@ -151,7 +153,7 @@ pub struct Moe {
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
     pub coord_queue: HashMap<u64, Vec<String>>,
     /// A card is being merged (merges are serial).
-    pub integrating: bool,
+    pub integrating: Option<i64>,
     /// The composer starts with "/": the command list is showing.
     pub slash_open: bool,
     /// The highlighted row of that list.
@@ -292,11 +294,12 @@ impl Moe {
             board: None,
             board_version: 0,
             cards_by_id: Arc::new(load_cards_map()),
+            card_flags: Arc::default(),
             claude_limits: None,
             limits_fetched: None,
             limits_in_flight: false,
             coord_queue: HashMap::new(),
-            integrating: false,
+            integrating: None,
             slash_open: false,
             slash_sel: 0,
             mention_cache: HashMap::new(),

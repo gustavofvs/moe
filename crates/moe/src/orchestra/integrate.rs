@@ -48,7 +48,7 @@ fn integrate_with(project: &Path, branch: &str, base: Option<String>, gates: imp
 
 impl Moe {
     pub(super) fn integrated(&mut self, id: i64, project: &Path, r: Result<String, String>, cx: &mut Context<Self>) {
-        self.integrating = false;
+        self.integrating = None;
         match r {
             Ok(out) => {
                 store::with("gate log", |db| db.log(id, "gate", &format!("integrated: {}", short(&out, 1500))));

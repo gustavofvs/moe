@@ -19,6 +19,8 @@ use crate::theme::{Pal, z};
 mod artifacts;
 mod ask;
 mod bands;
+mod card_badge;
+pub(crate) use card_badge::sent_back;
 mod chat;
 mod chrome;
 mod composer;
