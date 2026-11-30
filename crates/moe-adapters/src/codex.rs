@@ -379,9 +379,7 @@ impl Translate {
     fn server_request(&mut self, me: &Arc<Codex>, method: &str, id: Value, p: &Value) {
         match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                let is_cmd = method.contains("command");
-                let title = if is_cmd { display_cmd(p["command"].as_str().unwrap_or("command")) } else { p["reason"].as_str().unwrap_or("Apply file changes").to_string() };
-                let tool_call = json!({"toolCallId": p["itemId"], "title": title, "kind": if is_cmd { "execute" } else { "edit" }, "rawInput": {"command": p["command"]}});
+                let tool_call = approval_tool_call(method, p);
                 let weak = Arc::downgrade(me);
                 self.acp.ask_permission(&self.sid, tool_call, permission_options(), move |choice, _| {
                     let decision = match choice.as_deref() {
@@ -545,6 +543,17 @@ impl Translate {
     }
 }
 
+fn approval_tool_call(method: &str, p: &Value) -> Value {
+    let is_cmd = method.contains("command");
+    let cmd = is_cmd.then(|| display_cmd(p["command"].as_str().unwrap_or("command")));
+    let title = cmd.clone().unwrap_or_else(|| p["reason"].as_str().unwrap_or("Apply file changes").to_string());
+    let raw_input = match &cmd {
+        Some(c) => json!({"command": c}),
+        None => json!({"command": p["command"]}),
+    };
+    json!({"toolCallId": p["itemId"], "title": title, "kind": if is_cmd { "execute" } else { "edit" }, "rawInput": raw_input, "_meta": {"moe": {"tool": if is_cmd { "Bash" } else { "Edit" }}}})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +679,13 @@ mod tests {
     fn shell_wrapper_is_stripped() {
         assert_eq!(display_cmd("/bin/zsh -lc 'echo moe-ok .'"), "echo moe-ok .");
         assert_eq!(display_cmd("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn command_approval_unwraps_shell_for_permission_rules() {
+        let tc = approval_tool_call("item/commandExecution/requestApproval", &json!({"itemId": "c1", "command": "/bin/zsh -lc 'git status'"}));
+        assert_eq!(tc["title"], "git status");
+        assert_eq!(tc["rawInput"]["command"], "git status");
+        assert_eq!(tc["_meta"]["moe"]["tool"], "Bash");
     }
 }

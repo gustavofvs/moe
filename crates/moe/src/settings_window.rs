@@ -21,19 +21,29 @@ pub struct SettingsWindow {
     main: Entity<Moe>,
     main_window: AnyWindowHandle,
     rules: crate::settings_rules::Rules,
+    perms: crate::settings_permissions::Perms,
     _sub: Subscription,
 }
 
 impl SettingsWindow {
     pub fn new(main: Entity<Moe>, main_window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(&main, |_, _, cx| cx.notify());
-        Self { main, main_window, rules: crate::settings_rules::Rules::default(), _sub }
+        Self { main, main_window, rules: crate::settings_rules::Rules::default(), perms: crate::settings_permissions::Perms::default(), _sub }
     }
 }
 
 impl SettingsWindow {
     pub fn rules_mut(&mut self) -> &mut crate::settings_rules::Rules {
         &mut self.rules
+    }
+    pub fn perms_mut(&mut self) -> &mut crate::settings_permissions::Perms {
+        &mut self.perms
+    }
+    pub fn main_rules(&self, cx: &gpui::App) -> Vec<moe_core::permrules::PermRule> {
+        self.main.read(cx).perm_rules.clone()
+    }
+    pub fn main_handle(&self) -> Entity<Moe> {
+        self.main.clone()
     }
     pub fn rules_selected(&self) -> String {
         self.rules.selected()
@@ -110,6 +120,7 @@ impl Render for SettingsWindow {
             (m.projects.clone(), I18n::new(m.i18n.lang))
         };
         let rules_page = crate::settings_rules::page(self, &projects, &i18n, p, window, cx);
+        let perms_page = crate::settings_permissions::page(self, &i18n, p, cx);
         let m = self.main.read(cx);
         let i = &m.i18n;
         let main_window = self.main_window;
@@ -504,7 +515,7 @@ impl Render for SettingsWindow {
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);
 
         div().size_full().bg(p.content).text_color(p.text).child(
-            Settings::new("settings").sidebar_width(px(200.)).default_selected_index(SelectIndex { page_ix: 0, group_ix: None }).pages([general, plugins_page, agents_page, rules_page]),
+            Settings::new("settings").sidebar_width(px(200.)).default_selected_index(SelectIndex { page_ix: 0, group_ix: None }).pages([general, plugins_page, agents_page, rules_page, perms_page]),
         )
     }
 }

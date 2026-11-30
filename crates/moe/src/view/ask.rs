@@ -6,6 +6,7 @@ use gpui_component::button::Button;
 use gpui_component::input::self;
 use gpui_component::text::TextView;
 use gpui_component::{Icon, h_flex, v_flex};
+use moe_core::permrules::Verdict;
 use moe_core::{Permission, one_line};
 
 use crate::app::{Moe, AskPick, AskUp, AskDown, AskEnter, AskSubmit};
@@ -57,6 +58,11 @@ impl Moe {
                         let b = Button::new(eid("perm", k * 10 + n as u64)).small().label(o.name.clone()).on_click(cx.listener(move |this, _, _, cx| this.answer_permission(sid, idx, n, cx)));
                         if o.kind == "allow_once" { b.primary() } else { b.ghost() }
                     }))
+                    // Persistent rules need the tool the request came from.
+                    .when(perm.tool.as_deref().is_some_and(|t| perm.target.is_some() || !moe_core::permrules::takes_argument(t)), |d| {
+                        d.child(Button::new(eid("permalways", k)).small().ghost().label(i.t("perm-always-project")).on_click(cx.listener(move |this, _, _, cx| this.answer_with_rule(sid, idx, Verdict::Allow, cx))))
+                            .child(Button::new(eid("permnever", k)).small().ghost().label(i.t("perm-never")).on_click(cx.listener(move |this, _, _, cx| this.answer_with_rule(sid, idx, Verdict::Deny, cx))))
+                    })
                     .into_any_element(),
             });
         if waiting {

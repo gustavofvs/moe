@@ -7,6 +7,7 @@ use moe_acp::{AgentKind, Client, Event};
 use moe_core::orchestrator::{self, Decision};
 use moe_plugins::wit;
 use moe_core::{Item, Level};
+use moe_i18n::I18n;
 use serde_json::{Value, json};
 
 use crate::session::parse_models;
@@ -190,6 +191,8 @@ impl Moe {
             let val = serde_json::Value::Object(rl.clone());
             self.claude_limits.get_or_insert_default().apply_event(&val);
         }
+        // Persistent permission rules answer before the mode or the user does.
+        let rule_ctx = matches!(ev, Event::Permission { .. }).then(|| (self.perm_rules.clone(), self.project_of(sid).map(|p| p.display().to_string()).unwrap_or_default(), I18n::new(self.i18n.lang)));
         let is_current = self.current == Some(sid);
         let is_stream_chunk = matches!(
             &ev,
@@ -231,7 +234,9 @@ impl Moe {
             Event::Permission { id, params } => {
                 s.t.push_permission(id.clone(), &params);
                 let last = s.t.items.len() - 1;
-                if auto_answer(s, last) {
+                if rule_ctx.is_some_and(|(rules, project, i)| super::perm::rule_answer(s, last, &rules, &project, &i)) {
+                    // answered by a persistent rule
+                } else if auto_answer(s, last) {
                     // answered by the session's permission mode
                 } else if s.level.auto_approve()
                     && let Some(Item::Permission(p)) = s.t.items.last_mut()

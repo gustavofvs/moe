@@ -104,7 +104,7 @@ impl Moe {
     }
 
     /// The project a session works for: its card's, or its folder.
-    fn project_of(&self, sid: u64) -> Option<PathBuf> {
+    pub(crate) fn project_of(&self, sid: u64) -> Option<PathBuf> {
         let s = self.sessions.iter().find(|s| s.id == sid)?;
         match s.card_id.and_then(|c| store::with("card", |db| db.card(c))) {
             Some(c) => Some(PathBuf::from(c.project)),

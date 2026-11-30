@@ -249,6 +249,16 @@ fn permission_items_keep_options() {
     assert_eq!(command_of(&json!({"CommandLine": "echo hi"})).as_deref(), Some("echo hi"));
 }
 
+#[test]
+fn permission_reads_tool_target_and_session_always() {
+    let mut t = Transcript::default();
+    t.push_permission(json!(1), &json!({"toolCall": {"title": "x", "rawInput": {"command": "ls"}, "_meta": {"moe": {"tool": "Bash", "sessionAlways": true}}}, "options": []}));
+    t.push_permission(json!(2), &json!({"toolCall": {"title": "y", "rawInput": {"command": "ls"}}, "options": []}));
+    let (Item::Permission(a), Item::Permission(b)) = (&t.items[0], &t.items[1]) else { panic!() };
+    assert_eq!((a.tool.as_deref(), a.target.as_deref(), a.session_always), (Some("Bash"), Some("ls"), true));
+    assert_eq!((b.tool.as_deref(), b.session_always), (None, false));
+}
+
 fn ask(qs: Value) -> Permission {
     let mut t = Transcript::default();
     t.push_permission(json!(1), &json!({"toolCall": {"title": "AskUserQuestion", "_meta": {"moe": {"questions": qs}}}, "options": []}));

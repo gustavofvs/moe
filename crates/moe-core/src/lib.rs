@@ -4,8 +4,9 @@
 pub mod artifact;
 pub mod icon;
 pub mod orchestrator;
-pub mod version;
+pub mod permrules;
 pub mod transcript;
+pub mod version;
 
 pub use artifact::{Artifact, ChartKind, ChartSpec, Segment, parse_chart, segments};
 pub use icon::{ProjectIcon, discover as discover_icon};

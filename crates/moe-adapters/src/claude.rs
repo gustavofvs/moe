@@ -785,16 +785,18 @@ impl Translate {
         let allow = json!({"behavior": "allow", "updatedInput": input});
         // AskUserQuestion is answered, never allowed blindly: "always" would hand Claude empty answers.
         let ask = name == "AskUserQuestion";
-        if !ask && self.always.lock().unwrap().contains(&name) {
-            tracing::debug!(tool = %name, "allowed for the session");
-            write_line(&me.stdin, &json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": allow}}));
-            return;
-        }
+        // "Always allow" for the session is the app's to apply, after the persistent rules (a deny rule still wins).
+        let session_always = !ask && self.always.lock().unwrap().contains(&name);
         let mut tool_call = json!({"toolCallId": req["tool_use_id"].as_str().unwrap_or(&name), "title": tool_title(&name, &input, None), "kind": tool_kind(&name), "rawInput": input});
         let options = if ask {
             tool_call["_meta"] = json!({"moe": {"questions": input["questions"]}});
             json!([{"optionId": "allow", "name": "Answer", "kind": "allow_once"}, {"optionId": "reject", "name": "Skip", "kind": "reject_once"}])
         } else {
+            // Persistent permission rules match on the tool name (the app applies them).
+            tool_call["_meta"]["moe"]["tool"] = json!(name);
+            if session_always {
+                tool_call["_meta"]["moe"]["sessionAlways"] = json!(true);
+            }
             permission_options()
         };
         let weak = Arc::downgrade(me);
