@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -71,13 +71,21 @@ fn check_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+fn remove_if_same_ino(sock: &Path, ino: u64) {
+    if std::fs::symlink_metadata(sock).ok().map(|m| m.ino()) == Some(ino) {
+        let _ = std::fs::remove_file(sock);
+    }
+}
+
 /// Starts `<current_exe> hold ...` fully detached and waits until its socket answers.
+/// Any existing holder for `key` (e.g. a dead one lingering in `GRACE` or dying after `/clear`)
+/// is cleared first so `connect()` never attaches to an exiting agent.
 pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
     check_key(key)?;
     let sock = sock_path(key);
     if alive_at(&sock) {
-        tracing::info!(key, "holder already running");
-        return Ok(sock);
+        tracing::info!(key, "clearing existing holder before spawning a fresh one");
+        kill_at(&sock);
     }
     let (program, args) = kind.command();
     let logs = home().join("Library/Logs/Moe");
@@ -214,6 +222,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     let child = Arc::new(Mutex::new(child));
     let _ = std::fs::remove_file(sock); // stale socket of a dead holder
     let listener = UnixListener::bind(sock)?;
+    let my_ino = std::fs::symlink_metadata(sock)?.ino();
     listener.set_nonblocking(true)?;
     tracing::info!(sock = %sock.display(), "holder listening");
 
@@ -244,7 +253,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
             // Unlinked before the notice goes out, so `alive()` right after it sees the agent as gone.
             // With no client the socket stays: a Moe that comes back can still collect the end.
             if st.client.is_some() {
-                let _ = std::fs::remove_file(&sock);
+                remove_if_same_ino(&sock, my_ino);
             }
             // `|=`: a kill from Moe already counts as delivered (see handle).
             st.delivered |= st.send(&exit_frame(&tail));
@@ -261,7 +270,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
                 let _ = conn.set_nonblocking(false);
                 let (state, stdin, child, sock) = (state.clone(), stdin.clone(), child.clone(), sock.to_path_buf());
                 std::thread::spawn(move || {
-                    if let Err(e) = handle(conn, &state, &stdin, &child, &sock) {
+                    if let Err(e) = handle(conn, &state, &stdin, &child, &sock, my_ino) {
                         tracing::debug!(error = %e, "client connection ended");
                     }
                 });
@@ -279,7 +288,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
             kill_agent(&child);
         }
     }
-    let _ = std::fs::remove_file(sock);
+    remove_if_same_ino(sock, my_ino);
     tracing::info!("holder done");
     Ok(())
 }
@@ -306,7 +315,7 @@ fn kill_agent(child: &Mutex<std::process::Child>) {
     let _ = c.kill();
 }
 
-fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>, sock: &Path) -> std::io::Result<()> {
+fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>, sock: &Path, my_ino: u64) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
@@ -333,7 +342,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
         }
         tracing::info!(from, last = st.journal.last, "client attached");
         if let (true, Some((tail, _))) = (ok, &st.exit) {
-            let _ = std::fs::remove_file(sock); // before the notice: see the stdout thread
+            remove_if_same_ino(sock, my_ino); // before the notice: see the stdout thread
             st.delivered = writeln!(live, "{}", exit_frame(tail)).is_ok();
         }
         if ok {
@@ -348,6 +357,9 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
         let line = line?;
         if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["moe_hold"] == "kill") {
             tracing::info!("kill requested");
+            // Unlink right away so a quick reconnect (e.g. right after /clear) never attaches to
+            // this dying holder; `remove_if_same_ino` ensures our exit won't unlink a newer one.
+            remove_if_same_ino(sock, my_ino);
             // Moe asked for it, so it already knows: without this the holder lingers GRACE with a live socket
             // and the next connect attaches to the dead agent ("agent exited" on the first message).
             state.lock().unwrap().delivered = true;
@@ -638,6 +650,49 @@ read l"#,
         c2.terminate();
         assert!(matches!(next(&mut rx2), Event::Exited(_)));
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A holder whose agent exited while no Moe was attached lingers GRACE on its socket;
+    /// `kill_at` clears it immediately so a fresh holder can bind the same path, and the
+    /// old holder's shutdown must not unlink the new holder's socket.
+    #[test]
+    fn dead_holder_in_grace_is_cleared_for_fresh_spawn() {
+        let dir = std::env::temp_dir().join(format!("moe-hold-grace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        // First holder's agent exits immediately with no client attached, leaving the socket in GRACE.
+        let old = {
+            let (sock, dir) = (sock.clone(), dir.clone());
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), "exit 0".into()], Duration::from_secs(600)).unwrap())
+        };
+        while !alive_at(&sock) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(alive_at(&sock), "dead holder should still be lingering in GRACE");
+
+        // Clearing before spawning a fresh holder removes the dead socket and lets a live one bind.
+        kill_at(&sock);
+        assert!(!alive_at(&sock));
+
+        let fresh = {
+            let (sock, dir) = (sock.clone(), dir.clone());
+            let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":7}}'; read l"#;
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent.into()], Duration::from_secs(600)).unwrap())
+        };
+        while !alive_at(&sock) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        old.join().unwrap();
+        // Old holder finishing must not have unlinked the fresh holder's socket.
+        assert!(alive_at(&sock), "old holder unlinked the new holder's socket");
+
+        let (c, mut rx) = Client::attach(&sock, 0).unwrap();
+        assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 7));
+        c.terminate();
+        fresh.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
