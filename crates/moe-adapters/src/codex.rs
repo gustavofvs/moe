@@ -28,6 +28,8 @@ pub struct Codex {
     choice: Mutex<Choice>,
     /// From model/list, in ACP-like shape.
     models: Mutex<Value>,
+    /// Skill name → SKILL.md path from skills/list: a picked "/name" must go out as a skill input.
+    skills: Mutex<HashMap<String, String>>,
 }
 
 impl Codex {
@@ -69,6 +71,7 @@ impl Codex {
             last_usage: Mutex::new((0, 0)),
             choice: Mutex::new(choice.clone()),
             models: Mutex::new(Value::Null),
+            skills: Mutex::new(HashMap::new()),
         });
         let weak = Arc::downgrade(&me);
         let weak_end = Arc::downgrade(&me);
@@ -136,7 +139,7 @@ impl Backend for Codex {
         }
         *self.done.lock().unwrap() = Some(done);
         *self.cancelled.lock().unwrap() = false;
-        let input = user_input(blocks);
+        let input = user_input(blocks, &self.skills.lock().unwrap());
         let thread = self.thread.lock().unwrap().clone();
         // The reply only carries the new turn id (turn/started sets it too); completion comes as turn/completed.
         let c = self.choice.lock().unwrap().clone();
@@ -170,7 +173,7 @@ impl Backend for Codex {
         let thread = self.thread.lock().unwrap().clone();
         tracing::info!(%turn, "codex turn/steer");
         // A turn that already ended answers with an error; the client then queues the message.
-        self.request("turn/steer", steer_params(&thread, &turn, blocks), reply);
+        self.request("turn/steer", steer_params(&thread, &turn, blocks, &self.skills.lock().unwrap()), reply);
     }
 
     fn cancel(&self) {
@@ -184,19 +187,31 @@ impl Backend for Codex {
 }
 
 /// ACP prompt blocks → app-server `UserInput`s.
-fn user_input(blocks: &[Value]) -> Vec<Value> {
-    blocks
-        .iter()
-        .filter_map(|b| match b["type"].as_str() {
-            Some("image") => Some(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})),
-            _ => crate::block_text(b).map(|t| json!({"type": "text", "text": t, "text_elements": []})),
-        })
-        .collect()
+/// A "/name" token naming a known skill adds a `skill` input (the app-server only runs skills that
+/// way); the text stays as typed.
+fn user_input(blocks: &[Value], skills: &HashMap<String, String>) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for b in blocks {
+        match b["type"].as_str() {
+            Some("image") => out.push(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})),
+            _ => {
+                let Some(t) = crate::block_text(b) else { continue };
+                for name in t.split_whitespace().filter_map(|w| w.strip_prefix('/')) {
+                    let seen = out.iter().any(|i| i["type"] == "skill" && i["name"] == name);
+                    if let (Some(path), false) = (skills.get(name), seen) {
+                        out.push(json!({"type": "skill", "name": name, "path": path}));
+                    }
+                }
+                out.push(json!({"type": "text", "text": t, "text_elements": []}));
+            }
+        }
+    }
+    out
 }
 
 /// `TurnSteerParams` (codex 0.172 `app-server generate-ts`): fails unless `turn` is the active turn.
-fn steer_params(thread: &str, turn: &str, blocks: &[Value]) -> Value {
-    json!({"threadId": thread, "input": user_input(blocks), "expectedTurnId": turn})
+fn steer_params(thread: &str, turn: &str, blocks: &[Value], skills: &HashMap<String, String>) -> Value {
+    json!({"threadId": thread, "input": user_input(blocks, skills), "expectedTurnId": turn})
 }
 
 impl Drop for Codex {
@@ -215,15 +230,32 @@ struct Translate {
 }
 
 /// Asks for the skills (the "/" list) and sends them as the agent's commands; again on `skills/changed`.
-fn ask_skills(me: &Codex, acp: Acp, sid: String, reload: bool) {
+fn ask_skills(me: &Arc<Codex>, acp: Acp, sid: String, reload: bool) {
+    let weak = Arc::downgrade(me);
     me.request(
         "skills/list",
         json!({"forceReload": reload}),
         Box::new(move |r| match r {
-            Ok(v) => acp.update(&sid, json!({"sessionUpdate": "available_commands_update", "availableCommands": skills_commands(&v)})),
+            Ok(v) => {
+                if let Some(me) = weak.upgrade() {
+                    *me.skills.lock().unwrap() = skill_paths(&v);
+                }
+                acp.update(&sid, json!({"sessionUpdate": "available_commands_update", "availableCommands": skills_commands(&v)}));
+            }
             Err(e) => tracing::warn!(error = %e, "codex skills/list failed; no skills in the / list"),
         }),
     );
+}
+
+/// `skills/list` reply → skill name → path, for the enabled skills (first one wins, like the list).
+fn skill_paths(v: &Value) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for s in v["data"].as_array().into_iter().flatten().flat_map(|e| e["skills"].as_array().into_iter().flatten()).filter(|s| s["enabled"] != false) {
+        if let (Some(n), Some(p)) = (s["name"].as_str(), s["path"].as_str()) {
+            m.entry(n.to_string()).or_insert_with(|| p.to_string());
+        }
+    }
+    m
 }
 
 /// `skills/list` reply → ACP commands: the enabled skills with a short description, each name once.
@@ -482,6 +514,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picked_skill_goes_out_as_a_skill_input() {
+        let list = json!({"data": [{"cwd": "/a", "skills": [{"name": "pdf", "path": "/s/pdf/SKILL.md", "enabled": true}, {"name": "off", "path": "/s/off", "enabled": false}]}]});
+        let paths = skill_paths(&list);
+        assert_eq!(paths.len(), 1);
+        let text = json!({"type": "text", "text": "/pdf make it, then /pdf again /off /nope a/pdf"});
+        assert_eq!(
+            user_input(&[text.clone()], &paths),
+            [json!({"type": "skill", "name": "pdf", "path": "/s/pdf/SKILL.md"}), json!({"type": "text", "text": "/pdf make it, then /pdf again /off /nope a/pdf", "text_elements": []})]
+        );
+        assert_eq!(user_input(&[text], &HashMap::new()).len(), 1);
+    }
+
+    #[test]
     fn skills_list_becomes_commands() {
         let v = json!({"data": [
             {"cwd": "/a", "skills": [
@@ -495,7 +540,7 @@ mod tests {
 
     #[test]
     fn steer_targets_the_active_turn() {
-        let p = steer_params("th", "t-7", &[json!({"type": "text", "text": "also"})]);
+        let p = steer_params("th", "t-7", &[json!({"type": "text", "text": "also"})], &HashMap::new());
         assert_eq!(p, json!({"threadId": "th", "input": [{"type": "text", "text": "also", "text_elements": []}], "expectedTurnId": "t-7"}));
     }
 
