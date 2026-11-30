@@ -1,6 +1,6 @@
 # Multi-account agent profiles (isolated config directories)
 
-Status: proposed
+Status: accepted
 Date: 2026-11-30
 Card: #92
 

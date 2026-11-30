@@ -153,9 +153,19 @@ pub(crate) fn tail_collector(mut stderr: impl Read + Send + 'static) -> Arc<Mute
 /// Starts the agent process with piped stdio and the usual PATH.
 /// `own_group`: the agent leads its own process group, so its descendants can be killed with it.
 pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path, own_group: bool) -> Result<Child> {
+    start_child_with_env(bin, args, cwd, own_group, &[])
+}
+
+pub(crate) fn start_child_with_env(bin: &str, args: &[String], cwd: &Path, own_group: bool, extra_env: &[(String, String)]) -> Result<Child> {
     let exe = which(bin).ok_or_else(|| AcpError::NotFound(bin.to_string()))?;
     let mut cmd = Command::new(exe);
-    cmd.args(args).current_dir(cwd).env("PATH", search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("PATH", search_path())
+        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if own_group {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     }
@@ -234,9 +244,14 @@ pub fn which(bin: &str) -> Option<PathBuf> {
 impl Client {
     /// Starts the agent in `cwd`; updates and permission requests go to `events`.
     pub fn spawn(kind: AgentKind, cwd: &Path, events: mpsc::UnboundedSender<Event>) -> Result<Arc<Self>> {
+        Self::spawn_with_env(kind, cwd, events, &[])
+    }
+
+    /// Starts the agent in `cwd` with extra environment variables (e.g. profile config dirs).
+    pub fn spawn_with_env(kind: AgentKind, cwd: &Path, events: mpsc::UnboundedSender<Event>, extra_env: &[(String, String)]) -> Result<Arc<Self>> {
         let (bin, args) = kind.command();
         tracing::info!(agent = kind.code(), "spawning agent");
-        Self::spawn_command(&bin, &args, cwd, events)
+        Self::spawn_command_with_env(&bin, &args, cwd, events, extra_env)
     }
 
     fn new(writer: Box<dyn Write + Send>, child: Option<Child>, sock: Option<UnixStream>, first_id: u64, seq: u64) -> Arc<Self> {
@@ -245,7 +260,12 @@ impl Client {
 
     /// Starts any ACP agent program.
     pub fn spawn_command(bin: &str, args: &[String], cwd: &Path, events: mpsc::UnboundedSender<Event>) -> Result<Arc<Self>> {
-        let mut child = start_child(bin, args, cwd, false)?;
+        Self::spawn_command_with_env(bin, args, cwd, events, &[])
+    }
+
+    /// Starts any ACP agent program with extra environment variables.
+    pub fn spawn_command_with_env(bin: &str, args: &[String], cwd: &Path, events: mpsc::UnboundedSender<Event>, extra_env: &[(String, String)]) -> Result<Arc<Self>> {
+        let mut child = start_child_with_env(bin, args, cwd, false, extra_env)?;
         let stdin = child.stdin.take().ok_or(AcpError::Pipe("stdin"))?;
         let stdout = child.stdout.take().ok_or(AcpError::Pipe("stdout"))?;
         let stderr = child.stderr.take().ok_or(AcpError::Pipe("stderr"))?;

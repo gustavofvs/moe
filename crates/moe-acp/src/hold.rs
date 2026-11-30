@@ -81,6 +81,12 @@ fn remove_if_same_ino(sock: &Path, ino: u64) {
 /// Any existing holder for `key` (e.g. a dead one lingering in `GRACE` or dying after `/clear`)
 /// is cleared first so `connect()` never attaches to an exiting agent.
 pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
+    spawn_with_env(key, kind, cwd, &[])
+}
+
+/// Same as [`spawn`], passing `extra_env` (e.g. `CLAUDE_CONFIG_DIR` / `CODEX_HOME`) to the holder
+/// and its child agent process.
+pub fn spawn_with_env(key: &str, kind: AgentKind, cwd: &Path, extra_env: &[(String, String)]) -> Result<PathBuf> {
     check_key(key)?;
     let sock = sock_path(key);
     if alive_at(&sock) {
@@ -91,17 +97,18 @@ pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
     let logs = home().join("Library/Logs/Moe");
     std::fs::create_dir_all(&logs)?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join(format!("hold-{key}.log")))?;
-    let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["hold", "--key", key, "--cwd"])
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["hold", "--key", key, "--cwd"])
         .arg(cwd)
         .arg("--")
         .arg(program)
         .args(args)
+        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
+        .stderr(log);
+    let mut child = cmd.spawn()?;
     tracing::info!(key, pid = child.id(), "holder started");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

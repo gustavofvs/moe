@@ -157,6 +157,10 @@ pub struct Moe {
     pub claude_limits: Option<crate::limits::PlanLimits>,
     /// Codex plan rate limits (5h primary, 7d secondary) from `~/.codex/sessions`.
     pub codex_limits: Option<crate::limits::PlanLimits>,
+    /// Extra isolated agent account profiles (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, ADR 0018).
+    pub agent_profiles: Vec<crate::accounts::AgentProfile>,
+    /// Usage limits keyed by `(agent, profile_id)` (`None` = default CLI profile).
+    pub profile_limits: HashMap<(AgentKind, Option<String>), crate::limits::PlanLimits>,
     limits_fetched: Option<Instant>,
     limits_in_flight: bool,
     /// [moe] notes waiting for a busy coordinator, per coordinator session.
@@ -309,6 +313,8 @@ impl Moe {
             card_flags: Arc::default(),
             claude_limits: None,
             codex_limits: None,
+            agent_profiles: crate::accounts::load_profiles(),
+            profile_limits: HashMap::new(),
             limits_fetched: None,
             limits_in_flight: false,
             coord_queue: HashMap::new(),
@@ -433,6 +439,61 @@ impl Moe {
         let composer = me.composer.clone();
         cx.defer_in(window, move |_, window, cx| composer.update(cx, |s, cx| s.focus(window, cx)));
         me
+    }
+
+    /// Extra env vars for spawning an agent under `profile_id` (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
+    pub fn profile_env(&self, agent: AgentKind, profile_id: Option<&str>) -> Vec<(String, String)> {
+        let Some(pid) = profile_id else { return vec![] };
+        self.agent_profiles
+            .iter()
+            .find(|p| p.id == pid && p.agent_kind() == Some(agent))
+            .and_then(crate::accounts::AgentProfile::env_pair)
+            .into_iter()
+            .collect()
+    }
+
+    /// Display label for `profile_id`, if it refers to an extra profile of `agent`.
+    pub fn profile_label(&self, agent: AgentKind, profile_id: Option<&str>) -> Option<String> {
+        let pid = profile_id?;
+        self.agent_profiles
+            .iter()
+            .find(|p| p.id == pid && p.agent_kind() == Some(agent))
+            .map(|p| p.label.clone())
+    }
+
+    /// Returns the known usage limits for `(agent, profile_id)`.
+    pub fn limits_for(&self, agent: AgentKind, profile_id: Option<&str>) -> Option<&crate::limits::PlanLimits> {
+        if let Some(lim) = self.profile_limits.get(&(agent, profile_id.map(str::to_string))) {
+            return Some(lim);
+        }
+        if profile_id.is_none() {
+            return match agent {
+                AgentKind::Claude => self.claude_limits.as_ref(),
+                AgentKind::Codex => self.codex_limits.as_ref(),
+                AgentKind::Agy => None,
+            };
+        }
+        None
+    }
+
+    /// Adds a new isolated account profile for `agent`, saves it, and launches the CLI login flow.
+    pub fn add_agent_profile(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        let Some(profile) = crate::accounts::create_profile(agent, &self.agent_profiles, None) else { return };
+        if let Err(e) = crate::accounts::launch_profile_login(&profile) {
+            tracing::warn!(profile = %profile.id, error = %e, "could not launch profile login");
+        }
+        self.agent_profiles.push(profile);
+        crate::accounts::save_profiles(&self.agent_profiles);
+        self.limits_fetched = None;
+        cx.notify();
+    }
+
+    /// Removes an extra profile from Moe's list (leaves files on disk untouched for safety).
+    pub fn remove_agent_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.agent_profiles.retain(|p| p.id != id);
+        crate::accounts::save_profiles(&self.agent_profiles);
+        self.profile_limits.retain(|(_, pid), _| pid.as_deref() != Some(id));
+        cx.notify();
     }
 
     /// Best known model list for `agent`: live/discovered models first, built-in fallback last.

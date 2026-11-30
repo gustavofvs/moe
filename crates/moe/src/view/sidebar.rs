@@ -101,8 +101,18 @@ impl Moe {
             .context_menu({
                 let entity = cx.entity();
                 let tr = [self.i18n.t("m-rename"), self.i18n.t("m-fork"), self.i18n.t("m-share"), self.i18n.t(if s.archived { "m-unarchive" } else { "m-archive" }), self.i18n.t("m-delete"), self.i18n.t("m-migrate")];
-                let migrate_opts: Vec<(AgentKind, Vec<crate::session::ModelOpt>)> = AgentKind::ALL.into_iter().map(|a| (a, self.models_for(a))).collect();
-                let (cur_agent, cur_model) = (s.agent, s.model.clone());
+                let default_lbl = self.i18n.t("set-account-default");
+                let mut migrate_opts: Vec<(AgentKind, Option<String>, String, Vec<crate::session::ModelOpt>)> = vec![];
+                for a in AgentKind::ALL {
+                    let models = self.models_for(a);
+                    let extras: Vec<&crate::accounts::AgentProfile> = self.agent_profiles.iter().filter(|p| p.agent_kind() == Some(a)).collect();
+                    let def_header = if extras.is_empty() { a.name().to_string() } else { format!("{} ({default_lbl})", a.name()) };
+                    migrate_opts.push((a, None, def_header, models.clone()));
+                    for prof in extras {
+                        migrate_opts.push((a, Some(prof.id.clone()), format!("{} · {}", a.name(), prof.label), models.clone()));
+                    }
+                }
+                let (cur_agent, cur_profile, cur_model) = (s.agent, s.profile_id.clone(), s.model.clone());
                 move |menu, window, cx| {
                     if let Some(ids) = &bulk_ids {
                         let n = ids.len();
@@ -127,18 +137,18 @@ impl Moe {
                             });
                         }
                     };
-                    let (em, mopts, cm) = (entity.clone(), migrate_opts.clone(), cur_model.clone());
+                    let (em, mopts, cp, cm) = (entity.clone(), migrate_opts.clone(), cur_profile.clone(), cur_model.clone());
                     let msub = PopupMenu::build(window, cx, move |mut m, _, _| {
-                        for (idx, (a, models)) in mopts.iter().enumerate() {
+                        for (idx, (a, pid, header, models)) in mopts.iter().enumerate() {
                             if idx > 0 {
                                 m = m.separator();
                             }
-                            m = m.label(a.name());
+                            m = m.label(header.clone());
                             for md in models {
-                                let (e, a, mid) = (em.clone(), *a, md.id.clone());
-                                let on = a == cur_agent && cm.as_deref() == Some(md.id.as_str());
+                                let (e, a, pid_c, mid) = (em.clone(), *a, pid.clone(), md.id.clone());
+                                let on = a == cur_agent && cp == *pid && cm.as_deref() == Some(md.id.as_str());
                                 m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).disabled(on).on_click(move |_, _, cx| {
-                                    e.update(cx, |me, cx| me.migrate_session(id, a, Some(mid.clone()), cx));
+                                    e.update(cx, |me, cx| me.migrate_session_to_profile(id, a, pid_c.clone(), Some(mid.clone()), cx));
                                 }));
                             }
                         }

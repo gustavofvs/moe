@@ -73,6 +73,8 @@ pub struct SessionRow {
     pub acp_id: Option<String>,
     /// Last agent output line applied to `transcript` (holder journal sequence).
     pub last_seq: i64,
+    /// Optional agent account profile id (ADR 0018); `None` = default CLI directory.
+    pub profile_id: Option<String>,
     pub transcript: String,
 }
 
@@ -137,7 +139,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   archived INTEGER NOT NULL DEFAULT 0, perm_mode TEXT NOT NULL DEFAULT 'default',
   last_activity INTEGER NOT NULL DEFAULT 0, ord INTEGER NOT NULL DEFAULT 0,
   role TEXT NOT NULL DEFAULT 'chat', card_id INTEGER, worktree TEXT, acp_id TEXT,
-  last_seq INTEGER NOT NULL DEFAULT 0, transcript TEXT NOT NULL DEFAULT '{}');
+  last_seq INTEGER NOT NULL DEFAULT 0, profile_id TEXT, transcript TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cards(
   id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL,
@@ -201,6 +203,7 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN profile_id TEXT", []);
         tracing::debug!(path = %path.display(), "db open");
         Ok(Db { conn })
     }
@@ -231,15 +234,15 @@ impl Db {
 
     pub fn save_session(&self, s: &SessionRow) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO sessions(key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, transcript)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO sessions(key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, profile_id, transcript)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(key) DO UPDATE SET agent = excluded.agent, cwd = excluded.cwd, title = excluded.title, level = excluded.level,
                model = excluded.model, effort = excluded.effort, branch = excluded.branch, parent = excluded.parent, archived = excluded.archived,
                perm_mode = excluded.perm_mode, last_activity = excluded.last_activity, role = excluded.role, card_id = excluded.card_id,
-               worktree = excluded.worktree, acp_id = excluded.acp_id, last_seq = excluded.last_seq, transcript = excluded.transcript",
+               worktree = excluded.worktree, acp_id = excluded.acp_id, last_seq = excluded.last_seq, profile_id = excluded.profile_id, transcript = excluded.transcript",
             params![
                 s.key, s.agent, s.cwd, s.title, s.level, s.model, s.effort, s.branch, s.parent, s.archived, s.perm_mode, s.last_activity, s.role, s.card_id,
-                s.worktree, s.acp_id, s.last_seq, s.transcript
+                s.worktree, s.acp_id, s.last_seq, s.profile_id, s.transcript
             ],
         )?;
         Ok(())
@@ -253,7 +256,7 @@ impl Db {
     /// Sessions in the user's order (`ord`), then newest first.
     pub fn sessions(&self) -> Result<Vec<SessionRow>> {
         let mut st = self.conn.prepare(
-            "SELECT key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, transcript
+            "SELECT key, agent, cwd, title, level, model, effort, branch, parent, archived, perm_mode, last_activity, role, card_id, worktree, acp_id, last_seq, profile_id, transcript
              FROM sessions ORDER BY ord ASC, last_activity DESC",
         )?;
         let rows = st.query_map([], |r| {
@@ -275,7 +278,8 @@ impl Db {
                 worktree: r.get(14)?,
                 acp_id: r.get(15)?,
                 last_seq: r.get(16)?,
-                transcript: r.get(17)?,
+                profile_id: r.get(17)?,
+                transcript: r.get(18)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

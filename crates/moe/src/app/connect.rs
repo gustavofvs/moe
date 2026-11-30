@@ -30,7 +30,9 @@ impl Moe {
         let thinking = self.thinking_display.clone();
         let Some(s) = self.session_mut(sid) else { return };
         s.connecting = true;
-        let (agent, cwd) = (s.agent, s.cwd.clone());
+        let (agent, cwd, profile_id) = (s.agent, s.cwd.clone(), s.profile_id.clone());
+        let extra_env = self.profile_env(agent, profile_id.as_deref());
+        let Some(s) = self.session_mut(sid) else { return };
         let meta = json!({"model": s.model, "effort": s.effort, "thinking": thinking, "resume": s.t.resume, "permission_mode": s.perm_mode});
         // Antigravity resumes with session/load and replays its history: drop the replay.
         s.replaying = s.agent == AgentKind::Agy && s.t.resume.is_some();
@@ -42,7 +44,8 @@ impl Moe {
             // (restart, update, crash); events reach us through the holder's socket.
             let k = key.clone();
             let c2 = cwd.clone();
-            let held = cx.background_executor().spawn(async move { moe_acp::hold::spawn(&k, agent, &c2).and_then(|sock| Client::attach(&sock, 0)) }).await;
+            let env_hold = extra_env.clone();
+            let held = cx.background_executor().spawn(async move { moe_acp::hold::spawn_with_env(&k, agent, &c2, &env_hold).and_then(|sock| Client::attach(&sock, 0)) }).await;
             let client = match held {
                 Ok((c, mut events)) => {
                     let fwd = tx.clone();
@@ -59,7 +62,7 @@ impl Moe {
                 }
                 Err(e) => {
                     tracing::warn!(sid, error = %e, "agent holder unavailable; running the agent inside Moe (it stops when Moe quits)");
-                    Client::spawn(agent, &cwd, tx)
+                    Client::spawn_with_env(agent, &cwd, tx, &extra_env)
                 }
             };
             let opened = cx
@@ -194,7 +197,11 @@ impl Moe {
             && let Some(rl) = params["update"]["_meta"]["moe"]["rateLimit"].as_object()
         {
             let val = serde_json::Value::Object(rl.clone());
-            self.claude_limits.get_or_insert_default().apply_event(&val);
+            let (s_agent, s_profile) = self.sessions.iter().find(|s| s.id == sid).map_or((AgentKind::Claude, None), |s| (s.agent, s.profile_id.clone()));
+            self.profile_limits.entry((s_agent, s_profile.clone())).or_default().apply_event(&val);
+            if s_agent == AgentKind::Claude && s_profile.is_none() {
+                self.claude_limits.get_or_insert_default().apply_event(&val);
+            }
         }
         // Persistent permission rules answer before the mode or the user does.
         let rule_ctx = matches!(ev, Event::Permission { .. }).then(|| (self.perm_rules.clone(), self.project_of(sid).map(|p| p.display().to_string()).unwrap_or_default(), I18n::new(self.i18n.lang)));
@@ -350,11 +357,11 @@ impl Moe {
             Ok(v) => v,
             Err(e) => {
                 let msg = e.to_string();
-                let agent = s.agent;
+                let (agent, profile_id) = (s.agent, s.profile_id.clone());
                 tracing::error!(sid, error = %msg, "prompt failed");
                 s.t.items.push(Item::Error { text: msg.clone() });
                 if moe_core::migrate::is_rate_limit_error(&msg) {
-                    self.suggest_quota_migration(agent, cx);
+                    self.suggest_quota_migration_from(agent, profile_id.as_deref(), cx);
                 }
                 cx.notify();
                 return;
