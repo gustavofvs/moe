@@ -26,6 +26,18 @@ struct Steer {
 }
 
 impl Turn {
+    /// `claude` is gone: fail the prompt, and answer what waits on it (a `change_steer` would
+    /// otherwise block Stop forever).
+    fn ended(&mut self) {
+        if let Some(done) = self.done.take() {
+            done(Err("claude exited".into()));
+        }
+        self.steers.clear();
+        for (_, (_, _, reply)) in self.changes.drain() {
+            reply(Ok(json!({"applied": false})));
+        }
+    }
+
     /// A late steer can start its own turn. If it is withdrawn instead, finish the
     /// original prompt with the result we already received.
     fn finish(&mut self) -> bool {
@@ -189,9 +201,7 @@ impl Claude {
             },
             move || {
                 tracing::warn!("claude exited");
-                if let Some(done) = turn_end.lock().unwrap().done.take() {
-                    done(Err("claude exited".into()));
-                }
+                turn_end.lock().unwrap().ended();
             },
         );
         ask_ui(&me.stdin);
@@ -226,7 +236,11 @@ impl Backend for Claude {
             t.done = Some(done);
             t.cancelled = false;
         }
-        write_line(&self.stdin, &json!({"type": "user", "message": {"role": "user", "content": content(blocks)}}));
+        if let Err(e) = try_write_line(&self.stdin, &json!({"type": "user", "message": {"role": "user", "content": content(blocks)}})) {
+            // A dead claude never answers: without this the prompt waits forever.
+            tracing::warn!(error = %e, "prompt write to claude failed");
+            self.turn.lock().unwrap().ended();
+        }
     }
 
     fn steer(&self, blocks: &[Value], message: Option<u64>, now: bool, reply: Done) {
@@ -877,6 +891,27 @@ mod tests {
         assert!(t.finish(), "when withdrawn, the original turn can finish");
         assert_eq!(rx.recv().unwrap().unwrap()["stopReason"], "end_turn");
         assert!(!t.finish());
+    }
+
+    #[test]
+    fn a_prompt_to_a_dead_claude_fails_instead_of_hanging() {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        child.wait().unwrap();
+        let claude = Claude { mode: Mutex::new(None), model: Mutex::new(None), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false, steers: HashMap::new(), changes: HashMap::new(), result: None })) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        claude.prompt(&[json!({"type": "text", "text": "hi"})], &Choice::default(), Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().unwrap_err(), "claude exited");
+    }
+
+    #[test]
+    fn claude_exiting_answers_a_pending_change_steer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut t = Turn { done: None, cancelled: false, steers: HashMap::from([("u".into(), Steer { message: Some(1), blocks: vec![] })]), changes: HashMap::new(), result: None };
+        t.changes.insert("r".into(), ("u".into(), true, Box::new(move |r| tx.send(r).unwrap())));
+        t.ended();
+        assert_eq!(rx.recv().unwrap().unwrap()["applied"], false);
+        assert!(t.steers.is_empty() && t.changes.is_empty());
     }
 
     #[test]

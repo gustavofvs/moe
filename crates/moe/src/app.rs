@@ -1621,11 +1621,17 @@ impl Moe {
             Event::Update(p) if matches!(p["update"]["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_thought_chunk"))
         );
         let Some(s) = self.session_mut(sid) else { return };
+        // The replay point moves only once the transcript has applied everything before it.
+        if let Event::Seq(n) = ev {
+            s.last_seq = n;
+            return;
+        }
         if s.replaying && !matches!(ev, Event::Loaded | Event::Exited(_)) {
             return;
         }
         match ev {
             Event::Loaded => s.replaying = false,
+            Event::Seq(_) => {}
             Event::Update(params) => {
                 let update = &params["update"];
                 if update["sessionUpdate"] == "_moe_steer_taken"

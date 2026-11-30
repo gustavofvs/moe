@@ -22,7 +22,7 @@ pub struct Codex {
     waiting: Mutex<HashMap<u64, Reply>>,
     thread: Mutex<String>,
     turn: Mutex<Option<String>>,
-    done: Mutex<Option<Done>>,
+    done: Arc<Mutex<Option<Done>>>,
     cancelled: Mutex<bool>,
     last_usage: Mutex<(u64, u64)>,
     choice: Mutex<Choice>,
@@ -33,9 +33,13 @@ pub struct Codex {
 }
 
 impl Codex {
-    fn send(&self, v: &Value) {
+    fn try_send(&self, v: &Value) -> std::io::Result<()> {
         let mut w = self.stdin.lock().unwrap();
-        if let Err(e) = writeln!(w, "{v}").and_then(|()| w.flush()) {
+        writeln!(w, "{v}").and_then(|()| w.flush())
+    }
+
+    fn send(&self, v: &Value) {
+        if let Err(e) = self.try_send(v) {
             tracing::warn!(error = %e, "write to codex failed");
         }
     }
@@ -43,7 +47,14 @@ impl Codex {
     fn request(&self, method: &str, params: Value, reply: Reply) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.waiting.lock().unwrap().insert(id, reply);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        if let Err(e) = self.try_send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})) {
+            // Nothing will ever answer: fail the request now instead of leaving it waiting.
+            tracing::warn!(error = %e, method, "write to codex failed");
+            let reply = self.waiting.lock().unwrap().remove(&id);
+            if let Some(reply) = reply {
+                reply(Err(e.to_string()));
+            }
+        }
     }
 
     /// Blocking request, for setup on the adapter's main thread.
@@ -66,7 +77,7 @@ impl Codex {
             waiting: Mutex::new(HashMap::new()),
             thread: Mutex::new(String::new()),
             turn: Mutex::new(None),
-            done: Mutex::new(None),
+            done: Arc::new(Mutex::new(None)),
             cancelled: Mutex::new(false),
             last_usage: Mutex::new((0, 0)),
             choice: Mutex::new(choice.clone()),
@@ -154,12 +165,17 @@ impl Backend for Codex {
         if let Some(m) = c.permission_mode {
             params["approvalPolicy"] = json!(if m == "bypassPermissions" { "never" } else { "on-request" });
         }
+        let done = self.done.clone();
         self.request(
             "turn/start",
             params,
-            Box::new(|r| {
+            Box::new(move |r| {
                 if let Err(e) = r {
+                    // No turn began, so no turn/completed will come: end the prompt with the error.
                     tracing::error!(error = %e, "turn/start failed");
+                    if let Some(d) = done.lock().unwrap().take() {
+                        d(Err(e));
+                    }
                 }
             }),
         );
@@ -215,6 +231,18 @@ impl Drop for Codex {
     fn drop(&mut self) {
         let _ = self.child.lock().unwrap().kill();
     }
+}
+
+/// How much of a running command's output is sent live.
+const LIVE_OUTPUT: usize = 16 << 10;
+
+/// The last `max` bytes of `s`, from a char boundary.
+fn tail(s: &str, max: usize) -> &str {
+    let mut from = s.len().saturating_sub(max);
+    while !s.is_char_boundary(from) {
+        from += 1;
+    }
+    &s[from..]
 }
 
 struct Translate {
@@ -377,7 +405,15 @@ impl Translate {
     fn notification(&mut self, me: &Arc<Codex>, method: &str, p: &Value) {
         match method {
             "skills/changed" => ask_skills(me, self.acp.clone(), self.sid.clone(), true),
-            "turn/started" => *me.turn.lock().unwrap() = p["turn"]["id"].as_str().map(str::to_string),
+            "turn/started" => {
+                let turn = p["turn"]["id"].as_str().map(str::to_string);
+                me.turn.lock().unwrap().clone_from(&turn);
+                // Stop pressed before this turn id existed: cancel() had nothing to interrupt.
+                if let (true, Some(turn)) = (*me.cancelled.lock().unwrap(), turn) {
+                    let thread = me.thread.lock().unwrap().clone();
+                    me.request("turn/interrupt", json!({"threadId": thread, "turnId": turn}), Box::new(|_| {}));
+                }
+            }
             "hook/started" | "hook/completed" => tracing::debug!(method, id = %p["run"]["id"], status = %p["run"]["status"], "codex hook"),
             "item/agentMessage/delta" => {
                 self.streamed.insert(p["itemId"].as_str().unwrap_or_default().to_string());
@@ -390,7 +426,8 @@ impl Translate {
                 let id = p["itemId"].as_str().unwrap_or_default().to_string();
                 let out = self.outputs.entry(id.clone()).or_default();
                 out.push_str(p["delta"].as_str().unwrap_or_default());
-                let text = out.clone();
+                // Each delta resends the output so far: only its tail goes live (the finished item has it all).
+                let text = tail(out, LIVE_OUTPUT).to_string();
                 self.up(json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "content": [{"type": "content", "content": {"type": "text", "text": text}}]}));
             }
             "item/started" | "item/completed" => self.item(&p["item"], method == "item/completed"),
@@ -420,6 +457,7 @@ impl Translate {
                 }
                 let (i, o) = *me.last_usage.lock().unwrap();
                 tracing::info!(status, stop, "codex turn completed");
+                self.streamed.clear();
                 me.finish(Ok(json!({"stopReason": stop, "usage": {"inputTokens": i, "outputTokens": o, "totalTokens": i + o}})));
             }
             "error" => {
@@ -448,7 +486,8 @@ impl Translate {
                 };
                 let mut u = json!({"sessionUpdate": kind, "toolCallId": id, "title": cmd, "kind": "execute", "status": status, "rawInput": {"command": cmd}});
                 if completed {
-                    let out = it["aggregatedOutput"].as_str().map(str::to_string).or_else(|| self.outputs.remove(&id)).unwrap_or_default();
+                    let buffered = self.outputs.remove(&id);
+                    let out = it["aggregatedOutput"].as_str().map(str::to_string).or(buffered).unwrap_or_default();
                     u["content"] = json!([{"type": "content", "content": {"type": "text", "text": out}}]);
                 }
                 self.up(u);
@@ -546,6 +585,85 @@ mod tests {
         let c = thread_config(&[("moe".into(), "/bin/moe".into(), vec!["mcp".into()], vec![("MOE_SESSION".into(), "3".into())])]);
         assert_eq!(c["features"]["hooks"], false);
         assert_eq!(c["mcp_servers"]["moe"], json!({"command": "/bin/moe", "args": ["mcp"], "env": {"MOE_SESSION": "3"}}));
+    }
+
+    /// A codex whose stdin goes to `sh -c script`.
+    fn codex(script: &str) -> Arc<Codex> {
+        let mut child = Command::new("/bin/sh").args(["-c", script]).stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        Arc::new(Codex {
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            next: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+            thread: Mutex::new("th".into()),
+            turn: Mutex::new(None),
+            done: Arc::new(Mutex::new(None)),
+            cancelled: Mutex::new(false),
+            last_usage: Mutex::new((0, 0)),
+            choice: Mutex::new(Choice::default()),
+            models: Mutex::new(Value::Null),
+            skills: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn translate() -> Translate {
+        Translate { acp: Acp::new(), sid: "s".into(), outputs: HashMap::new(), streamed: HashSet::new() }
+    }
+
+    fn prompt_err(me: &Codex) -> std::sync::mpsc::Receiver<std::result::Result<Value, String>> {
+        let (tx, rx) = mpsc::channel();
+        me.prompt(&[json!({"type": "text", "text": "hi"})], &Choice::default(), Box::new(move |r| drop(tx.send(r))));
+        rx
+    }
+
+    #[test]
+    fn a_prompt_to_a_dead_codex_fails_instead_of_hanging() {
+        let me = codex("exit 0");
+        me.child.lock().unwrap().wait().unwrap();
+        let rx = prompt_err(&me);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+        assert!(me.waiting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_turn_start_error_ends_the_prompt() {
+        let me = codex("cat >/dev/null");
+        let rx = prompt_err(&me);
+        let id = *me.waiting.lock().unwrap().keys().next().unwrap();
+        translate().on(&me, &json!({"id": id, "error": {"message": "model gone"}}));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err(), "model gone");
+    }
+
+    #[test]
+    fn a_stop_before_turn_started_interrupts_the_turn_when_it_starts() {
+        let out = std::env::temp_dir().join(format!("moe-codex-stop-{}", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let me = codex(&format!("cat >'{}'", out.display()));
+        *me.cancelled.lock().unwrap() = true;
+        translate().on(&me, &json!({"method": "turn/started", "params": {"turn": {"id": "t-9"}}}));
+        let t = std::time::Instant::now();
+        while !std::fs::read_to_string(&out).unwrap_or_default().contains("turn/interrupt") {
+            assert!(t.elapsed() < Duration::from_secs(3), "no turn/interrupt sent");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(std::fs::read_to_string(&out).unwrap().contains("t-9"));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn command_output_goes_live_as_a_tail_and_buffers_are_released() {
+        assert_eq!(tail("aébc", 3), "bc", "never cuts a char");
+        assert_eq!(tail("abc", 10), "abc");
+        let me = codex("cat >/dev/null");
+        let mut tr = translate();
+        tr.on(&me, &json!({"method": "item/commandExecution/outputDelta", "params": {"itemId": "c1", "delta": "x"}}));
+        assert!(tr.outputs.contains_key("c1"));
+        tr.on(&me, &json!({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "c1", "command": "ls", "status": "completed", "exitCode": 0, "aggregatedOutput": "x"}}}));
+        assert!(tr.outputs.is_empty(), "the buffer goes even when the item carries the output");
+        tr.streamed.insert("m1".into());
+        tr.on(&me, &json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}}));
+        assert!(tr.streamed.is_empty());
     }
 
     #[test]

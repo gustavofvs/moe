@@ -186,7 +186,10 @@ impl State {
             return true;
         }
         tracing::warn!("client write failed; detaching it");
-        self.client = None;
+        // Close it too: otherwise Moe stays attached to a holder that no longer sends it anything.
+        if let Some((_, c)) = self.client.take() {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
         false
     }
 }
@@ -216,7 +219,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
 
     let state = Arc::new(Mutex::new(State { journal: Journal::new(JOURNAL_CAP), client: None, generation: 0, exit: None, delivered: false, last_activity: Instant::now() }));
     {
-        let (state, child) = (state.clone(), child.clone());
+        let (state, child, sock) = (state.clone(), child.clone(), sock.to_path_buf());
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -235,6 +238,11 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
             tracing::info!(?status, "agent exited");
             let mut st = state.lock().unwrap();
             st.exit = Some((tail.clone(), Instant::now()));
+            // Unlinked before the notice goes out, so `alive()` right after it sees the agent as gone.
+            // With no client the socket stays: a Moe that comes back can still collect the end.
+            if st.client.is_some() {
+                let _ = std::fs::remove_file(&sock);
+            }
             // `|=`: a kill from Moe already counts as delivered (see handle).
             st.delivered |= st.send(&exit_frame(&tail));
         });
@@ -248,9 +256,9 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
         match listener.accept() {
             Ok((conn, _)) => {
                 let _ = conn.set_nonblocking(false);
-                let (state, stdin, child) = (state.clone(), stdin.clone(), child.clone());
+                let (state, stdin, child, sock) = (state.clone(), stdin.clone(), child.clone(), sock.to_path_buf());
                 std::thread::spawn(move || {
-                    if let Err(e) = handle(conn, &state, &stdin, &child) {
+                    if let Err(e) = handle(conn, &state, &stdin, &child, &sock) {
                         tracing::debug!(error = %e, "client connection ended");
                     }
                 });
@@ -279,6 +287,10 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
 #[allow(unsafe_code)]
 fn kill_agent(child: &Mutex<std::process::Child>) {
     let mut c = child.lock().unwrap();
+    // Already gone: its pid (and group id) may belong to another process by now.
+    if c.try_wait().ok().flatten().is_some() {
+        return;
+    }
     if let Ok(pid) = i32::try_from(c.id()) {
         // SAFETY: a plain libc call with no pointers; the group is the agent's own, never the holder's.
         unsafe { libc::killpg(pid, libc::SIGKILL) };
@@ -286,7 +298,7 @@ fn kill_agent(child: &Mutex<std::process::Child>) {
     let _ = c.kill();
 }
 
-fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>) -> std::io::Result<()> {
+fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>, sock: &Path) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
@@ -313,10 +325,14 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
         }
         tracing::info!(from, last = st.journal.last, "client attached");
         if let (true, Some((tail, _))) = (ok, &st.exit) {
+            let _ = std::fs::remove_file(sock); // before the notice: see the stdout thread
             st.delivered = writeln!(live, "{}", exit_frame(tail)).is_ok();
         }
         if ok {
             st.client = Some((st.generation, live));
+        } else {
+            let _ = live.shutdown(std::net::Shutdown::Both); // Moe sees EOF instead of waiting on nothing
+            return Ok(());
         }
         st.generation
     };
@@ -364,6 +380,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
             match rx.try_recv() {
+                Ok(Event::Seq(_)) => {}
                 Ok(e) => return e,
                 Err(futures::channel::mpsc::TryRecvError::Empty) => {}
                 Err(e) => panic!("channel closed: {e:?}"),
@@ -410,9 +427,37 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         drop(c2.request("ping", json!({})));
         assert!(matches!(next(&mut rx2), Event::Orphan(v) if v["id"] == 99));
         assert!(matches!(next(&mut rx2), Event::Exited(_)));
+        assert!(!sock.exists(), "the socket is gone before Moe sees the exit, so alive() says dead");
         server.join().unwrap();
-        assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that can't keep up is closed, not left attached to nothing.
+    #[test]
+    fn dropped_slow_client_gets_eof() {
+        use std::io::Read;
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut st = State { journal: Journal::new(10), client: Some((1, a)), generation: 1, exit: None, delivered: false, last_activity: Instant::now() };
+        b.set_read_timeout(Some(Duration::from_secs(2))).unwrap(); // macOS refuses it once the pair is shut down
+        assert!(!st.send(&"x".repeat(16 << 20)), "nobody reads: the write times out");
+        assert!(b.read_to_end(&mut Vec::new()).is_ok(), "the peer sees EOF");
+    }
+
+    /// Killing an agent that already exited must not signal its (possibly reused) process group.
+    #[test]
+    fn kill_agent_skips_an_exited_agent() {
+        let secs = 1000 + std::process::id() % 5000;
+        let dir = std::env::temp_dir();
+        let mut c = start_child("/bin/sh", &["-c".into(), format!("sleep {secs} & exit 0")], &dir, true).unwrap();
+        while c.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_agent(&Mutex::new(c));
+        let alive = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
+        let survived = alive();
+        let _ = std::process::Command::new("pkill").args(["-f", &format!("sleep {secs}")]).status();
+        assert!(survived, "the group of an exited agent was signalled");
     }
 
     /// Moe kills the agent and drops the client before the exit arrives (`/clear`): the holder
