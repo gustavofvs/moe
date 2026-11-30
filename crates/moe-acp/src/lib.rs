@@ -336,8 +336,12 @@ impl Client {
 
     /// Moe's `_moe/steer`: `blocks` join the running turn. Errors when there is
     /// no turn to join or the agent can't steer (agy, which speaks plain ACP).
-    pub fn steer(&self, session_id: &str, blocks: &[Value]) -> Reply {
-        self.request("_moe/steer", json!({"sessionId": session_id, "prompt": blocks}))
+    pub fn steer(&self, session_id: &str, blocks: &[Value], message: u64, now: bool) -> Reply {
+        self.request("_moe/steer", json!({"sessionId": session_id, "prompt": blocks, "messageId": message, "now": now}))
+    }
+
+    pub fn change_steer(&self, session_id: &str, message: u64, now: bool) -> Reply {
+        self.request("_moe/change_steer", json!({"sessionId": session_id, "messageId": message, "now": now}))
     }
 
     pub fn cancel(&self, session_id: &str) {

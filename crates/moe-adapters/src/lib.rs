@@ -46,8 +46,11 @@ pub trait Backend: Send + Sync {
     fn ui_press(&self, _plugin: &str, _handle: u64) {}
     /// A user message that joins the running turn (Moe's `_moe/steer`); `reply` gets an
     /// error when there is no turn to join or the agent can't steer, and the client queues it.
-    fn steer(&self, _blocks: &[Value], reply: Done) {
+    fn steer(&self, _blocks: &[Value], _message: Option<u64>, _now: bool, reply: Done) {
         reply(Err("this agent can't steer a running turn".into()));
+    }
+    fn change_steer(&self, _message: u64, _now: bool, reply: Done) {
+        reply(Err("this agent can't change a pending steer".into()));
     }
 }
 
@@ -215,9 +218,18 @@ pub fn serve(kind: &str) -> Result<()> {
                     Some(b) => {
                         let acp2 = acp.clone();
                         let blocks = p["prompt"].as_array().cloned().unwrap_or_default();
-                        b.steer(&blocks, Box::new(move |r| acp2.reply(&id, r)));
+                        b.steer(&blocks, p["messageId"].as_u64(), p["now"] == true, Box::new(move |r| acp2.reply(&id, r)));
                     }
                     None => acp.reply(&id, Err(format!("unknown session {sid}"))),
+                }
+            }
+            ("_moe/change_steer", Some(id)) => {
+                match (sessions.get(p["sessionId"].as_str().unwrap_or_default()), p["messageId"].as_u64()) {
+                    (Some(b), Some(message)) => {
+                        let acp2 = acp.clone();
+                        b.change_steer(message, p["now"] == true, Box::new(move |r| acp2.reply(&id, r)));
+                    }
+                    _ => acp.reply(&id, Err("unknown session or missing messageId".into())),
                 }
             }
             // Moe extension: a plugin band's button was pressed.

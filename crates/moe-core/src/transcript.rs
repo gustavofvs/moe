@@ -116,12 +116,66 @@ pub struct Tool {
     /// The MCP server that ran the call (Moe's `_meta.moe.server`), shown as "Used <title>".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// A subagent's work under this Agent call (Moe's `_meta.moe.subagent`): its latest tool and
+    /// how many it called, shown as "Read · 4" while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<(String, u32)>,
 }
 
 impl Tool {
     pub fn edits(&self) -> bool {
         matches!(self.kind.as_str(), "edit" | "delete" | "move") || !self.diffs.is_empty()
     }
+}
+
+/// What a group of steps did, for Claude's caption: "Ran 3 commands, read 2 files, used a tool".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepWork {
+    Commands,
+    Reads,
+    Edits,
+    Searches,
+    Fetches,
+    Subagents,
+    /// MCP calls to one server: "used backboard 3 times".
+    Server(String),
+    Tools,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCount {
+    pub work: StepWork,
+    pub n: usize,
+    pub failed: usize,
+}
+
+/// A settled group's caption parts, in first-seen order, like Claude Code's: past 3 parts
+/// (when 2 or more would remain) the rest fold into the returned "and N more actions" count.
+pub fn step_counts(tools: &[&Tool]) -> (Vec<StepCount>, Option<StepCount>) {
+    let mut parts: Vec<StepCount> = vec![];
+    for t in tools {
+        let work = match t.kind.as_str() {
+            _ if let Some(s) = &t.server => StepWork::Server(s.clone()),
+            _ if t.title.starts_with("Agent: ") => StepWork::Subagents,
+            "execute" => StepWork::Commands,
+            "read" => StepWork::Reads,
+            "edit" | "delete" | "move" => StepWork::Edits,
+            "search" => StepWork::Searches,
+            "fetch" => StepWork::Fetches,
+            _ => StepWork::Tools,
+        };
+        let failed = usize::from(t.status == ToolStatus::Failed);
+        match parts.iter_mut().find(|p| p.work == work) {
+            Some(p) => (p.n, p.failed) = (p.n + 1, p.failed + failed),
+            None => parts.push(StepCount { work, n: 1, failed }),
+        }
+    }
+    if parts.len() < 3 + 2 {
+        return (parts, None);
+    }
+    let rest = parts.split_off(3);
+    let more = StepCount { work: StepWork::Tools, n: rest.iter().map(|p| p.n).sum(), failed: rest.iter().map(|p| p.failed).sum() };
+    (parts, Some(more))
 }
 
 /// What a one-line row shows of a title: its first non-empty line, with "…" when more follows
@@ -421,11 +475,15 @@ pub enum Item {
     /// An artifact version the agent published (card in the chat).
     Artifact { id: String, version: u32 },
     Error { text: String },
-    /// Context compaction: running until `done`, then a marker (`from` = tokens before).
+    /// Context compaction: running until `done`, then a marker (`from` = tokens before, `to` = after).
     Compact {
         done: bool,
         #[serde(default)]
         from: u64,
+        #[serde(default)]
+        to: Option<u64>,
+        #[serde(default)]
+        idle: bool,
     },
     TurnEnd { secs: u64, stop: String },
 }
@@ -470,6 +528,9 @@ pub struct Transcript {
     /// after its turn ended. Its `result` (`awake: false`) closes it; live, not saved.
     #[serde(skip)]
     pub awake: Option<u64>,
+    /// Prompt cache TTL in seconds observed on this live session (3600 for 1h, 300 for 5m).
+    #[serde(skip)]
+    pub cache_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -640,10 +701,27 @@ impl Transcript {
             }
             "agent_thought_chunk" => {
                 let text = block_text(&u["content"]).unwrap_or_default();
+                if text.is_empty() {
+                    return;
+                }
                 if let Some(Item::Thought { text: t }) = self.items.last_mut() {
                     t.push_str(&text);
                 } else {
                     self.items.push(Item::Thought { text });
+                }
+            }
+            "error" => {
+                let text = u["message"].as_str().or_else(|| u["text"].as_str()).unwrap_or_default().trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                // Claude Code often emits the rate-limit / API error as an assistant text block
+                // right before `result.is_error = true`. Replace that duplicate text with one error item.
+                if matches!(self.items.last(), Some(Item::Agent { text: prev, images }) if images.is_empty() && (prev.trim().is_empty() || prev.trim() == text)) {
+                    self.items.pop();
+                }
+                if !matches!(self.items.last(), Some(Item::Error { text: prev }) if prev.trim() == text) {
+                    self.items.push(Item::Error { text });
                 }
             }
             // Replayed history (session/load): chunks of the user's own messages.
@@ -668,6 +746,7 @@ impl Transcript {
                     diffs: vec![],
                     images: vec![],
                     server: None,
+                    activity: None,
                 };
                 fill_tool(&mut tool, u);
                 // Some adapters re-send tool_call for an id they already announced.
@@ -735,13 +814,18 @@ impl Transcript {
             "compaction" => {
                 let done = u["status"] == "completed";
                 let from = u["preTokens"].as_u64().unwrap_or(0);
+                let to = u["postTokens"].as_u64();
+                let idle = u["idle"].as_bool().unwrap_or(false);
                 match self.items.iter_mut().rev().find(|it| matches!(it, Item::Compact { done: false, .. })) {
-                    Some(it) => {
+                    Some(Item::Compact { done: d, from: f, to: t, idle: was_idle }) => {
                         if done {
-                            *it = Item::Compact { done, from };
+                            *d = true;
+                            *f = from;
+                            *t = to;
+                            *was_idle = *was_idle || idle;
                         }
                     }
-                    None => self.items.push(Item::Compact { done, from }),
+                    _ => self.items.push(Item::Compact { done, from, to, idle }),
                 }
             }
             "plugin_ui" => self.above_prompt = u["tree"].as_object().map(|_| u["tree"].clone()),
@@ -768,6 +852,9 @@ impl Transcript {
                 }
                 if let Some(a) = m["awake"].as_bool() {
                     self.awake = a.then_some(at);
+                }
+                if let Some(ttl) = m["cacheTtlSecs"].as_u64() {
+                    self.cache_ttl_secs = Some(ttl);
                 }
                 let c = &m["context"];
                 if c.is_object() {
@@ -880,6 +967,10 @@ impl Transcript {
 fn fill_tool(t: &mut Tool, u: &Value) {
     if let Some(s) = u["_meta"]["moe"]["server"].as_str() {
         t.server = Some(s.to_string());
+    }
+    let sub = &u["_meta"]["moe"]["subagent"];
+    if let (Some(latest), Some(n)) = (sub["latest"].as_str(), sub["count"].as_u64()) {
+        t.activity = Some((latest.to_string(), n as u32));
     }
     if let Some(content) = u["content"].as_array() {
         let mut out = String::new();
@@ -1014,6 +1105,43 @@ mod tests {
         assert!(!t.awaiting_turn_end(), "an error ends the turn too");
     }
 
+    fn tool(kind: &str, title: &str, status: ToolStatus) -> Tool {
+        Tool { id: String::new(), title: title.into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, activity: None }
+    }
+
+    #[test]
+    fn step_counts_group_by_verb_in_first_seen_order() {
+        let ok = ToolStatus::Done;
+        let mut mcp = tool("other", "backboard: list tasks", ok);
+        mcp.server = Some("backboard".into());
+        let ts = [tool("execute", "ls", ok), tool("read", "Read a", ok), tool("execute", "cargo test", ToolStatus::Failed), tool("read", "Read b", ok), tool("other", "ToolSearch", ok), mcp];
+        let refs: Vec<&Tool> = ts.iter().collect();
+        let (parts, more) = step_counts(&refs);
+        let got: Vec<(StepWork, usize, usize)> = parts.into_iter().map(|p| (p.work, p.n, p.failed)).collect();
+        assert_eq!(got, vec![(StepWork::Commands, 2, 1), (StepWork::Reads, 2, 0), (StepWork::Tools, 1, 0), (StepWork::Server("backboard".into()), 1, 0)]);
+        assert_eq!(more, None, "4 parts: one left over is shown, not folded");
+    }
+
+    #[test]
+    fn step_counts_fold_the_rest_into_more_actions() {
+        let f = ToolStatus::Failed;
+        let ts = [tool("execute", "ls", ToolStatus::Done), tool("read", "Read a", ToolStatus::Done), tool("edit", "Edit a", ToolStatus::Done), tool("search", "Grep x", f), tool("fetch", "Fetch u", ToolStatus::Done), tool("fetch", "Fetch v", f), tool("other", "Agent: look around", ToolStatus::Done)];
+        let refs: Vec<&Tool> = ts.iter().collect();
+        let (parts, more) = step_counts(&refs);
+        assert_eq!(parts.iter().map(|p| p.work.clone()).collect::<Vec<_>>(), vec![StepWork::Commands, StepWork::Reads, StepWork::Edits]);
+        let more = more.unwrap();
+        assert_eq!((more.n, more.failed), (4, 2));
+    }
+
+    #[test]
+    fn subagent_activity_rides_on_the_agent_row() {
+        let mut t = Transcript::default();
+        t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "Agent: look", "kind": "other", "status": "in_progress"})));
+        t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "_meta": {"moe": {"subagent": {"latest": "Read", "count": 2}}}})));
+        let a = t.tools().next().unwrap();
+        assert_eq!((a.activity.clone(), a.status), (Some(("Read".into(), 2)), ToolStatus::Running));
+    }
+
     #[test]
     fn chunks_merge_and_tools_update_in_place() {
         let mut t = Transcript::default();
@@ -1044,9 +1172,11 @@ mod tests {
         assert_eq!(t.items.iter().filter(|i| matches!(i, Item::Plan(_))).count(), 1);
         assert_eq!(t.plan().unwrap()[0].status, StepStatus::Done);
         t.apply(&up(json!({"sessionUpdate": "compaction", "status": "in_progress"})));
-        t.apply(&up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": 150_000})));
+        t.apply(&up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": 150_000, "postTokens": 32_000})));
         assert_eq!(t.items.iter().filter(|i| matches!(i, Item::Compact { .. })).count(), 1);
-        assert!(t.items.iter().any(|i| *i == Item::Compact { done: true, from: 150_000 }));
+        assert!(t.items.iter().any(|i| *i == Item::Compact { done: true, from: 150_000, to: Some(32_000), idle: false }));
+        t.apply(&up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"cacheTtlSecs": 3600}}})));
+        assert_eq!(t.cache_ttl_secs, Some(3600));
         t.apply(&up(json!({"sessionUpdate": "usage_update", "used": 5000, "size": 200_000, "cost": {"amount": 0.42, "currency": "USD"}})));
         let stop = t.end_turn(&json!({"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 5}}), 12);
         assert_eq!(stop, "end_turn");
@@ -1205,5 +1335,23 @@ mod tests {
         // Saved transcripts from before previews still load.
         let old = json!({"header": "h", "question": "q", "multi": false, "options": [["a", ""]]});
         assert!(serde_json::from_value::<Question>(old).unwrap().previews.is_empty());
+    }
+
+    #[test]
+    fn empty_thoughts_are_ignored_and_errors_deduplicate_preceding_agent_text() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": ""}}}));
+        assert!(t.items.is_empty(), "empty thought chunk must not push an empty Thought item");
+        t.apply(&json!({"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Checking files..."}}}));
+        assert_eq!(t.items, vec![Item::Thought { text: "Checking files...".into() }]);
+
+        let msg = "You've hit your 5-hour limit · resets 9pm";
+        t.apply(&json!({"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": msg}}}));
+        t.apply(&json!({"update": {"sessionUpdate": "error", "message": msg}}));
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(t.items[1], Item::Error { text: msg.into() });
+        // Repeated identical error is ignored.
+        t.apply(&json!({"update": {"sessionUpdate": "error", "message": msg}}));
+        assert_eq!(t.items.len(), 2);
     }
 }

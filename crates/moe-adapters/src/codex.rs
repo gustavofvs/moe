@@ -161,7 +161,7 @@ impl Backend for Codex {
         );
     }
 
-    fn steer(&self, blocks: &[Value], reply: Done) {
+    fn steer(&self, blocks: &[Value], _message: Option<u64>, _now: bool, reply: Done) {
         let turn = self.turn.lock().unwrap().clone();
         let (true, Some(turn)) = (self.done.lock().unwrap().is_some(), turn) else {
             return reply(Err("no turn running".into()));

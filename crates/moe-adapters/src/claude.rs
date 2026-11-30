@@ -1,6 +1,6 @@
 //! Claude Code through its stream-json protocol (what Claude Desktop and the Agent SDK use).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -15,17 +15,28 @@ struct Turn {
     cancelled: bool,
     /// Steers written but not yet echoed (`--replay-user-messages`): one still pending at
     /// `result` reached the CLI after the turn ended and runs as a turn of its own.
-    steers: HashSet<String>,
+    steers: HashMap<String, Steer>,
+    changes: HashMap<String, (String, bool, Done)>,
+    result: Option<Value>,
+}
+
+struct Steer {
+    message: Option<u64>,
+    blocks: Vec<Value>,
 }
 
 impl Turn {
-    /// At `result`: whether the prompt waits for a late steer's own turn. A cancelled one
-    /// never does: Stop drops the CLI's queued steers (`cancel_queued`), so no turn would come.
-    fn waits_for_steer(&mut self) -> bool {
-        if self.cancelled {
-            self.steers.clear();
+    /// A late steer can start its own turn. If it is withdrawn instead, finish the
+    /// original prompt with the result we already received.
+    fn finish(&mut self) -> bool {
+        if !self.steers.is_empty() || self.result.is_none() {
+            return false;
         }
-        !self.steers.is_empty()
+        let result = self.result.take().unwrap();
+        self.done.take().is_some_and(|done| {
+            done(Ok(result));
+            true
+        })
     }
 }
 
@@ -39,7 +50,7 @@ pub struct Claude {
 
 /// What Claude Desktop asks the engine for: the plugin band above the prompt.
 fn ui_target() -> Value {
-    json!({"component": "AbovePrompt", "instance_id": "moe-above", "surface": "desktop", "props": {}})
+    json!({"component": "AbovePrompt", "instance_id": "moe-above", "surface": "desktop", "props": {"maxRows": 12}})
 }
 
 /// Asks Claude Code's plugin engine to draw the band (answered as a control_response).
@@ -82,8 +93,8 @@ fn content(blocks: &[Value]) -> Vec<Value> {
 
 /// A user message that joins the running turn: Claude Desktop's steer, a plain `stream-json`
 /// user message with `priority: "next"` (no `control_request` exists for it).
-fn steer_line(uuid: &str, blocks: &[Value]) -> Value {
-    json!({"type": "user", "uuid": uuid, "priority": "next", "parent_tool_use_id": null, "message": {"role": "user", "content": content(blocks)}})
+fn steer_line(uuid: &str, blocks: &[Value], now: bool) -> Value {
+    json!({"type": "user", "uuid": uuid, "priority": if now { "now" } else { "next" }, "parent_tool_use_id": null, "message": {"role": "user", "content": content(blocks)}})
 }
 
 fn next_id() -> u64 {
@@ -92,10 +103,14 @@ fn next_id() -> u64 {
 }
 
 fn write_line(w: &Mutex<ChildStdin>, v: &Value) {
-    let mut w = w.lock().unwrap();
-    if let Err(e) = writeln!(w, "{v}").and_then(|()| w.flush()) {
+    if let Err(e) = try_write_line(w, v) {
         tracing::warn!(error = %e, "write to claude failed");
     }
+}
+
+fn try_write_line(w: &Mutex<ChildStdin>, v: &Value) -> std::io::Result<()> {
+    let mut w = w.lock().unwrap();
+    writeln!(w, "{v}").and_then(|()| w.flush())
 }
 
 impl Claude {
@@ -148,11 +163,11 @@ impl Claude {
         tracing::info!(bin = %bin.display(), cwd = %cwd.display(), mcp = servers.len(), "claude started");
         let stdin = child.stdin.take().ok_or(AdapterError::Backend("claude has no stdin".into()))?;
         let stdout = child.stdout.take().ok_or(AdapterError::Backend("claude has no stdout".into()))?;
-        let me = Arc::new(Claude { mode: Mutex::new(choice.permission_mode.clone()), model: Mutex::new(choice.model.clone()), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false, steers: HashSet::new() })) });
+        let me = Arc::new(Claude { mode: Mutex::new(choice.permission_mode.clone()), model: Mutex::new(choice.model.clone()), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false, steers: HashMap::new(), changes: HashMap::new(), result: None })) });
 
         let weak = Arc::downgrade(&me);
         let turn_end = me.turn.clone();
-        let mut st = Translate { acp, sid, always: Arc::new(Mutex::new(HashSet::new())), streamed_text: false, streamed_thinking: false };
+        let mut st = Translate { acp, sid, always: Arc::new(Mutex::new(HashSet::new())), streamed_text: false, streamed_thinking: false, subagents: HashMap::new(), last_ctx_used: 0, cache_ttl_secs: None };
         crate::read_lines(
             stdout,
             move |v| {
@@ -200,19 +215,32 @@ impl Backend for Claude {
         write_line(&self.stdin, &json!({"type": "user", "message": {"role": "user", "content": content(blocks)}}));
     }
 
-    fn steer(&self, blocks: &[Value], reply: Done) {
+    fn steer(&self, blocks: &[Value], message: Option<u64>, now: bool, reply: Done) {
         let mut t = self.turn.lock().unwrap();
-        if t.done.is_none() {
-            drop(t);
+        if t.done.is_none() || t.cancelled {
             return reply(Err("no turn running".into()));
         }
         let uuid = uuid4();
         tracing::info!(%uuid, "claude steer");
-        t.steers.insert(uuid.clone());
-        // Written under the turn lock so `result` can't slip between the check and the write.
-        write_line(&self.stdin, &steer_line(&uuid, blocks));
-        drop(t);
-        reply(Ok(json!({"uuid": uuid})));
+        match try_write_line(&self.stdin, &steer_line(&uuid, blocks, now)) {
+            Ok(()) => {
+                t.steers.insert(uuid.clone(), Steer { message, blocks: blocks.to_vec() });
+                reply(Ok(json!({"uuid": uuid, "pending": message.is_some()})));
+            }
+            Err(e) => reply(Err(e.to_string())),
+        }
+    }
+
+    fn change_steer(&self, message: u64, now: bool, reply: Done) {
+        let mut t = self.turn.lock().unwrap();
+        let Some(uuid) = t.steers.iter().find(|(_, s)| s.message == Some(message)).map(|(u, _)| u.clone()) else {
+            return reply(Ok(json!({"applied": false})));
+        };
+        let rid = format!("moe-steer-change-{}", next_id());
+        match try_write_line(&self.stdin, &json!({"type": "control_request", "request_id": rid, "request": {"subtype": "cancel_async_message", "message_uuid": uuid}})) {
+            Ok(()) => { t.changes.insert(rid, (uuid, now, reply)); }
+            Err(e) => reply(Err(e.to_string())),
+        }
     }
 
     fn models(&self) -> Value {
@@ -237,14 +265,19 @@ impl Backend for Claude {
     }
 
     fn cancel(&self) {
-        {
-            let mut t = self.turn.lock().unwrap();
-            t.cancelled = true;
-            t.steers.clear();
+        let mut t = self.turn.lock().unwrap();
+        t.cancelled = true;
+        t.steers.clear();
+        for (_, (_, _, reply)) in t.changes.drain() {
+            reply(Ok(json!({"applied": false})));
         }
         tracing::info!("interrupting claude");
-        // cancel_queued: unread steers go too, so no turn starts after the Stop (older CLIs ignore it).
-        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", std::process::id()), "request": {"subtype": "interrupt", "cancel_queued": true}}));
+        // cancel_queued: unread steers go too, so no turn starts after Stop.
+        write_line(&self.stdin, &json!({"type": "control_request", "request_id": format!("moe-int-{}", next_id()), "request": {"subtype": "interrupt", "cancel_queued": true}}));
+        if let Some(result) = &mut t.result {
+            result["stopReason"] = json!("cancelled");
+        }
+        t.finish();
     }
 }
 
@@ -264,6 +297,30 @@ struct Translate {
     /// Thinking arrived as deltas for this message; otherwise it comes whole in the
     /// assistant message (e.g. --thinking-display highlights) and is sent from there.
     streamed_thinking: bool,
+    /// Tool calls each running subagent made, keyed by its parent call.
+    subagents: HashMap<String, u32>,
+    /// Context tokens of the most recent single API request (not cumulative across tool calls).
+    last_ctx_used: u64,
+    /// Prompt cache TTL observed in `message.usage.cache_creation` (3600 for 1h, 300 for 5m).
+    cache_ttl_secs: Option<u64>,
+}
+
+fn ctx_tokens(usage: &Value) -> u64 {
+    ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+        .iter()
+        .filter_map(|k| usage[k].as_u64())
+        .sum()
+}
+
+fn cache_ttl_secs(usage: &Value) -> Option<u64> {
+    let cc = usage.get("cache_creation")?;
+    if cc["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0 {
+        Some(3600)
+    } else if cc["ephemeral_5m_input_tokens"].as_u64().unwrap_or(0) > 0 {
+        Some(300)
+    } else {
+        None
+    }
 }
 
 /// `model` from ~/.claude/settings.json, if set.
@@ -419,12 +476,50 @@ pub(crate) fn result_content(c: &Value) -> Vec<Value> {
     }
 }
 
+/// A subagent's message (one with `parent_tool_use_id`) stays out of the main conversation, as in
+/// Claude Desktop: `None` for the main agent's own messages, otherwise only the updates that count
+/// the subagent's tool calls on its parent Agent row ("Read · 4").
+fn subagent_updates(counts: &mut HashMap<String, u32>, v: &Value) -> Option<Vec<Value>> {
+    let parent = v["parent_tool_use_id"].as_str()?;
+    if !matches!(v["type"].as_str(), Some("assistant" | "user" | "stream_event")) {
+        return None;
+    }
+    let mut out = vec![];
+    for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| v["type"] == "assistant" && b["type"] == "tool_use") {
+        let name = b["name"].as_str().unwrap_or_default();
+        let latest = mcp_parts(name).map_or_else(|| name.to_string(), |(server, tool)| crate::mcp_label(server, tool, None));
+        let n = counts.entry(parent.to_string()).or_default();
+        *n += 1;
+        out.push(json!({"sessionUpdate": "tool_call_update", "toolCallId": parent, "_meta": {"moe": {"subagent": {"latest": latest, "count": *n}}}}));
+    }
+    Some(out)
+}
+
 impl Translate {
     fn up(&self, u: Value) {
         self.acp.update(&self.sid, u);
     }
 
+    fn record_usage(&mut self, usage: &Value) {
+        let n = ctx_tokens(usage);
+        if n > 0 {
+            self.last_ctx_used = n;
+        }
+        if let Some(ttl) = cache_ttl_secs(usage)
+            && self.cache_ttl_secs != Some(ttl)
+        {
+            self.cache_ttl_secs = Some(ttl);
+            self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"cacheTtlSecs": ttl}}}));
+        }
+    }
+
     fn on(&mut self, me: &Arc<Claude>, v: &Value) {
+        if let Some(ups) = subagent_updates(&mut self.subagents, v) {
+            for u in ups {
+                self.up(u);
+            }
+            return;
+        }
         match v["type"].as_str().unwrap_or_default() {
             "system" if v["subtype"] == "init" => {
                 let cmds: Vec<Value> = v["slash_commands"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(|c| json!({"name": c, "description": ""})).collect()).unwrap_or_default();
@@ -440,8 +535,12 @@ impl Translate {
             }
             "system" if v["subtype"] == "compact_boundary" => {
                 let m = &v["compact_metadata"];
-                tracing::info!(trigger = %m["trigger"], pre = %m["pre_tokens"], "claude compacted the conversation");
-                self.up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": m["pre_tokens"]}));
+                self.last_ctx_used = 0;
+                tracing::info!(trigger = %m["trigger"], pre = %m["pre_tokens"], post = %m["post_tokens"], "claude compacted the conversation");
+                self.up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": m["pre_tokens"], "postTokens": m["post_tokens"]}));
+            }
+            "rate_limit_event" if v["rate_limit_info"].is_object() => {
+                self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"rateLimit": v["rate_limit_info"]}}}));
             }
             "stream_event" => {
                 let e = &v["event"];
@@ -449,19 +548,25 @@ impl Translate {
                     (Some("message_start"), _) => {
                         self.streamed_text = false;
                         self.streamed_thinking = false;
+                        self.record_usage(&e["message"]["usage"]);
                     }
                     (Some("content_block_delta"), Some("text_delta")) => {
-                        self.streamed_text = true;
-                        self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": e["delta"]["text"]}}));
+                        if let Some(t) = e["delta"]["text"].as_str().filter(|t| !t.is_empty()) {
+                            self.streamed_text = true;
+                            self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}));
+                        }
                     }
                     (Some("content_block_delta"), Some("thinking_delta")) => {
-                        self.streamed_thinking = true;
-                        self.up(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": e["delta"]["thinking"]}}));
+                        if let Some(t) = e["delta"]["thinking"].as_str().filter(|t| !t.is_empty()) {
+                            self.streamed_thinking = true;
+                            self.up(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}));
+                        }
                     }
                     _ => {}
                 }
             }
             "assistant" => {
+                self.record_usage(&v["message"]["usage"]);
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
                     match b["type"].as_str() {
                         Some("text") if !self.streamed_text => self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": b["text"]}})),
@@ -483,10 +588,15 @@ impl Translate {
                 }
             }
             "user" => {
-                if let Some(u) = v["uuid"].as_str()
-                    && me.turn.lock().unwrap().steers.remove(u)
-                {
-                    tracing::info!(uuid = u, "claude took the steer in");
+                if let Some(u) = v["uuid"].as_str() {
+                    let mut t = me.turn.lock().unwrap();
+                    if let Some(steer) = t.steers.remove(u) {
+                        t.result = None; // A late steer started another turn; wait for its result.
+                        tracing::info!(uuid = u, "claude took the steer in");
+                        if let Some(message) = steer.message {
+                            self.up(json!({"sessionUpdate": "_moe_steer_taken", "messageId": message}));
+                        }
+                    }
                 }
                 for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
                     let failed = b["is_error"].as_bool().unwrap_or(false);
@@ -503,7 +613,9 @@ impl Translate {
                 }
             }
             "result" => {
-                let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| v["usage"][k].as_u64()).sum::<u64>();
+                // `result.usage` sums every API call in the turn (many tool calls can exceed the
+                // context window!). Use the last single-request usage when available.
+                let used = if self.last_ctx_used > 0 { self.last_ctx_used } else { ctx_tokens(&v["usage"]) };
                 let size = v["modelUsage"].as_object().and_then(|m| m.values().find_map(|x| x["contextWindow"].as_u64())).unwrap_or(200_000);
                 let mut u = json!({"sessionUpdate": "usage_update", "used": used, "size": size});
                 if let Some(c) = v["total_cost_usd"].as_f64() {
@@ -522,14 +634,13 @@ impl Translate {
                 };
                 tracing::info!(subtype = %v["subtype"], stop, cost = %v["total_cost_usd"], "claude turn ended");
                 if v["is_error"] == true && stop == "end_turn" && let Some(msg) = v["result"].as_str() {
-                    self.up(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n**Error:** {msg}")}}));
+                    self.up(json!({"sessionUpdate": "error", "message": msg}));
                 }
-                if t.waits_for_steer() {
+                t.result = Some(json!({"stopReason": stop, "usage": {"inputTokens": input, "outputTokens": output, "totalTokens": input + output}}));
+                if !t.steers.is_empty() {
                     // The CLI runs the late steer next; the prompt ends with that turn.
                     tracing::info!(pending = t.steers.len(), "turn ended before a steer was read; waiting for its turn");
-                } else if let Some(done) = t.done.take() {
-                    done(Ok(json!({"stopReason": stop, "usage": {"inputTokens": input, "outputTokens": output, "totalTokens": input + output}})));
-                } else {
+                } else if !t.finish() {
                     // No prompt of Moe's: the end of work a background task woke.
                     self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"awake": false, "at": now_ms()}}}));
                 }
@@ -550,6 +661,27 @@ impl Translate {
             "control_response" => {
                 let r = &v["response"];
                 let rid = r["request_id"].as_str().unwrap_or_default();
+                if rid.starts_with("moe-steer-change-") {
+                    let mut t = me.turn.lock().unwrap();
+                    let Some((uuid, now, reply)) = t.changes.remove(rid) else { return };
+                    if r["subtype"] != "success" {
+                        return reply(Err(r["error"].as_str().unwrap_or("Claude refused the queue change").into()));
+                    }
+                    let steer = if r["response"]["cancelled"] == true { t.steers.remove(&uuid) } else { None };
+                    let Some(steer) = steer else { return reply(Ok(json!({"applied": false}))) };
+                    if now {
+                        let uuid = uuid4();
+                        if let Err(e) = try_write_line(&me.stdin, &steer_line(&uuid, &steer.blocks, true)) {
+                            reply(Ok(json!({"applied": true, "resendFailed": e.to_string()})));
+                            t.finish();
+                            return;
+                        }
+                        t.steers.insert(uuid, steer);
+                    }
+                    reply(Ok(json!({"applied": true})));
+                    t.finish();
+                    return;
+                }
                 if rid.starts_with("moe-st-mcp") && r["subtype"] == "success" {
                     // Names and state only: configs carry secrets (headers, tokens).
                     let list: Vec<Value> = r["response"]["mcpServers"]
@@ -565,6 +697,12 @@ impl Translate {
                 if rid.starts_with("moe-st-ctx") && r["subtype"] == "success" {
                     let c = &r["response"];
                     let cats: Vec<Value> = c["categories"].as_array().into_iter().flatten().map(|x| json!({"name": x["name"], "tokens": x["tokens"], "kind": x["kind"]})).collect();
+                    if let (Some(total), Some(max)) = (c["totalTokens"].as_u64(), c["maxTokens"].as_u64())
+                        && max > 0
+                    {
+                        self.last_ctx_used = total;
+                        self.up(json!({"sessionUpdate": "usage_update", "used": total, "size": max}));
+                    }
                     self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"context": {"total": c["totalTokens"], "max": c["maxTokens"], "categories": cats}}}}));
                     return;
                 }
@@ -656,7 +794,7 @@ mod tests {
 
     #[test]
     fn steer_is_a_next_priority_user_message() {
-        let l = steer_line("u-1", &[json!({"type": "text", "text": "also this"}), json!({"type": "image", "mimeType": "image/png", "data": "AA=="})]);
+        let l = steer_line("u-1", &[json!({"type": "text", "text": "also this"}), json!({"type": "image", "mimeType": "image/png", "data": "AA=="})], false);
         assert_eq!(
             l,
             json!({"type": "user", "uuid": "u-1", "priority": "next", "parent_tool_use_id": null, "message": {"role": "user", "content": [
@@ -664,18 +802,27 @@ mod tests {
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
             ]}})
         );
+        assert_eq!(steer_line("u-2", &[], true)["priority"], "now");
         let u = uuid4();
         assert_eq!((u.len(), u.as_bytes()[14], u.split('-').count()), (36, b'4', 5));
         assert_ne!(u, uuid4());
     }
 
     #[test]
-    fn a_cancelled_turn_does_not_wait_for_steers() {
-        let mut t = Turn { done: None, cancelled: false, steers: HashSet::from(["u-1".to_string()]) };
-        assert!(t.waits_for_steer(), "a late steer runs as the next turn");
-        t.cancelled = true;
-        assert!(!t.waits_for_steer());
-        assert!(t.steers.is_empty());
+    fn withdrawing_the_last_late_steer_releases_the_saved_result() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut t = Turn {
+            done: Some(Box::new(move |r| tx.send(r).unwrap())),
+            cancelled: false,
+            steers: HashMap::from([("u-1".into(), Steer { message: Some(1), blocks: vec![] })]),
+            changes: HashMap::new(),
+            result: Some(json!({"stopReason": "end_turn"})),
+        };
+        assert!(!t.finish(), "a late steer can start another turn");
+        t.steers.remove("u-1");
+        assert!(t.finish(), "when withdrawn, the original turn can finish");
+        assert_eq!(rx.recv().unwrap().unwrap()["stopReason"], "end_turn");
+        assert!(!t.finish());
     }
 
     #[test]
@@ -713,6 +860,27 @@ mod tests {
         assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-pack: Fetch an order"), Some("acme-pack")));
         let plain = tool_call(&json!({}), &json!({"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/a"}}));
         assert_eq!((plain["title"].as_str(), plain.get("_meta")), (Some("Read /a"), None));
+    }
+
+    #[test]
+    fn subagent_messages_only_count_on_the_parent() {
+        let mut counts = HashMap::new();
+        let main = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "hi"}]}});
+        assert_eq!(subagent_updates(&mut counts, &main), None, "the main agent's messages go through");
+        let text = json!({"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [{"type": "text", "text": "subagent thinking out loud"}]}});
+        assert_eq!(subagent_updates(&mut counts, &text), Some(vec![]), "no agent_message_chunk for subagent text");
+        let delta = json!({"type": "stream_event", "parent_tool_use_id": "agent-1", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}}});
+        assert_eq!(subagent_updates(&mut counts, &delta), Some(vec![]));
+        let result = json!({"type": "user", "parent_tool_use_id": "agent-1", "message": {"content": [{"type": "tool_result", "tool_use_id": "s1", "content": "ok"}]}});
+        assert_eq!(subagent_updates(&mut counts, &result), Some(vec![]));
+        let tools = json!({"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
+            {"type": "tool_use", "id": "s1", "name": "Read", "input": {}},
+            {"type": "tool_use", "id": "s2", "name": "mcp__backboard__list_tasks", "input": {}},
+        ]}});
+        let ups = subagent_updates(&mut counts, &tools).unwrap();
+        assert_eq!(ups.len(), 2);
+        assert!(ups.iter().all(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "agent-1"), "no tool_call rows of its own");
+        assert_eq!((ups[1]["_meta"]["moe"]["subagent"]["latest"].as_str(), ups[1]["_meta"]["moe"]["subagent"]["count"].as_u64()), (Some("backboard: list tasks"), Some(2)));
     }
 
     #[test]
