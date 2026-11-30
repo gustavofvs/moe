@@ -16,6 +16,27 @@ fn keeps_lease(role: &str, lane: &str, holder: Option<&str>, key: &str) -> bool 
     }
 }
 
+/// Whether a worker or reviewer's agent process (holder + moe acp + claude/codex + MCPs)
+/// should be shut down now to save memory/CPU while keeping the session resumable.
+pub(crate) fn should_stop_finished_agent(
+    role: &str,
+    card_lane: Option<&str>,
+    running: bool,
+    connecting: bool,
+    tasks_running: bool,
+    awake: bool,
+    has_queued: bool,
+) -> bool {
+    if running || connecting || tasks_running || awake || has_queued {
+        return false;
+    }
+    match role {
+        "worker" => card_lane != Some("building"),
+        "reviewer" => card_lane != Some("validating"),
+        _ => false,
+    }
+}
+
 impl Moe {
     /// Every minute: renew leases of workers that are active, expire silent ones, and stop
     /// agents idle past `AGENT_TTL` (the next message reconnects and resumes them).
@@ -56,6 +77,7 @@ impl Moe {
                 s.acp_id = None;
             }
         }
+        self.stop_finished_agents(None, cx);
         if any_scheduled {
             cx.notify();
         }
@@ -90,6 +112,31 @@ impl Moe {
         }
     }
 
+    /// Stops the agent process of any idle worker/reviewer whose card has moved past its work
+    /// lane (keeping the session, transcript and resume token intact so future messages resume it).
+    pub fn stop_finished_agents(&mut self, card_id: Option<i64>, cx: &mut Context<Self>) {
+        let mut stopped = false;
+        for s in &mut self.sessions {
+            if s.client.is_none() || !matches!(s.role.as_str(), "worker" | "reviewer") {
+                continue;
+            }
+            if card_id.is_some() && s.card_id != card_id {
+                continue;
+            }
+            let lane = s.card_id.and_then(|cid| store::with("card", |db| db.card(cid))).map(|c| c.lane);
+            if should_stop_finished_agent(&s.role, lane.as_deref(), s.running, s.connecting, s.t.tasks_running(), s.t.awake.is_some(), !s.queued.is_empty()) {
+                tracing::info!(sid = s.id, key = %s.key, role = %s.role, card = ?s.card_id, lane = ?lane, "stopping finished worker/reviewer agent process");
+                crate::app::stop_agent(s);
+                s.client = None;
+                s.acp_id = None;
+                stopped = true;
+            }
+        }
+        if stopped {
+            cx.notify();
+        }
+    }
+
     /// A worker whose card waits in `needs_you` starts a new turn: the card goes back to
     /// `building` (and the coordinator hears it through `move_card`).
     pub fn worker_resumed(&mut self, sid: u64, cx: &mut Context<Self>) {
@@ -113,5 +160,29 @@ mod tests {
         assert!(keeps_lease("reviewer", "validating", Some("k"), "r"));
         assert!(!keeps_lease("reviewer", "building", Some("k"), "r"));
         assert!(!keeps_lease("coordinator", "validating", None, "c"));
+    }
+
+    #[test]
+    fn finished_worker_and_reviewer_stop_rule() {
+        // Worker stops once its card leaves building and nothing is active.
+        assert!(!should_stop_finished_agent("worker", Some("building"), false, false, false, false, false));
+        for lane in ["validating", "ready", "needs_you", "done", "archived"] {
+            assert!(should_stop_finished_agent("worker", Some(lane), false, false, false, false, false), "worker should stop in {lane}");
+        }
+        assert!(should_stop_finished_agent("worker", None, false, false, false, false, false));
+        // Still running, connecting, background tasks (#16), awake, or queued messages keep it alive.
+        assert!(!should_stop_finished_agent("worker", Some("validating"), true, false, false, false, false));
+        assert!(!should_stop_finished_agent("worker", Some("validating"), false, true, false, false, false));
+        assert!(!should_stop_finished_agent("worker", Some("validating"), false, false, true, false, false));
+        assert!(!should_stop_finished_agent("worker", Some("validating"), false, false, false, true, false));
+        assert!(!should_stop_finished_agent("worker", Some("validating"), false, false, false, false, true));
+        // Reviewer stays alive only while card is in validating.
+        assert!(!should_stop_finished_agent("reviewer", Some("validating"), false, false, false, false, false));
+        assert!(should_stop_finished_agent("reviewer", Some("ready"), false, false, false, false, false));
+        assert!(should_stop_finished_agent("reviewer", Some("building"), false, false, false, false, false));
+        assert!(should_stop_finished_agent("reviewer", Some("done"), false, false, false, false, false));
+        // Coordinator and chat sessions are never stopped by this rule.
+        assert!(!should_stop_finished_agent("coordinator", Some("done"), false, false, false, false, false));
+        assert!(!should_stop_finished_agent("chat", None, false, false, false, false, false));
     }
 }

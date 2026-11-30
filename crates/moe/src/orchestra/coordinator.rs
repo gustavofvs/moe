@@ -132,8 +132,9 @@ impl Moe {
             "coordinator" => self.flush_coordinator(sid, cx),
             // A reviewer is done once its card left validating: stop and archive it.
             "reviewer" => {
-                let gone = s.card_id.and_then(|c| store::with("card", |db| db.card(c))).is_none_or(|c| c.lane != "validating");
-                if gone && let Some(s) = self.session_mut(sid) {
+                let card_lane = s.card_id.and_then(|c| store::with("card", |db| db.card(c))).map(|c| c.lane);
+                let stop = super::leases::should_stop_finished_agent("reviewer", card_lane.as_deref(), s.running, s.connecting, s.t.tasks_running(), s.t.awake.is_some(), !s.queued.is_empty());
+                if stop && let Some(s) = self.session_mut(sid) {
                     crate::app::stop_agent(s);
                     s.client = None;
                     s.acp_id = None;
@@ -149,6 +150,7 @@ impl Moe {
                     store::with("spent", |db| db.add_spent(c.id, tokens as i64 - c.spent_tokens));
                 }
                 self.notify_coordinator(&PathBuf::from(&c.project), format!("worker of card #{} \"{}\" ended a turn (card in {}): {}", c.id, c.title, c.lane, short(last, 500)), false, cx);
+                self.stop_finished_agents(Some(c.id), cx);
                 self.board_changed(cx);
             }
             _ => {}

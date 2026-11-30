@@ -48,6 +48,7 @@ impl Moe {
             self.send_system(wid, format!("[moe] Your card came back from validation. Fix this, then move it to validating again (epoch {}):\n{}", card.lease_epoch, short(n, 3000)), "note", cx);
         }
         if before.lane != card.lane {
+            self.stop_finished_agents(Some(id), cx);
             let mut text = format!("card #{id} \"{}\" moved {} → {}", card.title, before.lane, card.lane);
             if let Some(n) = note {
                 text.push_str(&format!(": {}", short(n, 600)));
