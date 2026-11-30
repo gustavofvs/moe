@@ -144,6 +144,8 @@ pub struct Moe {
     pub board_version: u64,
     /// Cached board cards by id (refreshed on startup and board changes) for `#<id>` hover previews.
     pub cards_by_id: Arc<HashMap<i64, moe_db::Card>>,
+    /// Per card, rebuilt with the cache: (sent back to building, a reviewer is open). Feeds the sidebar badges.
+    pub card_flags: Arc<HashMap<i64, (bool, bool)>>,
     /// Claude plan rate limits (5h session, 7d weekly) from `/api/oauth/usage` and `rate_limit_event`.
     pub claude_limits: Option<crate::limits::PlanLimits>,
     limits_fetched: Option<Instant>,
@@ -292,6 +294,7 @@ impl Moe {
             board: None,
             board_version: 0,
             cards_by_id: Arc::new(load_cards_map()),
+            card_flags: Arc::default(),
             claude_limits: None,
             limits_fetched: None,
             limits_in_flight: false,

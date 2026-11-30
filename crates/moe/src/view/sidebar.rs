@@ -135,8 +135,8 @@ impl Moe {
     fn card_badge(&self, s: &Session, p: &Pal) -> Option<AnyElement> {
         use super::card_badge::{Badge, badge_kind};
         let card = self.cards_by_id.get(&leading_card_id(s)?)?;
-        let reviewing = self.sessions.iter().any(|r| r.role == "reviewer" && r.card_id == Some(card.id) && !r.archived);
-        let kind = badge_kind(&s.role, &card.lane, card.note.as_deref(), self.integrating == Some(card.id), reviewing)?;
+        let (back, reviewing) = self.card_flags.get(&card.id).copied().unwrap_or_default();
+        let kind = badge_kind(&s.role, &card.lane, back, self.integrating == Some(card.id), reviewing)?;
         let lane = |l: &str| (self.i18n.t(&format!("lane-{l}")), crate::board_view::lane_accent(l, p));
         let (ic, (label, color)) = match kind {
             Badge::Building => (ph!("wrench"), lane("building")),
