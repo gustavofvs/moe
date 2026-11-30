@@ -512,3 +512,15 @@ tray-detached = { $n ->
 tray-quit-app = Quit Moe only (agents keep running)
 
 suggest-example = Explain this project's architecture
+
+set-rules = Rules
+set-rules-file = File
+set-rules-hint = CLAUDE.md and AGENTS.md, as plain text: global (~/.claude, ~/.codex) and per project.
+set-rules-global = Global
+set-rules-exists = · exists
+set-rules-new = · does not exist yet (created on save)
+set-rules-save = Save
+set-rules-discard = Discard
+set-rules-reload = Reload
+set-rules-overwrite = Overwrite
+set-rules-conflict = This file changed on disk since you opened it.

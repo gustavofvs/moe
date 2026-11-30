@@ -512,3 +512,15 @@ tray-detached = { $n ->
 tray-quit-app = Fechar só o app (os agentes continuam)
 
 suggest-example = Explique a arquitetura deste projeto
+
+set-rules = Regras
+set-rules-file = Arquivo
+set-rules-hint = CLAUDE.md e AGENTS.md em texto puro: globais (~/.claude, ~/.codex) e por projeto.
+set-rules-global = Global
+set-rules-exists = · existe
+set-rules-new = · ainda não existe (criado ao salvar)
+set-rules-save = Salvar
+set-rules-discard = Descartar
+set-rules-reload = Recarregar
+set-rules-overwrite = Sobrescrever
+set-rules-conflict = Este arquivo mudou no disco desde que você o abriu.
