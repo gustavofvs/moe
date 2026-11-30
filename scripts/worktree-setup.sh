@@ -76,4 +76,18 @@ for fp in fp_dirs:
     for entry in os.scandir(fp):
         if is_unit(entry.name):
             shutil.rmtree(entry.path, ignore_errors=True)
+
+# Drop cloned incremental caches: disposable worktrees build with CARGO_INCREMENTAL=0
+# and otherwise rewrite GBs of incremental artifacts.
+for e in os.scandir(target):
+    if not e.is_dir(follow_symlinks=False):
+        continue
+    inc1 = os.path.join(e.path, "incremental")
+    if os.path.isdir(inc1):
+        shutil.rmtree(inc1, ignore_errors=True)
+    for sub in os.scandir(e.path):
+        if sub.is_dir(follow_symlinks=False):
+            inc2 = os.path.join(sub.path, "incremental")
+            if os.path.isdir(inc2):
+                shutil.rmtree(inc2, ignore_errors=True)
 PY
