@@ -36,7 +36,8 @@ impl PermRule {
 fn arg_key(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "Bash" => "command",
-        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "file_path",
+        "Read" | "Edit" | "MultiEdit" | "Write" => "file_path",
+        "NotebookEdit" => "notebook_path",
         "WebFetch" => "url",
         "WebSearch" => "query",
         "Grep" | "Glob" => "pattern",
@@ -324,5 +325,13 @@ mod tests {
         assert_eq!(v("rm -rf build", true), Some(Verdict::Deny));
         assert_eq!(v("ls", true), Some(Verdict::Allow));
         assert_eq!(v("ls", false), None);
+    }
+
+    #[test]
+    fn notebook_edit_uses_notebook_path() {
+        let input = serde_json::json!({"notebook_path": "/p/nb/demo.ipynb", "new_source": "x = 1"});
+        assert_eq!(main_argument("NotebookEdit", &input).as_deref(), Some("/p/nb/demo.ipynb"));
+        let rules = vec![rule(Verdict::Allow, "NotebookEdit", Some("nb/**"), Some("/p"))];
+        assert_eq!(decide(&rules, "/p", "/p", "NotebookEdit", main_argument("NotebookEdit", &input).as_deref()).map(|r| r.verdict), Some(Verdict::Allow));
     }
 }
