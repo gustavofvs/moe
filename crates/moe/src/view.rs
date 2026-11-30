@@ -1442,7 +1442,7 @@ impl Moe {
                         let Some(t) = own.iter().find(|t| t.id == tid) else { continue };
                         let dot = div().size(z(5.)).flex_none().rounded_full().bg(if r.running { p.acc } else if t.status == moe_core::ToolStatus::Failed { p.red } else { p.green });
                         let dot = if r.running {
-                            dot.with_animation(eid("subpulse", s.id ^ (tid.len() as u64)), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), |el, v| el.opacity(v)).into_any_element()
+                            dot.with_animation(eid("subpulse", { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (s.id, &tid).hash(&mut h); h.finish() }), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), |el, v| el.opacity(v)).into_any_element()
                         } else {
                             dot.into_any_element()
                         };
@@ -1455,7 +1455,7 @@ impl Moe {
                                 .gap(z(8.))
                                 .text_size(z(13.5))
                                 .text_color(p.muted)
-                                .child(icon(ph!("tree-structure"), 15., p.muted))
+                                .child(icon_slot(img(format!("agents/{}.svg", s.agent.code())).size(z(15.))))
                                 .child(div().flex_1().min_w_0().truncate().child(t.title.trim_start_matches("Agent: ").to_string()))
                                 .when_some(t.activity.as_ref().filter(|_| r.running), |d, (l, n)| d.child(div().flex_none().text_size(z(11.)).text_color(p.subtle).child(format!("{l} · {n}"))))
                                 .child(dot),
