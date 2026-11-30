@@ -31,7 +31,7 @@ use gpui_component::{Root, TitleBar, input};
 use moe_i18n::I18n;
 use tracing_subscriber::prelude::*;
 
-use app::*;
+use app::{OpenSettings, RestartMoe, Hide, HideOthers, ShowAll, Quit, NewSession, OpenFolder, AttachImage, Stop, CopyLast, GoBack, GoForward, OpenBoard, ToggleSidebar, ToggleInspector, ShowChanges, ShowTerminal, ShowBrowser, ShowSide, FocusComposer, ToggleLang, Minimize, Zoom, OpenLogs, OpenPluginsDir, Moe, ClearSelection, AskPick, AskUp, AskDown, AskEnter, AskSubmit};
 
 fn init_tracing(to_stderr: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_env("MOE_LOG").unwrap_or_else(|_| "info,gpui=warn,gpui_component=warn".into());

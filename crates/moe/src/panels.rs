@@ -1,6 +1,6 @@
 //! The session's tile layout, after Claude Desktop's side panes: the chat and the panes
 //! the user opens (Alterações, Navegador, Terminal, Conversa paralela, Tarefas) are tiles
-//! of one tree (crate::tiles), resized by dragging the splitters between them, remembered
+//! of one tree (`crate::tiles`), resized by dragging the splitters between them, remembered
 //! per session. With no pane chosen, the side area lists them, like Claude's.
 
 use std::cell::Cell;
@@ -105,7 +105,7 @@ struct SplitDrag {
     fraction: f32,
 }
 
-/// flex-grow with a weight (GPUI only has flex_grow() = 1).
+/// flex-grow with a weight (GPUI only has `flex_grow()` = 1).
 fn grow(mut d: gpui::Div, w: f32) -> gpui::Div {
     d.style().flex_grow = Some(w);
     d
@@ -720,7 +720,7 @@ impl Moe {
                 }
                 let (fg, bg, bold) = style.unwrap_or((p.text, None, false));
                 let t = std::mem::take(run);
-                line.child(div().text_color(fg).when_some(bg, |d, b| d.bg(b)).when(bold, |d| d.font_weight(FontWeight::BOLD)).child(t))
+                line.child(div().text_color(fg).when_some(bg, gpui::Styled::bg).when(bold, |d| d.font_weight(FontWeight::BOLD)).child(t))
             };
             for (c, cell) in row.iter().enumerate() {
                 let cursor = grid.cursor_visible && grid.cursor == (r as u16, c as u16);
@@ -762,7 +762,7 @@ impl Moe {
                     .text_color(if on { p.text } else { p.muted })
                     .when(on, |d| d.bg(p.fill))
                     .hover(|d| d.bg(p.hover))
-                    .child(div().truncate().when(dead, |d| d.line_through()).child(title))
+                    .child(div().truncate().when(dead, gpui::Styled::line_through).child(title))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.panels.term_tab.insert(sid, id);
                         window.focus(&this.panels.term_focus, cx);
@@ -775,7 +775,7 @@ impl Moe {
             .relative()
             .size_full()
             .overflow_hidden()
-            .child(gpui::canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full())
+            .child(gpui::canvas(move |b, _, _| cell.set(b), |_, (), _, _| {}).absolute().size_full())
             .p(z(12.))
             .bg(gpui::rgb(0x111111))
             .track_focus(&self.panels.term_focus)
@@ -810,12 +810,9 @@ impl Moe {
     /// A session's tab by id; none or "0" is the one on screen (Claude's primary tab).
     fn term_tab_for(&self, sid: u64, tab: Option<&str>) -> Option<&TermTab> {
         let tabs = self.panels.terms.get(&sid)?;
-        match tab.filter(|t| !t.is_empty() && *t != "0") {
-            Some(t) => tabs.iter().find(|x| x.id.to_string() == t),
-            None => {
-                let active = self.panels.term_tab.get(&sid);
-                tabs.iter().find(|t| Some(&t.id) == active).or(tabs.first())
-            }
+        if let Some(t) = tab.filter(|t| !t.is_empty() && *t != "0") { tabs.iter().find(|x| x.id.to_string() == t) } else {
+            let active = self.panels.term_tab.get(&sid);
+            tabs.iter().find(|t| Some(&t.id) == active).or(tabs.first())
         }
     }
 
@@ -824,8 +821,8 @@ impl Moe {
         self.term_tab_for(sid?, tab).map(|t| t.term.tail(50))
     }
 
-    /// The agent's Terminal tools (Claude Desktop's run_in_terminal, read_terminal,
-    /// open_terminal_tab, list_terminal_tabs, stop_terminal_tab).
+    /// The agent's Terminal tools (Claude Desktop's `run_in_terminal`, `read_terminal`,
+    /// `open_terminal_tab`, `list_terminal_tabs`, `stop_terminal_tab`).
     pub fn terminal_tool(&mut self, tool: &str, a: &serde_json::Value, from: Option<u64>, cx: &mut Context<Self>) -> Result<String, String> {
         use serde_json::json;
         let sid = from.ok_or("the Terminal tools work from inside a Moe session")?;
@@ -853,14 +850,11 @@ impl Moe {
                 let existing = tab.as_deref().filter(|_| tool == "run_in_terminal").map(|t| {
                     self.term_tab_for(sid, Some(t)).filter(|x| !x.term.exited()).map(|x| x.id).ok_or_else(|| format!("No running tab \"{t}\"; omit tab_id to open a new one."))
                 });
-                let id = match existing {
-                    Some(r) => r?,
-                    None => {
-                        let cwd = a["cwd"].as_str().map(std::path::PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
-                            .or_else(|| self.sessions.iter().find(|s| s.id == sid).map(|s| s.cwd.clone()))
-                            .unwrap_or_else(|| self.cwd.clone());
-                        self.open_term_tab(sid, &cwd, a["title"].as_str().map(str::to_string), true, 30, 110).map_err(|e| e.to_string())?
-                    }
+                let id = if let Some(r) = existing { r? } else {
+                    let cwd = a["cwd"].as_str().map(std::path::PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+                        .or_else(|| self.sessions.iter().find(|s| s.id == sid).map(|s| s.cwd.clone()))
+                        .unwrap_or_else(|| self.cwd.clone());
+                    self.open_term_tab(sid, &cwd, a["title"].as_str().map(str::to_string), true, 30, 110).map_err(|e| e.to_string())?
                 };
                 let t = self.panels.terms.get(&sid).and_then(|v| v.iter().find(|t| t.id == id)).expect("tab just found or opened");
                 if let Some(c) = command {
@@ -1092,7 +1086,7 @@ impl Moe {
             let out = std::process::Command::new("git").arg("-C").arg(&cwd).args(["diff", "HEAD", "--"]).arg(&f).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
             div().px(z(12.)).pb(z(12.)).text_size(z(12.)).child(TextView::markdown(SharedString::from(format!("chg-diff-{f}")), format!("```diff\n{out}\n```")).selectable(true))
         });
-        div().id("changes").size_full().overflow_y_scroll().child(list).when_some(diff, |d, x| d.child(x)).into_any_element()
+        div().id("changes").size_full().overflow_y_scroll().child(list).when_some(diff, gpui::ParentElement::child).into_any_element()
     }
 
     // ---- Tarefas em segundo plano -------------------------------------------------------
@@ -1279,32 +1273,29 @@ impl Moe {
         }
         self.panels.side_input.update(cx, |s, cx| s.set_value("", window, cx));
         let existing = self.panels.side.get(&main).copied().filter(|id| self.sessions.iter().any(|s| s.id == *id));
-        let id = match existing {
-            Some(id) => id,
-            None => {
-                let Some(m) = self.sessions.iter().find(|s| s.id == main) else { return };
-                let (agent, cwd, title, context) = (m.agent, m.cwd.clone(), m.display_title().to_string(), crate::app::transcript_markdown(m));
-                let id = self.create_session(agent, cwd, Some(main), cx);
-                if let Some(s) = self.session_mut(id) {
-                    // Claude's /btw: a quiet fork on a small model, no orchestrator, never
-                    // auto-approved, and nothing it says goes back to the main conversation.
-                    s.role = "side".into();
-                    s.title = format!("↳ {title}");
-                    s.level = moe_core::Level::Off;
-                    if agent == moe_acp::AgentKind::Claude {
-                        s.model = Some("haiku".into());
-                    }
-                    if matches!(s.perm_mode.as_str(), "auto" | "bypassPermissions") {
-                        s.perm_mode = "default".into();
-                    }
-                    s.preamble = Some(format!(
-                        "## The user forked this session from another session\n\nThe user forked this session at this point to ask something on the side; continue from here on whatever they ask. Nothing you say here is reported automatically to the original session this conversation was forked from. Do not change files or run anything with side effects unless the user here asks for it explicitly.\n\n--- the conversation so far ---\n{context}"
-                    ));
+        let id = if let Some(id) = existing { id } else {
+            let Some(m) = self.sessions.iter().find(|s| s.id == main) else { return };
+            let (agent, cwd, title, context) = (m.agent, m.cwd.clone(), m.display_title().to_string(), crate::app::transcript_markdown(m));
+            let id = self.create_session(agent, cwd, Some(main), cx);
+            if let Some(s) = self.session_mut(id) {
+                // Claude's /btw: a quiet fork on a small model, no orchestrator, never
+                // auto-approved, and nothing it says goes back to the main conversation.
+                s.role = "side".into();
+                s.title = format!("↳ {title}");
+                s.level = moe_core::Level::Off;
+                if agent == moe_acp::AgentKind::Claude {
+                    s.model = Some("haiku".into());
                 }
-                self.panels.side.insert(main, id);
-                tracing::info!(main, side = id, "side chat started");
-                id
+                if matches!(s.perm_mode.as_str(), "auto" | "bypassPermissions") {
+                    s.perm_mode = "default".into();
+                }
+                s.preamble = Some(format!(
+                    "## The user forked this session from another session\n\nThe user forked this session at this point to ask something on the side; continue from here on whatever they ask. Nothing you say here is reported automatically to the original session this conversation was forked from. Do not change files or run anything with side effects unless the user here asks for it explicitly.\n\n--- the conversation so far ---\n{context}"
+                ));
             }
+            self.panels.side.insert(main, id);
+            tracing::info!(main, side = id, "side chat started");
+            id
         };
         if self.sessions.iter().any(|s| s.id == id && s.running) {
             return;

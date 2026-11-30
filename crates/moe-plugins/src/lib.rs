@@ -664,7 +664,7 @@ impl Host {
         std::mem::take(&mut self.shared.lock().unwrap().outbox)
     }
 
-    /// Plugin MCP servers as ACP \`McpServer\` entries.
+    /// Plugin MCP servers as ACP \``McpServer`\` entries.
     pub fn mcp_servers(&self) -> Vec<serde_json::Value> {
         self.shared
             .lock()

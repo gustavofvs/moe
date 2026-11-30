@@ -42,7 +42,7 @@ pub fn set_wip_limit(project: &Path, n: i64) {
     tracing::info!(project = %project.display(), n, "worker limit set");
     store::with("wip limit", |db| db.set_setting(&format!("wip:{}", project_key(project)), &n.to_string()));
 }
-/// A per-project orchestrator choice: "orch_agent", "orch_model", "worker_agent" or "worker_model".
+/// A per-project orchestrator choice: "`orch_agent`", "`orch_model`", "`worker_agent`" or "`worker_model`".
 pub fn project_pick(project: &Path, what: &str) -> Option<String> {
     store::with("project pick", |db| db.setting(&format!("{what}:{}", project_key(project)))).flatten().filter(|v| !v.is_empty())
 }
@@ -53,7 +53,7 @@ pub fn set_project_pick(project: &Path, what: &str, value: Option<&str>) {
     store::with("project pick", |db| db.set_setting(&format!("{what}:{}", project_key(project)), value.unwrap_or("")));
 }
 
-/// A global default role choice: "orch_agent", "orch_model", "worker_agent" or "worker_model".
+/// A global default role choice: "`orch_agent`", "`orch_model`", "`worker_agent`" or "`worker_model`".
 pub fn global_pick(what: &str) -> Option<String> {
     store::with("global pick", |db| db.setting(&format!("role:{what}"))).flatten().filter(|v| !v.is_empty())
 }
@@ -987,7 +987,7 @@ impl Moe {
                     store::with("heartbeat", |db| db.heartbeat(c.id, c.lease_epoch, LEASE));
                     store::with("spent", |db| db.add_spent(c.id, tokens as i64 - c.spent_tokens));
                 }
-                self.notify_coordinator(&PathBuf::from(&c.project), format!("worker of card #{} \"{}\" ended a turn (card in {}): {}", c.id, c.title, c.lane, short(&last, 500)), false, cx);
+                self.notify_coordinator(&PathBuf::from(&c.project), format!("worker of card #{} \"{}\" ended a turn (card in {}): {}", c.id, c.title, c.lane, short(last, 500)), false, cx);
                 self.board_changed(cx);
             }
             _ => {}

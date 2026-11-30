@@ -387,7 +387,7 @@ impl Render for SettingsWindow {
                     move |v, cx| {
                         crate::orchestra::set_global_pick("orch_agent", if v.is_empty() { None } else { Some(&v) });
                         crate::orchestra::set_global_pick("orch_model", None);
-                        oa_set.update(cx, |m, cx| m.board_changed(cx));
+                        oa_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
             ))
@@ -398,7 +398,7 @@ impl Render for SettingsWindow {
                     move |_| SharedString::from(crate::orchestra::global_pick("orch_model").unwrap_or_default()),
                     move |v, cx| {
                         crate::orchestra::set_global_pick("orch_model", if v.is_empty() { None } else { Some(&v) });
-                        om_set.update(cx, |m, cx| m.board_changed(cx));
+                        om_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
             ))
@@ -410,7 +410,7 @@ impl Render for SettingsWindow {
                     move |v, cx| {
                         crate::orchestra::set_global_pick("worker_agent", if v.is_empty() { None } else { Some(&v) });
                         crate::orchestra::set_global_pick("worker_model", None);
-                        wa_set.update(cx, |m, cx| m.board_changed(cx));
+                        wa_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
             ));
@@ -422,7 +422,7 @@ impl Render for SettingsWindow {
                     move |_| SharedString::from(crate::orchestra::global_pick("worker_model").unwrap_or_default()),
                     move |v, cx| {
                         crate::orchestra::set_global_pick("worker_model", if v.is_empty() { None } else { Some(&v) });
-                        wm_set.update(cx, |m, cx| m.board_changed(cx));
+                        wm_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
             ));

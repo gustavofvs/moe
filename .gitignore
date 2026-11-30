@@ -7,7 +7,7 @@
 /plugins/*/dist
 # Agent worktrees (Claude Code isolation)
 /.claude/worktrees/
-# A private plugin may live here: it is built when present and never tracked.
+# Private plugins named plugins/private-*: built by build-plugins.sh when present, never tracked.
 /plugins/private-*/
 /assets/plugins/private-*
 .DS_Store

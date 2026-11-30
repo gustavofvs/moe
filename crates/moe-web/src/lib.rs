@@ -1,4 +1,4 @@
-//! Embedded browser: a wry WebView (WKWebView on macOS) added as a child view of the host window.
+//! Embedded browser: a wry `WebView` (`WKWebView` on macOS) added as a child view of the host window.
 //! No GPUI here; the caller hands over a `raw_window_handle` window handle.
 
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Logical points. Origin is the TOP-LEFT of the window content area, y grows downward
-/// (the GPUI convention). wry flips to AppKit's bottom-left space itself.
+/// (the GPUI convention). wry flips to `AppKit`'s bottom-left space itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -40,7 +40,7 @@ pub struct Web {
 }
 
 impl Web {
-    /// Must be called on the main thread (WKWebView requirement).
+    /// Must be called on the main thread (`WKWebView` requirement).
     pub fn new(parent: &impl HasWindowHandle, bounds: Rect, url: &str) -> Result<Web> {
         let current = Arc::new(Mutex::new(None));
         let seen = current.clone();

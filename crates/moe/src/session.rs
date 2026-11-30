@@ -102,7 +102,7 @@ pub fn idle_compact_min_tokens() -> u64 {
 /// Mirrors Claude Code's `autoCompactEnabled` & `idleCompaction` checks (default true).
 pub fn idle_compaction_enabled() -> bool {
     let env_off = |k: &str| {
-        std::env::var(k).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        std::env::var(k).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     };
     if env_off("DISABLE_COMPACT") || env_off("DISABLE_AUTO_COMPACT") {
         return false;

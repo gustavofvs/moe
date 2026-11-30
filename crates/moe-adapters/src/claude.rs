@@ -53,7 +53,7 @@ fn ui_target() -> Value {
     json!({"component": "AbovePrompt", "instance_id": "moe-above", "surface": "desktop", "props": {"maxRows": 12}})
 }
 
-/// Asks Claude Code's plugin engine to draw the band (answered as a control_response).
+/// Asks Claude Code's plugin engine to draw the band (answered as a `control_response`).
 fn ask_ui(w: &Mutex<ChildStdin>) {
     let mut req = ui_target();
     req["subtype"] = json!("ui_render");
@@ -61,7 +61,7 @@ fn ask_ui(w: &Mutex<ChildStdin>) {
 }
 
 /// Asks Claude Code for its MCP servers' state and what fills the context window
-/// (Claude Desktop's mcp_status and get_context_usage); answered as control_responses.
+/// (Claude Desktop's `mcp_status` and `get_context_usage`); answered as `control_responses`.
 fn ask_status(w: &Mutex<ChildStdin>) {
     let n = next_id();
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-mcp-{n}"), "request": {"subtype": "mcp_status"}}));
@@ -590,7 +590,7 @@ impl Translate {
             "user" => {
                 // A plugin's message (a heads up's "Chat in main session") starts its own turn
                 // without a prompt of Moe's: show it, and show the turn as running.
-                if let Some(ups) = plugin_message(&v) {
+                if let Some(ups) = plugin_message(v) {
                     tracing::info!(plugin = %v["origin"]["name"], "claude runs a plugin's message");
                     ups.into_iter().for_each(|u| self.up(u));
                 }

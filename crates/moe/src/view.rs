@@ -21,7 +21,7 @@ use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use moe_core::{Artifact, ChartKind, ChartSpec, Decision, Diff, Img, Item, Next, Permission, Segment, Step, StepStatus, Tool, ToolStatus, one_line};
 
-use crate::app::*;
+use crate::app::{Moe, TranscriptView, decision_text, AskPick, AskUp, AskDown, AskEnter, AskSubmit, QueueAction, NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, GoBack, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, OpenBoard, Minimize, Zoom, GoForward, FocusComposer, ClearSelection};
 use crate::ph;
 use crate::session::{Session, ago};
 use crate::spinner::ispinner;
@@ -44,7 +44,7 @@ const CTX_KEY: usize = usize::MAX - 1;
 const MCP_KEY: usize = usize::MAX - 2;
 const MCP_MORE_KEY: usize = usize::MAX - 3;
 
-/// Cached list of installed external editors (avoids 4 stat() syscalls per render frame).
+/// Cached list of installed external editors (avoids 4 `stat()` syscalls per render frame).
 fn installed_editors() -> &'static [&'static str] {
     static EDITORS: OnceLock<Vec<&'static str>> = OnceLock::new();
     EDITORS.get_or_init(|| {
@@ -544,16 +544,16 @@ impl Moe {
                             .item(PopupMenuItem::submenu(tr[0].clone(), open_in))
                             .separator()
                             .item(PopupMenuItem::new(tr[1].clone()).on_click(move |_, window, cx| e1.update(cx, |m, cx| m.start_rename(window, cx))))
-                            .item(PopupMenuItem::new(tr[2].clone()).on_click(move |_, _, cx| e2.update(cx, |m, cx| m.fork(cx))))
+                            .item(PopupMenuItem::new(tr[2].clone()).on_click(move |_, _, cx| e2.update(cx, super::app::Moe::fork)))
                             .separator()
-                            .item(PopupMenuItem::new(tr[3].clone()).on_click(move |_, _, cx| e3.update(cx, |m, cx| m.share(cx))))
+                            .item(PopupMenuItem::new(tr[3].clone()).on_click(move |_, _, cx| e3.update(cx, super::app::Moe::share)))
                             .separator()
                             .item(PopupMenuItem::submenu(tr[4].clone(), view_sub))
                             .separator()
-                            .item(PopupMenuItem::new(tr[5].clone()).checked(awake).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.toggle_keep_awake(cx))))
+                            .item(PopupMenuItem::new(tr[5].clone()).checked(awake).on_click(move |_, _, cx| e4.update(cx, super::app::Moe::toggle_keep_awake)))
                             .separator()
-                            .item(PopupMenuItem::new(tr[7].clone()).on_click(move |_, _, cx| e5.update(cx, |m, cx| m.archive(cx))))
-                            .item(PopupMenuItem::new(tr[8].clone()).on_click(move |_, _, cx| e6.update(cx, |m, cx| m.delete_current(cx))))
+                            .item(PopupMenuItem::new(tr[7].clone()).on_click(move |_, _, cx| e5.update(cx, super::app::Moe::archive)))
+                            .item(PopupMenuItem::new(tr[8].clone()).on_click(move |_, _, cx| e6.update(cx, super::app::Moe::delete_current)))
                     }))
                 })
                 .into_any_element()
@@ -631,7 +631,7 @@ impl Moe {
         let status = if running { p.acc } else if s.failed { p.red } else if s.t.usage.turns > 0 { p.green } else { p.subtle };
         let indicator = div().size(z(5.)).flex_none().rounded_full().bg(status);
         let indicator = if running {
-            indicator.with_animation(eid("pulse", id), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), |el, v| el.opacity(v)).into_any_element()
+            indicator.with_animation(eid("pulse", id), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), gpui::Styled::opacity).into_any_element()
         } else {
             indicator.into_any_element()
         };
@@ -697,7 +697,7 @@ impl Moe {
                             });
                         }
                     };
-                    menu.item(PopupMenuItem::new(tr[0].clone()).on_click(act(|m, w, cx| m.start_rename(w, cx))))
+                    menu.item(PopupMenuItem::new(tr[0].clone()).on_click(act(super::app::Moe::start_rename)))
                         .item(PopupMenuItem::new(tr[1].clone()).on_click(act(|m, _, cx| m.fork(cx))))
                         .item(PopupMenuItem::new(tr[2].clone()).on_click(act(|m, _, cx| m.share(cx))))
                         .separator()
@@ -728,7 +728,7 @@ impl Moe {
                 div()
                     .id(eid("branch-new", key_n))
                     .invisible()
-                    .group_hover("branch", |st| st.visible())
+                    .group_hover("branch", gpui::Styled::visible)
                     .cursor_pointer()
                     .child(icon(ph!("plus"), IC_SM, p.muted))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -808,7 +808,7 @@ impl Moe {
                                 move |window, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(window, cx)
                             })
                             .invisible()
-                            .group_hover("proj", |st| st.visible())
+                            .group_hover("proj", gpui::Styled::visible)
                             .child(icon(ph!("columns"), IC_MD, p.muted))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -823,7 +823,7 @@ impl Moe {
                                 move |window, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(window, cx)
                             })
                             .invisible()
-                            .group_hover("proj", |st| st.visible())
+                            .group_hover("proj", gpui::Styled::visible)
                             .child(icon(ph!("plus"), IC_MD, p.muted))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -920,7 +920,7 @@ impl Moe {
                                         let (e, p) = (e1.clone(), p1.clone());
                                         m = m.item(PopupMenuItem::new(n.to_string()).checked(n == limit).on_click(move |_, _, cx| {
                                             crate::orchestra::set_wip_limit(&p, n);
-                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                            e.update(cx, super::app::Moe::board_changed);
                                         }));
                                     }
                                     m
@@ -932,7 +932,7 @@ impl Moe {
                                         let (e, p, b2) = (e6.clone(), p6.clone(), b.clone());
                                         m = m.item(PopupMenuItem::new(b.clone()).checked(base6.as_deref() == Some(b.as_str())).on_click(move |_, _, cx| {
                                             crate::orchestra::set_base_branch(&p, &b2);
-                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                            e.update(cx, super::app::Moe::board_changed);
                                         }));
                                     }
                                     m.max_h(z(420.)).scrollable(true)
@@ -945,7 +945,7 @@ impl Moe {
                                         m = m.item(PopupMenuItem::new(a.name()).checked(a == orch_agent).on_click(move |_, _, cx| {
                                             crate::orchestra::set_project_pick(&p, "orch_agent", Some(a.code()));
                                             crate::orchestra::set_project_pick(&p, "orch_model", None);
-                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                            e.update(cx, super::app::Moe::board_changed);
                                         }));
                                     }
                                     if !omodels7.is_empty() {
@@ -955,7 +955,7 @@ impl Moe {
                                             let on = om7.as_deref() == Some(md.id.as_str());
                                             m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
                                                 crate::orchestra::set_project_pick(&p, "orch_model", if on { None } else { Some(&id) });
-                                                e.update(cx, |m, cx| m.board_changed(cx));
+                                                e.update(cx, super::app::Moe::board_changed);
                                             }));
                                         }
                                     }
@@ -968,14 +968,14 @@ impl Moe {
                                     m = m.item(PopupMenuItem::new(def8.clone()).checked(worker_agent.is_none()).on_click(move |_, _, cx| {
                                         crate::orchestra::set_project_pick(&p, "worker_agent", None);
                                         crate::orchestra::set_project_pick(&p, "worker_model", None);
-                                        e.update(cx, |m, cx| m.board_changed(cx));
+                                        e.update(cx, super::app::Moe::board_changed);
                                     }));
                                     for a in AgentKind::ALL {
                                         let (e, p) = (e8.clone(), p8.clone());
                                         m = m.item(PopupMenuItem::new(a.name()).checked(worker_agent == Some(a)).on_click(move |_, _, cx| {
                                             crate::orchestra::set_project_pick(&p, "worker_agent", Some(a.code()));
                                             crate::orchestra::set_project_pick(&p, "worker_model", None);
-                                            e.update(cx, |m, cx| m.board_changed(cx));
+                                            e.update(cx, super::app::Moe::board_changed);
                                         }));
                                     }
                                     if !models8.is_empty() {
@@ -985,7 +985,7 @@ impl Moe {
                                             let on = wm8.as_deref() == Some(md.id.as_str());
                                             m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
                                                 crate::orchestra::set_project_pick(&p, "worker_model", if on { None } else { Some(&id) });
-                                                e.update(cx, |m, cx| m.board_changed(cx));
+                                                e.update(cx, super::app::Moe::board_changed);
                                             }));
                                         }
                                     }
@@ -1440,7 +1440,7 @@ impl Moe {
                         let Some(t) = own.iter().find(|t| t.id == tid) else { continue };
                         let dot = div().size(z(5.)).flex_none().rounded_full().bg(if r.running { p.acc } else if t.status == moe_core::ToolStatus::Failed { p.red } else { p.green });
                         let dot = if r.running {
-                            dot.with_animation(eid("subpulse", { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (s.id, &tid).hash(&mut h); h.finish() }), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), |el, v| el.opacity(v)).into_any_element()
+                            dot.with_animation(eid("subpulse", { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (s.id, &tid).hash(&mut h); h.finish() }), Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.4, 1.)), gpui::Styled::opacity).into_any_element()
                         } else {
                             dot.into_any_element()
                         };
@@ -1758,7 +1758,7 @@ impl Moe {
                             s.focus(window, cx);
                         });
                     }))
-                    .with_animation(eid("sug-in", n as u64), Animation::new(Duration::from_millis(300 + n as u64 * 70)).with_easing(ease_out_quint()), |el, v| el.opacity(v))
+                    .with_animation(eid("sug-in", n as u64), Animation::new(Duration::from_millis(300 + n as u64 * 70)).with_easing(ease_out_quint()), gpui::Styled::opacity)
             })))
             .into_any_element()
     }
@@ -2121,7 +2121,7 @@ impl Moe {
                     .child(
                         h_flex()
                             .invisible()
-                            .group_hover("umsg", |st| st.visible())
+                            .group_hover("umsg", gpui::Styled::visible)
                             .gap(z(2.))
                             .text_size(z(13.))
                             .text_color(p.subtle)
@@ -2512,7 +2512,7 @@ impl Moe {
             .flex_1()
             .min_w_0()
             .gap(z(8.))
-            .when(target.is_some(), |d| d.cursor_pointer())
+            .when(target.is_some(), gpui::Styled::cursor_pointer)
             .child(icon(c.icon, 15., tint))
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if c.failed { p.red } else { p.text }).child(headline_el))
             .when_some(c.title.clone(), |d, t| d.child(div().min_w_0().truncate().text_color(p.muted).child(t)))
@@ -3083,15 +3083,15 @@ impl Moe {
                 }
                 let gap = z(props["gap"].as_f64().unwrap_or(0.) as f32 * 6.);
                 let d = if row { h_flex().gap(gap) } else { v_flex().gap(gap) };
-                d.when(props["flexGrow"].as_f64().unwrap_or(0.) > 0., |d| d.flex_1())
-                    .when(props["alignItems"] == "center", |d| d.items_center())
+                d.when(props["flexGrow"].as_f64().unwrap_or(0.) > 0., gpui::Styled::flex_1)
+                    .when(props["alignItems"] == "center", gpui::Styled::items_center)
                     .children(kids(self, n, cx))
                     .into_any_element()
             }
             "Text" => {
                 // Shape styled runs together so even truncate-end stays one continuous line.
                 let truncate = props["wrap"] == "truncate-end";
-                return Some(div().min_w_0().w_full().when(truncate, |d| d.truncate()).child(ui_paragraph(&[node], p)).into_any_element());
+                return Some(div().min_w_0().w_full().when(truncate, gpui::Styled::truncate).child(ui_paragraph(&[node], p)).into_any_element());
             }
             "Button" if props["role"] == "dismiss" => {
                 *n += 1;
@@ -3191,7 +3191,7 @@ impl Moe {
                         }
                         d.child(row)
                     })
-                    .with_animation(SharedString::from(format!("band-{plugin}-{id}")), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, v| el.opacity(v))
+                    .with_animation(SharedString::from(format!("band-{plugin}-{id}")), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), gpui::Styled::opacity)
             }))
             .into_any_element()
     }
@@ -3224,15 +3224,15 @@ impl Moe {
                 .child(div().text_color(p.text).child(label)),
         ).dropdown_menu(move |menu, _, _| {
             let mut menu = menu.min_w(z(220.));
-            if !locked {
+            if locked {
+                menu = menu.label(agent.name()).separator();
+            } else {
                 menu = menu.label(agents_t.clone());
                 for a in moe_acp::AgentKind::ALL {
                     let e = entity.clone();
                     menu = menu.item(PopupMenuItem::new(a.name()).checked(a == agent).on_click(move |_, _, cx| e.update(cx, |m, cx| m.set_agent(a, cx))));
                 }
                 menu = menu.separator();
-            } else {
-                menu = menu.label(agent.name()).separator();
             }
             menu = menu.label(model_t.clone());
             for m in &models {
@@ -3378,7 +3378,7 @@ impl Moe {
                                 cx.notify();
                             })),
                     )
-                    .with_animation(eid("att", n as u64), Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()), |el, v| el.opacity(v)),
+                    .with_animation(eid("att", n as u64), Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()), gpui::Styled::opacity),
             );
         }
         // "/" lists commands: Moe's own first, then the agent's, filtered by what is typed.
@@ -3437,7 +3437,7 @@ impl Moe {
             .px(gutter)
             .pt(z(6.))
             .pb(z(10.))
-            .when_some(slash_list, |d, l| d.child(l))
+            .when_some(slash_list, gpui::ParentElement::child)
             .children(self.queue_band(&p, cx))
             .child(
                 v_flex()
@@ -3460,8 +3460,8 @@ impl Moe {
                         h_flex()
                             .w_full()
                             .min_w_0()
-                            .when(typed.contains('\n'), |d| d.items_end())
-                            .when(!typed.contains('\n'), |d| d.items_center())
+                            .when(typed.contains('\n'), gpui::Styled::items_end)
+                            .when(!typed.contains('\n'), gpui::Styled::items_center)
                             .gap(z(6.))
                             .px(z(8.))
                             .py(z(7.))
@@ -4153,7 +4153,7 @@ fn context_ring_img(pct: f32, p: &Pal) -> Arc<gpui::Image> {
             format!("#{:02x}{:02x}{:02x}", (c.r * 255.) as u8, (c.g * 255.) as u8, (c.b * 255.) as u8)
         };
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-opacity="0.22" stroke-width="2.4"/><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="{:.2} {:.2}" transform="rotate(-90 10 10)"/></svg>"##,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-opacity="0.22" stroke-width="2.4"/><circle cx="10" cy="10" r="7" fill="none" stroke="{}" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="{:.2} {:.2}" transform="rotate(-90 10 10)"/></svg>"#,
             hex(p.text),
             hex(color),
             len * f,
@@ -4448,12 +4448,9 @@ impl Render for Moe {
         };
         // The chat column is the session's main tile; panes open beside it (crate::tiles).
         let chat_col = v_flex().size_full().min_w_0().overflow_hidden().bg(p.content).child(chat).when(board.is_none(), |d| d.child(self.bands(&p, gutter, cx)).child(self.agent_band(&p, gutter, cx)).child(self.composer(&p, gutter, cx))).into_any_element();
-        let main_area = match (self.current, &board) {
-            (Some(sid), None) => div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(self.tiles_view(sid, chat_col, &p, window, cx)).into_any_element(),
-            _ => {
-                self.hide_browser();
-                div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(chat_col).into_any_element()
-            }
+        let main_area = if let (Some(sid), None) = (self.current, &board) { div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(self.tiles_view(sid, chat_col, &p, window, cx)).into_any_element() } else {
+            self.hide_browser();
+            div().flex_1().min_w_0().h_full().pt(z(BAR_H)).child(chat_col).into_any_element()
         };
         let booting = self.booting;
         v_flex()

@@ -177,7 +177,7 @@ mod tests {
         let mut i = PluginI18n::default();
         i.add_ftl(
             "en",
-            r#"
+            r"
 hello = Hello, { $name }!
 alerts = { $n ->
     [one] { $n } alert
@@ -186,18 +186,18 @@ alerts = { $n ->
 only-en = Fallback works
 btn = Deploy
     .tooltip = Deliver { $tag }
-"#,
+",
         )
         .unwrap();
         i.add_ftl(
             "pt-BR",
-            r#"
+            r"
 hello = Olá, { $name }!
 alerts = { $n ->
     [one] { $n } alerta
    *[other] { $n } alertas
 }
-"#,
+",
         )
         .unwrap();
 
