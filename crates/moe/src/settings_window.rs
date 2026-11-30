@@ -20,13 +20,27 @@ use crate::theme::Pal;
 pub struct SettingsWindow {
     main: Entity<Moe>,
     main_window: AnyWindowHandle,
+    rules: crate::settings_rules::Rules,
     _sub: Subscription,
 }
 
 impl SettingsWindow {
     pub fn new(main: Entity<Moe>, main_window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(&main, |_, _, cx| cx.notify());
-        Self { main, main_window, _sub }
+        Self { main, main_window, rules: crate::settings_rules::Rules::default(), _sub }
+    }
+}
+
+impl SettingsWindow {
+    pub fn rules_mut(&mut self) -> &mut crate::settings_rules::Rules {
+        &mut self.rules
+    }
+    pub fn rules_selected(&self) -> String {
+        self.rules.selected()
+    }
+    pub fn select_rule(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.rules.select(path);
+        cx.notify();
     }
 }
 
@@ -89,8 +103,13 @@ fn badge(text: impl Into<SharedString>, bg: gpui::Hsla, fg: gpui::Hsla) -> impl 
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Pal::of(cx);
+        let (projects, i18n) = {
+            let m = self.main.read(cx);
+            (m.projects.clone(), I18n::new(m.i18n.lang))
+        };
+        let rules_page = crate::settings_rules::page(self, &projects, &i18n, p, window, cx);
         let m = self.main.read(cx);
         let i = &m.i18n;
         let main_window = self.main_window;
@@ -462,7 +481,7 @@ impl Render for SettingsWindow {
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);
 
         div().size_full().bg(p.content).text_color(p.text).child(
-            Settings::new("settings").sidebar_width(px(200.)).default_selected_index(SelectIndex { page_ix: 0, group_ix: None }).pages([general, plugins_page, agents_page]),
+            Settings::new("settings").sidebar_width(px(200.)).default_selected_index(SelectIndex { page_ix: 0, group_ix: None }).pages([general, plugins_page, agents_page, rules_page]),
         )
     }
 }

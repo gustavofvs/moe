@@ -20,6 +20,7 @@ mod session;
 mod slash;
 mod suggest;
 mod settings;
+mod settings_rules;
 mod settings_window;
 mod spinner;
 mod store;
