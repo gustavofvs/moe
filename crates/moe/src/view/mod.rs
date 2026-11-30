@@ -25,6 +25,7 @@ mod chat;
 mod chrome;
 mod composer;
 mod inspector;
+mod iobox;
 mod items;
 mod markdown;
 mod popovers;
