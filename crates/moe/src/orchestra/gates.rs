@@ -35,9 +35,14 @@ pub(super) fn sccache() -> Option<PathBuf> {
     ["/opt/homebrew/bin/sccache", "/usr/local/bin/sccache"].iter().map(PathBuf::from).find(|p| p.is_file()).or_else(|| moe_acp::which("sccache"))
 }
 
+/// Timeout for the gates command (from `gates_timeout` in `.moe/worktree.toml`, default 20 min).
+pub fn gates_timeout(dir: &Path) -> Duration {
+    Duration::from_secs(worktree_scripts(dir).and_then(|s| s.gates_timeout).unwrap_or(20 * 60))
+}
+
 /// Runs the gates (blocking; call off the UI thread). (passed, last lines of output)
 pub fn run_gates(dir: &Path) -> (bool, String) {
-    run_gates_within(dir, Duration::from_secs(worktree_scripts(dir).and_then(|s| s.timeout).unwrap_or(20 * 60)))
+    run_gates_within(dir, gates_timeout(dir))
 }
 
 fn run_gates_within(dir: &Path, timeout: Duration) -> (bool, String) {
@@ -100,6 +105,18 @@ mod tests {
         let (ok, out) = run_gates_within(&d, Duration::from_secs(1));
         assert!(!ok && out.contains("timed out"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(10), "the join must not wait for the grandchild");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gates_timeout_is_independent_of_script_timeout() {
+        let d = std::env::temp_dir().join(format!("moe-gates-to-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        std::fs::write(d.join(".moe/worktree.toml"), "timeout = 5\n").unwrap();
+        assert_eq!(gates_timeout(&d), Duration::from_secs(20 * 60), "script timeout must not shrink gates");
+        std::fs::write(d.join(".moe/worktree.toml"), "timeout = 5\ngates_timeout = 90\n").unwrap();
+        assert_eq!(gates_timeout(&d), Duration::from_secs(90));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

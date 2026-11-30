@@ -117,6 +117,8 @@ pub struct WorktreeScripts {
     pub gates: Option<String>,
     /// Seconds each script may take (default 600).
     pub timeout: Option<u64>,
+    /// Seconds the gates command may take (default 1200).
+    pub gates_timeout: Option<u64>,
 }
 
 /// The scripts of the worktree `dir`; None when there is no file, or when it does not parse (logged).
