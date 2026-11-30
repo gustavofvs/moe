@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::app::Moe;
 use crate::store;
-use super::{short, run_gates, base_branch, reviewer_prompt, project_key, git, wip_limit, list_adrs, cards_json, write_adr, commit_adr, set_base_branch, ensure_worktree, project_pick, global_pick, effective_pick, LEASE, worker_prompt, setup_worktree, worktree_dir, integrate_branch};
+use super::{short, run_gates, base_branch, reviewer_prompt, project_key, git, wip_limit, list_adrs, cards_json, write_adr, commit_adr, adr_on_base, set_base_branch, ensure_worktree, project_pick, global_pick, effective_pick, LEASE, worker_prompt, setup_worktree, worktree_dir, integrate_branch};
 
 /// The role rules of the sessions MCP: what a session of `role` may call. `from_lane`/`to_lane`
 /// matter only for `board_move`. Coordinators, chats and outside callers (empty role) may do all.
@@ -172,9 +172,21 @@ impl Moe {
                 if let Some(c) = a["card"].as_i64() {
                     store::with("decision", |db| db.log(c, "decision", &format!("ADR {}", file.display())));
                 }
-                let p = project.clone();
-                cx.background_executor().spawn(async move { commit_adr(&p, &commit) }).detach();
-                Ok(format!("ADR written: {} (committed in the background when the checkout is on the base branch; otherwise commit it with the work)", file.display()))
+                if !adr_on_base(&project) {
+                    return Ok(format!("ADR written: {} (not committed: the checkout is not on the base branch; commit it with the work)", file.display()));
+                }
+                let (p, card) = (project.clone(), a["card"].as_i64());
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = commit_adr(&p, &commit) {
+                            tracing::warn!(error = %e, "ADR commit failed");
+                            if let Some(c) = card {
+                                store::with("adr note", |db| db.log(c, "note", &format!("ADR commit failed, commit it by hand: {e}")));
+                            }
+                        }
+                    })
+                    .detach();
+                Ok(format!("ADR written: {} (committing in the background; a failure is logged as a note on the card)", file.display()))
             }
             "set_base_branch" => {
                 let b = a["branch"].as_str().ok_or("branch is required")?.trim();

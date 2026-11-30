@@ -100,8 +100,6 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
     ]
 }
 
-/// Relaunches Moe (after it rebuilt itself): a detached shell reopens the bundle once
-/// this process is gone. Agents survive because each runs under its own `moe hold`.
 /// Saves every session: a session is otherwise saved only when a turn ends, so quitting would lose the rest.
 pub fn save_sessions(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -112,6 +110,8 @@ pub fn save_sessions(cx: &mut App) {
     let _ = cx;
 }
 
+/// Relaunches Moe (after it rebuilt itself): a detached shell reopens the bundle once
+/// this process is gone. Agents survive because each runs under its own `moe hold`.
 pub fn restart(cx: &mut App) {
     let exe = std::env::current_exe().unwrap_or_default();
     // …/Moe.app/Contents/MacOS/moe → …/Moe.app; outside a bundle, run the binary again.

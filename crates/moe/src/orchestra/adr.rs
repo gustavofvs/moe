@@ -83,20 +83,21 @@ pub(super) struct AdrCommit {
     msg: String,
 }
 
-/// Commits just the ADR files, and only on the base branch: never someone else's work.
-/// Blocking (git may wait on gpg's pinentry): call off the UI thread. True when committed.
-pub(super) fn commit_adr(project: &Path, c: &AdrCommit) -> bool {
-    let on_base = base_branch(project).is_none_or(|b| git(project, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|cur| cur == b));
-    on_base && {
-        let paths: Vec<String> = c.touched.iter().map(|p| p.display().to_string()).collect();
-        let mut args = vec!["add", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        git(project, &args).is_ok() && {
-            let mut a = vec!["commit", "-m", c.msg.as_str(), "--"];
-            a.extend(paths.iter().map(String::as_str));
-            git(project, &a).is_ok()
-        }
-    }
+/// Whether the checkout is on the base branch, the only place an ADR is committed (quick).
+pub(super) fn adr_on_base(project: &Path) -> bool {
+    base_branch(project).is_none_or(|b| git(project, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|cur| cur == b))
+}
+
+/// Commits just the ADR files: never someone else's work. Blocking (git may wait on gpg's
+/// pinentry): call off the UI thread.
+pub(super) fn commit_adr(project: &Path, c: &AdrCommit) -> Result<(), String> {
+    let paths: Vec<String> = c.touched.iter().map(|p| p.display().to_string()).collect();
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(project, &args)?;
+    let mut a = vec!["commit", "-m", c.msg.as_str(), "--"];
+    a.extend(paths.iter().map(String::as_str));
+    git(project, &a).map(|_| ())
 }
 
 fn today() -> String {
