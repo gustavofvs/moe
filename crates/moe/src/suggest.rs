@@ -47,7 +47,7 @@ impl Moe {
     pub fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want = self.suggestion().unwrap_or_else(|| self.i18n.t("composer-placeholder"));
         if want != self.placeholder {
-            self.placeholder = want.clone();
+            self.placeholder.clone_from(&want);
             self.composer.update(cx, |c, cx| c.set_placeholder(want, window, cx));
         }
     }
