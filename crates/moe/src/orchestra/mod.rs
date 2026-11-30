@@ -1,4 +1,4 @@
-//! Orchestrator mode: Moe as a work engine (docs/orchestrator-plan.md, after the harness
+//! Orchestrator mode: Moe as a work engine (see `docs/adr/0006-orchestrator-mode.md`).
 //! whiteboard and Orchestrator.inc). Each project has a kanban in SQLite (the source of
 //! truth) and, when switched on, a coordinator session that triages every demand (urgent:
 //! take it now; otherwise plan), decides whether to do it itself or spawn a worker, and
