@@ -396,12 +396,15 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let sock = dir.join("h.sock");
         let server = {
             let (sock, dir) = (sock.clone(), dir.clone());
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), "read l".into()], Duration::from_secs(600)).unwrap())
+            let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}'; read l"#;
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent.into()], Duration::from_secs(600)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let (c, _rx) = Client::attach(&sock, 0).unwrap();
+        let (c, mut rx) = Client::attach(&sock, 0).unwrap();
+        // The replayed line proves the holder accepted us: a kill sent into an unaccepted connection can be lost.
+        assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 1));
         c.terminate();
         drop(c);
         let t = Instant::now();
