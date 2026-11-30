@@ -32,8 +32,8 @@ pub struct MoeCard {
 /// What the view knows about the board and the sessions.
 pub struct Lookup<'a> {
     pub card_title: &'a dyn Fn(i64) -> Option<String>,
-    /// The card a worker session works on.
-    pub session_card: &'a dyn Fn(u64) -> Option<i64>,
+    /// A session by the `session_id` a tool got (its key, or its numeric id): (id, its card, title).
+    pub session: &'a dyn Fn(&Value) -> Option<(u64, Option<i64>, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,10 +41,6 @@ pub enum State {
     Live,
     Done,
     Failed,
-}
-
-fn id_of(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
 /// First `#<digits>` in `s`.
@@ -62,7 +58,7 @@ fn clip(s: &str, n: usize) -> String {
 /// Whether a call to `server`/`name` is drawn as a Moe card (the one definition grouping and drawing share).
 pub fn is_card(server: Option<&str>, name: Option<&str>) -> bool {
     let (Some("moe"), Some(name)) = (server, name) else { return false };
-    let look = Lookup { card_title: &|_| None, session_card: &|_| None };
+    let look = Lookup { card_title: &|_| None, session: &|_| None };
     card(name, &Value::Null, "", State::Done, &look).is_some()
 }
 
@@ -104,20 +100,27 @@ pub fn card(name: &str, input: &Value, output: &str, state: State, look: &Lookup
         c.args.push(("what", format!("mc-name-{name}")));
         c.detail = Some(clip(output, 300)).filter(|s| !s.is_empty());
     }
+    let session = match name {
+        "send_message" | "stop_session" | "get_session" => (look.session)(&input["session_id"]),
+        _ => None,
+    };
     // The card the call is about: input first, then the result ("card #40 added").
     let card_id = match name {
         "board_add" => hash_num(output),
         "board_move" | "board_decide" | "spawn_worker" | "integrate" | "adr" => input["card"].as_i64(),
-        "send_message" | "stop_session" | "get_session" => id_of(&input["session_id"]).and_then(|s| (look.session_card)(s)),
+        "send_message" | "stop_session" | "get_session" => session.as_ref().and_then(|s| s.1),
         _ => None,
     };
     if let Some(n) = card_id {
         c.args.push(("n", format!("#{n}")));
         c.title = text("title").map(|t| clip(t, 90)).or_else(|| (look.card_title)(n));
         c.target = Some(Target::Card(n));
-    } else if let Some(sid) = id_of(&input["session_id"]).filter(|_| input.get("session_id").is_some()) {
-        c.args.push(("n", format!("@{sid}")));
+    } else if let Some((sid, _, title)) = session {
+        c.args.push(("n", clip(&title, 40)));
         c.target = Some(Target::Session(sid));
+    } else if let Some(raw) = input.get("session_id").filter(|v| !v.is_null()) {
+        // Unknown session (gone, or "self"): show what the call named rather than nothing.
+        c.args.push(("n", raw.as_str().map_or_else(|| raw.to_string(), str::to_string)));
     } else {
         c.args.push(("n", String::new()));
     }
@@ -213,11 +216,17 @@ mod tests {
     fn titles(n: i64) -> Option<String> {
         (n == 33).then(|| "Fila de mensagens".to_string())
     }
-    fn sess(s: u64) -> Option<i64> {
-        (s == 7).then_some(39)
+    /// Session 7 (key "18ecd115bb1d7e80") works on card #39; session 9 ("side question") has no card.
+    fn sess(v: &Value) -> Option<(u64, Option<i64>, String)> {
+        let id = v.as_u64().or_else(|| match v.as_str()? { "18ecd115bb1d7e80" => Some(7), k => k.parse().ok() })?;
+        match id {
+            7 => Some((7, Some(39), "#39 Notificações".into())),
+            9 => Some((9, None, "side question".into())),
+            _ => None,
+        }
     }
     fn run(name: &str, input: Value, out: &str, st: State) -> Option<MoeCard> {
-        card(name, &input, out, st, &Lookup { card_title: &titles, session_card: &sess })
+        card(name, &input, out, st, &Lookup { card_title: &titles, session: &sess })
     }
 
     #[test]
@@ -237,7 +246,12 @@ mod tests {
         let c = run("send_message", json!({"session_id": 7, "message": "hi"}), "interrupted: session 7's turn was stopped", State::Done).unwrap();
         assert_eq!((c.args[0].1.as_str(), c.args[1].1.as_str(), c.target), ("#39", "mc-how-interrupted", Some(Target::Card(39))));
         let c = run("send_message", json!({"session_id": "9", "message": "hi"}), "sent: x", State::Done).unwrap();
-        assert_eq!((c.args[0].1.as_str(), c.target), ("@9", Some(Target::Session(9))));
+        assert_eq!((c.args[0].1.as_str(), c.target), ("side question", Some(Target::Session(9))));
+        // The MCP passes the session's key (hex), not its numeric id: it must still resolve.
+        let c = run("send_message", json!({"session_id": "18ecd115bb1d7e80", "message": "hi"}), "interrupted: x", State::Done).unwrap();
+        assert_eq!((c.args[0].1.as_str(), c.target), ("#39", Some(Target::Card(39))));
+        let c = run("send_message", json!({"session_id": "deadbeef", "message": "hi"}), "sent: x", State::Done).unwrap();
+        assert_eq!(c.args[0].1, "deadbeef", "an unknown session shows what was named, never nothing");
         assert_eq!(run("adr", json!({"title": "T", "decision": "d"}), "ADR written: x", State::Done).unwrap().title.as_deref(), Some("T"));
         assert_eq!(run("set_base_branch", json!({"branch": "develop"}), "", State::Done).unwrap().args[1].1, "develop");
         assert_eq!(run("start_session", json!({"prompt": "do it"}), "", State::Done).unwrap().title.as_deref(), Some("do it"));

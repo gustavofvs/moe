@@ -102,8 +102,11 @@ impl Moe {
             ToolStatus::Failed => State::Failed,
         };
         let card_title = |n: i64| self.cards_by_id.get(&n).map(|c| c.title.clone());
-        let session_card = |sid: u64| self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.card_id);
-        crate::moe_cards::card(t.name.as_deref()?, t.input.as_ref().unwrap_or(&serde_json::Value::Null), &t.output, state, &Lookup { card_title: &card_title, session_card: &session_card })
+        let session = |v: &serde_json::Value| {
+            let (key, num) = (v.as_str(), v.as_u64().or_else(|| v.as_str().and_then(|k| k.parse().ok())));
+            self.sessions.iter().find(|s| key.is_some_and(|k| s.key == k) || num == Some(s.id)).map(|s| (s.id, s.card_id, s.display_title().to_string()))
+        };
+        crate::moe_cards::card(t.name.as_deref()?, t.input.as_ref().unwrap_or(&serde_json::Value::Null), &t.output, state, &Lookup { card_title: &card_title, session: &session })
     }
 
     /// A Moe card row: icon, headline, card title, lane chip(s); a note under it (2 lines, all of
