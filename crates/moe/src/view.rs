@@ -4203,7 +4203,6 @@ fn mermaid_view(src: &str, p: &Pal, mono: SharedString) -> AnyElement {
         .into_any_element()
 }
 
-/// HTML/SVG artifacts open in the default browser from a temp file (the browser sandboxes them).
 /// Hover card for a thumbnail: the picture up to 320 px, aspect ratio kept.
 struct ImgPreview(Arc<gpui::Image>, Pal);
 
@@ -4225,6 +4224,7 @@ fn open_image(image: &Img) {
     }
 }
 
+/// HTML/SVG artifacts open in the default browser from a temp file (the browser sandboxes them).
 fn open_in_browser(content: &str, kind: &str) {
     let dir = std::env::temp_dir().join("moe-artifacts");
     let path = dir.join(format!("{:x}.{}", content.len() ^ content.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)), if kind == "svg" { "svg" } else { "html" }));
