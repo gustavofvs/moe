@@ -11,6 +11,7 @@ mod board_view;
 mod limits;
 mod mention;
 mod moe_cards;
+mod notify;
 mod orchestra;
 mod panels;
 mod tiles;
@@ -280,6 +281,7 @@ fn main() -> Result<()> {
 
         open_main_window(cx);
         tray::install(cx);
+        notify::install(cx);
     });
     Ok(())
 }
