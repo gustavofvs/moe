@@ -235,7 +235,7 @@ impl Moe {
             plugins,
             plugin_overrides: s.plugins.clone(),
             plugin_version: 0,
-            toasts: Default::default(),
+            toasts: crate::toast::Toasts::default(),
             textures: HashMap::new(),
             segments_cache: HashMap::new(),
             composer_empty: true,
@@ -305,7 +305,7 @@ impl Moe {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
-                if this.update(cx, |this, cx| this.pump_plugins(cx)).is_err() {
+                if this.update(cx, Moe::pump_plugins).is_err() {
                     break;
                 }
             }
@@ -327,7 +327,7 @@ impl Moe {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |this, cx| this.leases_tick(cx)).is_err() {
+                if this.update(cx, Moe::leases_tick).is_err() {
                     break;
                 }
             }
@@ -596,17 +596,14 @@ impl Moe {
 
     pub fn set_perm_mode(&mut self, mode: String, cx: &mut Context<Self>) {
         tracing::info!(%mode, "permission mode");
-        match self.current.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
-            Some(s) => {
-                s.perm_mode.clone_from(&mode);
-                s.choice_dirty = true;
-                // Takes effect now, not on the next message: answer what is already waiting.
-                let pending: Vec<usize> = s.t.items.iter().enumerate().filter_map(|(i, it)| matches!(it, Item::Permission(p) if p.answer.is_none()).then_some(i)).collect();
-                for i in pending {
-                    auto_answer(s, i);
-                }
+        if let Some(s) = self.current.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
+            s.perm_mode.clone_from(&mode);
+            s.choice_dirty = true;
+            // Takes effect now, not on the next message: answer what is already waiting.
+            let pending: Vec<usize> = s.t.items.iter().enumerate().filter_map(|(i, it)| matches!(it, Item::Permission(p) if p.answer.is_none()).then_some(i)).collect();
+            for i in pending {
+                auto_answer(s, i);
             }
-            None => {}
         }
         self.new_perm_mode = mode;
         self.save_settings();
@@ -629,18 +626,15 @@ impl Moe {
     /// prompt) or for the next new one.
     pub fn set_choice(&mut self, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) {
         tracing::info!(?model, ?effort, "model picked");
-        match self.current.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
-            Some(s) => {
-                // Efforts depend on the model: drop one the new model does not offer.
-                let keep = effort.filter(|e| model.as_ref().or(s.model.as_ref()).and_then(|m| s.models.iter().find(|x| &x.id == m)).is_none_or(|m| m.efforts.contains(e)));
-                s.model = model;
-                s.effort = keep;
-                s.choice_dirty = true;
-            }
-            None => {
-                self.new_model = model;
-                self.new_effort = effort;
-            }
+        if let Some(s) = self.current.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
+            // Efforts depend on the model: drop one the new model does not offer.
+            let keep = effort.filter(|e| model.as_ref().or(s.model.as_ref()).and_then(|m| s.models.iter().find(|x| &x.id == m)).is_none_or(|m| m.efforts.contains(e)));
+            s.model = model;
+            s.effort = keep;
+            s.choice_dirty = true;
+        } else {
+            self.new_model = model;
+            self.new_effort = effort;
         }
         cx.notify();
     }
@@ -1110,13 +1104,10 @@ impl Moe {
     /// Images become attachments; other files are mentioned by path in the composer.
     pub fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         for p in paths {
-            match Img::mime_for(p) {
-                Some(mime) => match std::fs::read(p) {
-                    Ok(b) => self.attachments.push(Img::new(mime, b)),
-                    Err(e) => tracing::warn!(path = %p.display(), error = %e, "could not read image"),
-                },
-                None => tracing::info!(path = %p.display(), "dropped non-image file ignored"),
-            }
+            if let Some(mime) = Img::mime_for(p) { match std::fs::read(p) {
+                Ok(b) => self.attachments.push(Img::new(mime, b)),
+                Err(e) => tracing::warn!(path = %p.display(), error = %e, "could not read image"),
+            } } else { tracing::info!(path = %p.display(), "dropped non-image file ignored") }
         }
         cx.notify();
     }
@@ -1204,7 +1195,7 @@ impl Moe {
         s.parent = parent;
         s.branch_name = git_branch(&s.cwd);
         // Workers and reviewers too: an agent Moe starts works in the mode the user chose.
-        s.perm_mode = self.new_perm_mode.clone();
+        s.perm_mode.clone_from(&self.new_perm_mode);
         if parent.is_none() {
             s.model = self.new_model.take();
             s.effort = self.new_effort.take();
@@ -2173,7 +2164,7 @@ impl Moe {
                 self.save_all();
                 cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
-                    cx.update(|cx| crate::restart(cx));
+                    cx.update(crate::restart);
                 })
                 .detach();
                 Ok("Moe restarts in a moment; you keep running and it reattaches.".into())
@@ -2494,43 +2485,6 @@ fn delivery(running: bool, priority: &str, steers: bool) -> Result<Delivery, Str
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stop_session_only_reaches_yourself_or_sessions_you_started() {
-        assert!(may_stop(1, "coordinator", 1, None).is_ok(), "itself");
-        assert!(may_stop(1, "coordinator", 5, Some(1)).is_ok(), "its worker");
-        assert!(may_stop(1, "coordinator", 5, Some(2)).is_err(), "another project's worker");
-        assert!(may_stop(5, "worker", 5, Some(1)).is_ok(), "a worker itself");
-        assert!(may_stop(5, "worker", 6, Some(5)).is_err(), "a worker never stops others");
-    }
-
-    #[test]
-    fn send_message_steers_queues_or_starts_a_turn() {
-        use Delivery::*;
-        for p in ["now", "next", "later"] {
-            assert_eq!(delivery(false, p, true), Ok(Send), "idle, {p}");
-            assert_eq!(delivery(false, p, false), Ok(Send), "idle agy, {p}");
-        }
-        assert_eq!(delivery(true, "next", true), Ok(Steer));
-        assert_eq!(delivery(true, "next", false), Ok(Queue));
-        assert_eq!(delivery(true, "later", true), Ok(Queue));
-        assert_eq!(delivery(true, "now", true), Ok(Interrupt));
-        assert_eq!(delivery(true, "now", false), Ok(Interrupt));
-        assert!(delivery(true, "soon", true).is_err());
-        assert!(delivery(false, "soon", true).is_err());
-    }
-
-    #[test]
-    fn worktrees_skip_the_main_checkout() {
-        let text = "worktree /r\nHEAD a\nbranch refs/heads/main\n\nworktree /r-wt\nHEAD b\nbranch refs/heads/fix/x\n\nworktree /r-d\nHEAD c\ndetached\n";
-        let w = parse_worktrees(text, std::path::Path::new("/r"));
-        assert_eq!(w, vec![Worktree { path: "/r-wt".into(), branch: "fix/x".into() }, Worktree { path: "/r-d".into(), branch: "detached".into() }]);
-    }
-}
-
 /// Bundled plugins: in the .app's Resources, or the repo's assets when running from cargo.
 pub fn builtin_plugins_dir() -> PathBuf {
     let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("../Resources/plugins")));
@@ -2585,6 +2539,43 @@ pub fn decision_text(i: &I18n, d: &Decision) -> String {
         Decision::Stop { reason: StopWhy::RoundLimit } => i.t("orch-limit"),
         Decision::Stop { reason: StopWhy::Cancelled } => i.t("orch-cancelled"),
         Decision::Stop { reason: StopWhy::Refused } => i.t("orch-refused"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_session_only_reaches_yourself_or_sessions_you_started() {
+        assert!(may_stop(1, "coordinator", 1, None).is_ok(), "itself");
+        assert!(may_stop(1, "coordinator", 5, Some(1)).is_ok(), "its worker");
+        assert!(may_stop(1, "coordinator", 5, Some(2)).is_err(), "another project's worker");
+        assert!(may_stop(5, "worker", 5, Some(1)).is_ok(), "a worker itself");
+        assert!(may_stop(5, "worker", 6, Some(5)).is_err(), "a worker never stops others");
+    }
+
+    #[test]
+    fn send_message_steers_queues_or_starts_a_turn() {
+        use Delivery::*;
+        for p in ["now", "next", "later"] {
+            assert_eq!(delivery(false, p, true), Ok(Send), "idle, {p}");
+            assert_eq!(delivery(false, p, false), Ok(Send), "idle agy, {p}");
+        }
+        assert_eq!(delivery(true, "next", true), Ok(Steer));
+        assert_eq!(delivery(true, "next", false), Ok(Queue));
+        assert_eq!(delivery(true, "later", true), Ok(Queue));
+        assert_eq!(delivery(true, "now", true), Ok(Interrupt));
+        assert_eq!(delivery(true, "now", false), Ok(Interrupt));
+        assert!(delivery(true, "soon", true).is_err());
+        assert!(delivery(false, "soon", true).is_err());
+    }
+
+    #[test]
+    fn worktrees_skip_the_main_checkout() {
+        let text = "worktree /r\nHEAD a\nbranch refs/heads/main\n\nworktree /r-wt\nHEAD b\nbranch refs/heads/fix/x\n\nworktree /r-d\nHEAD c\ndetached\n";
+        let w = parse_worktrees(text, std::path::Path::new("/r"));
+        assert_eq!(w, vec![Worktree { path: "/r-wt".into(), branch: "fix/x".into() }, Worktree { path: "/r-d".into(), branch: "detached".into() }]);
     }
 }
 

@@ -1,0 +1,33 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  plugins:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # runs the .ts test imports natively
+      - run: bun install
+        working-directory: plugins
+      - run: |
+          for p in backboard scm stats-band; do
+            (cd "$p" && bunx tsc -p tsconfig.json)
+          done
+          node backboard/logic.test.mjs
+          node scm/logic.test.mjs
+        working-directory: plugins

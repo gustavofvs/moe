@@ -1,7 +1,7 @@
 // Run: node --test plugins/backboard
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { STATUS, addedId, fitTitle, importable, isWorkerBranch, projectLabel, taskId } from "./src/logic.ts";
+import { STATUS, addedId, fitTitle, importable, isWorkerBranch, route, taskId } from "./src/logic.ts";
 
 test("lanes map to Backboard statuses", () => {
   assert.deepEqual(["inbox", "building", "validating", "needs_you", "ready", "done"].map((l) => STATUS[l]), ["inbox", "now", "now", "waiting", "now", "done"]);
@@ -15,9 +15,10 @@ test("titles fit in 70 characters", () => {
 });
 
 test("project names follow the board", () => {
-  assert.equal(projectLabel("pack", true), "Pack");
-  assert.equal(projectLabel("moe", false), "Moe");
-  assert.equal(projectLabel("pack", false), "Pack");
+  const cfg = { boards: { work: ["Api", "Web"] }, defaultBoard: "home" };
+  assert.deepEqual(route("api", cfg), { board: "work", label: "Api", listed: true });
+  assert.deepEqual(route("moe", cfg), { board: "home", label: "Moe", listed: false });
+  assert.deepEqual(route("api", undefined), { board: "personal", label: "Api", listed: false });
 });
 
 test("external ids round trip", () => {
@@ -38,7 +39,7 @@ test("only new work is imported: no worker tasks, no titles of open cards", () =
   assert.ok(!importable(task({ project: "Pack" }), "moe", cards, workers), "other project");
   assert.ok(!importable(task({ id: 1 }), "moe", cards, workers), "already linked");
   assert.ok(!importable(task({ branch: "card-26:moe/card-26" }), "moe", cards, workers), "worker branch");
-  assert.ok(!importable(task({ branch: "/Users/x/git/app.deploy:moe/card-14" }), "moe", cards, workers), "worker branch with a path");
+  assert.ok(!importable(task({ branch: "/Users/x/git/app.web:moe/card-14" }), "moe", cards, workers), "worker branch with a path");
   assert.ok(!importable(task({ session: "acp-worker" }), "moe", cards, workers), "worker session");
   assert.ok(importable(task({ session: "acp-chat", branch: "moe:main" }), "moe", cards, workers));
   assert.ok(!importable(task({ title: "  corrigir   LOGIN " }), "moe", cards, workers), "same title as an open card");

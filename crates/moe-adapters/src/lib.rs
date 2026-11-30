@@ -310,10 +310,7 @@ pub(crate) fn read_lines(r: impl std::io::Read + Send + 'static, mut f: impl FnM
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(r).lines() {
             let Ok(line) = line else { break };
-            match serde_json::from_str::<Value>(line.trim()) {
-                Ok(v) => f(v),
-                Err(_) => tracing::debug!(%line, "non-JSON backend line"),
-            }
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) { f(v) } else { tracing::debug!(%line, "non-JSON backend line") }
         }
         on_end();
     });
@@ -334,7 +331,7 @@ mod tests {
     #[test]
     fn mcp_labels() {
         assert_eq!(mcp_label("backboard", "list_tasks", None), "backboard: list tasks");
-        assert_eq!(mcp_label("acme-pack", "get_order_by_id", None), "acme-pack: get order by id");
+        assert_eq!(mcp_label("acme-orders", "get_order_by_id", None), "acme-orders: get order by id");
         assert_eq!(mcp_label("claude_ai_Linear", "list_issues", None), "claude ai Linear: list issues");
         assert_eq!(mcp_label("gh", "search_GitHub_repos", None), "gh: search GitHub repos");
         assert_eq!(mcp_label("x", "getIssue", None), "x: get issue");

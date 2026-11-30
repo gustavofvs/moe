@@ -194,7 +194,7 @@ impl Moe {
         } else {
             crate::orchestra::effective_pick(project, "worker_model")
         };
-        let worker_models = worker_agent.map(&models_of).unwrap_or_default();
+        let worker_models = worker_agent.map(models_of).unwrap_or_default();
         let worker_model_name = worker_model
             .as_deref()
             .and_then(|id| worker_models.iter().find(|m| m.id == id))
@@ -248,7 +248,7 @@ impl Moe {
                         menu = menu.item(PopupMenuItem::new(a.name()).checked(a == orch_agent).on_click(move |_, _, cx| {
                             crate::orchestra::set_project_pick(&proj, "orch_agent", Some(a.code()));
                             crate::orchestra::set_project_pick(&proj, "orch_model", None);
-                            e.update(cx, |m, cx| m.board_changed(cx));
+                            e.update(cx, super::app::Moe::board_changed);
                         }));
                     }
                     if !models.is_empty() {
@@ -256,14 +256,14 @@ impl Moe {
                         let (e0, p0) = (e.clone(), proj.clone());
                         menu = menu.item(PopupMenuItem::new(tr_d.clone()).checked(cur_m.is_none()).on_click(move |_, _, cx| {
                             crate::orchestra::set_project_pick(&p0, "orch_model", None);
-                            e0.update(cx, |m, cx| m.board_changed(cx));
+                            e0.update(cx, super::app::Moe::board_changed);
                         }));
                         for md in &models {
                             let (e, proj, id) = (e.clone(), proj.clone(), md.id.clone());
                             let on = cur_m.as_deref() == Some(md.id.as_str());
                             menu = menu.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
                                 crate::orchestra::set_project_pick(&proj, "orch_model", if on { None } else { Some(&id) });
-                                e.update(cx, |m, cx| m.board_changed(cx));
+                                e.update(cx, super::app::Moe::board_changed);
                             }));
                         }
                     }
@@ -313,14 +313,14 @@ impl Moe {
                     menu = menu.item(PopupMenuItem::new(tr_au.clone()).checked(worker_agent.is_none()).on_click(move |_, _, cx| {
                         crate::orchestra::set_project_pick(&p0, "worker_agent", None);
                         crate::orchestra::set_project_pick(&p0, "worker_model", None);
-                        e0.update(cx, |m, cx| m.board_changed(cx));
+                        e0.update(cx, super::app::Moe::board_changed);
                     }));
                     for a in AgentKind::ALL {
                         let (e, proj) = (e.clone(), proj.clone());
                         menu = menu.item(PopupMenuItem::new(a.name()).checked(worker_agent == Some(a)).on_click(move |_, _, cx| {
                             crate::orchestra::set_project_pick(&proj, "worker_agent", Some(a.code()));
                             crate::orchestra::set_project_pick(&proj, "worker_model", None);
-                            e.update(cx, |m, cx| m.board_changed(cx));
+                            e.update(cx, super::app::Moe::board_changed);
                         }));
                     }
                     if !models.is_empty() {
@@ -328,14 +328,14 @@ impl Moe {
                         let (e0, p0) = (e.clone(), proj.clone());
                         menu = menu.item(PopupMenuItem::new(tr_d.clone()).checked(cur_m.is_none()).on_click(move |_, _, cx| {
                             crate::orchestra::set_project_pick(&p0, "worker_model", None);
-                            e0.update(cx, |m, cx| m.board_changed(cx));
+                            e0.update(cx, super::app::Moe::board_changed);
                         }));
                         for md in &models {
                             let (e, proj, id) = (e.clone(), proj.clone(), md.id.clone());
                             let on = cur_m.as_deref() == Some(md.id.as_str());
                             menu = menu.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
                                 crate::orchestra::set_project_pick(&proj, "worker_model", if on { None } else { Some(&id) });
-                                e.update(cx, |m, cx| m.board_changed(cx));
+                                e.update(cx, super::app::Moe::board_changed);
                             }));
                         }
                     }
@@ -344,7 +344,7 @@ impl Moe {
                         let (e, proj) = (e.clone(), proj.clone());
                         menu = menu.item(PopupMenuItem::new(n.to_string()).checked(n == wip_max).on_click(move |_, _, cx| {
                             crate::orchestra::set_wip_limit(&proj, n);
-                            e.update(cx, |m, cx| m.board_changed(cx));
+                            e.update(cx, super::app::Moe::board_changed);
                         }));
                     }
                     menu
@@ -615,7 +615,7 @@ impl Moe {
                         ),
                 );
             } else {
-                for c in in_lane.iter() {
+                for c in &in_lane {
                     list = list.child(self.card_view(c, accent, &p, cx));
                 }
             }
@@ -693,7 +693,7 @@ impl Moe {
             .gap(z(12.))
             .child(header)
             .child(status)
-            .when_some(empty_banner, |d, b| d.child(b))
+            .when_some(empty_banner, gpui::ParentElement::child)
             .child(lanes)
             .into_any_element()
     }
@@ -859,8 +859,8 @@ impl Moe {
                         .child(n),
                 )
             })
-            .when_some(branch_pill, |d, b| d.child(b))
-            .when_some(worker_footer, |d, w| d.child(w))
+            .when_some(branch_pill, gpui::ParentElement::child)
+            .when_some(worker_footer, gpui::ParentElement::child)
             .on_drag(DragCard { id, title }, |d, _, _, cx| cx.new(|_| d.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(w) = wid {

@@ -63,14 +63,11 @@ impl AssetSource for Assets {
             "moe/mark.png" => Some(include_bytes!("../../../assets/moe-mark.png")),
             _ => None,
         };
-        match own {
-            Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
-            None => {
-                if path.starts_with("phosphor/") {
-                    tracing::warn!(path, "missing Phosphor icon");
-                }
-                gpui_kit_assets::AllAssets.load(path)
+        if let Some(bytes) = own { Ok(Some(Cow::Borrowed(bytes))) } else {
+            if path.starts_with("phosphor/") {
+                tracing::warn!(path, "missing Phosphor icon");
             }
+            gpui_kit_assets::AllAssets.load(path)
         }
     }
 

@@ -1,6 +1,6 @@
 //! Menu bar item: Moe's state at a glance and "quit everything". `Snapshot` → `Model` (title,
-//! dot, menu) and `orphan_holders` are pure and tested; `native` draws an NSStatusItem.
-//! gpui has no status-item API, so the AppKit side is objc2, created and used on the main thread.
+//! dot, menu) and `orphan_holders` are pure and tested; `native` draws an `NSStatusItem`.
+//! gpui has no status-item API, so the `AppKit` side is objc2, created and used on the main thread.
 
 use std::path::Path;
 
@@ -35,7 +35,7 @@ pub struct Snapshot {
     pub needs_you: Vec<CardRow>,
     /// Sum of the worker limits of the projects that have workers running.
     pub wip_limit: i64,
-    /// Cards in WIP (a worker holds them: building, validating, needs_you), as the board counts them.
+    /// Cards in WIP (a worker holds them: building, validating, `needs_you`), as the board counts them.
     pub wip: usize,
     /// With the window closed (no sessions loaded): live holders, i.e. agents still working.
     pub holders: usize,
@@ -286,9 +286,11 @@ mod native {
 
     async fn run(a: Act, snap: &Snapshot, cx: &mut AsyncApp) {
         match a {
-            Act::Open => drop(cx.update(|cx| crate::open_main_window(cx))),
+            Act::Open => {
+                cx.update(crate::open_main_window);
+            },
             Act::Focus(id) => {
-                let _ = cx.update(|cx| {
+                let () = cx.update(|cx| {
                     crate::open_main_window(cx);
                     if let Some(m) = cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade()) {
                         m.update(cx, |m, cx| m.select(id, cx));
@@ -332,7 +334,7 @@ mod native {
         });
         let _ = rx.await;
         tracing::info!("quitting Moe and all agents from the menu bar");
-        let _ = cx.update(|cx| cx.quit());
+        let () = cx.update(|cx| cx.quit());
     }
 
     fn confirm(snap: &Snapshot, busy: usize) -> bool {

@@ -2,6 +2,7 @@
   "name": "moe-plugin-stats-band",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "description": "Example: a status band with the session numbers.",
   "scripts": {

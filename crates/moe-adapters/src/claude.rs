@@ -53,7 +53,7 @@ fn ui_target() -> Value {
     json!({"component": "AbovePrompt", "instance_id": "moe-above", "surface": "desktop", "props": {"maxRows": 12}})
 }
 
-/// Asks Claude Code's plugin engine to draw the band (answered as a control_response).
+/// Asks Claude Code's plugin engine to draw the band (answered as a `control_response`).
 fn ask_ui(w: &Mutex<ChildStdin>) {
     let mut req = ui_target();
     req["subtype"] = json!("ui_render");
@@ -61,7 +61,7 @@ fn ask_ui(w: &Mutex<ChildStdin>) {
 }
 
 /// Asks Claude Code for its MCP servers' state and what fills the context window
-/// (Claude Desktop's mcp_status and get_context_usage); answered as control_responses.
+/// (Claude Desktop's `mcp_status` and `get_context_usage`); answered as `control_responses`.
 fn ask_status(w: &Mutex<ChildStdin>) {
     let n = next_id();
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-mcp-{n}"), "request": {"subtype": "mcp_status"}}));
@@ -590,7 +590,7 @@ impl Translate {
             "user" => {
                 // A plugin's message (a heads up's "Chat in main session") starts its own turn
                 // without a prompt of Moe's: show it, and show the turn as running.
-                if let Some(ups) = plugin_message(&v) {
+                if let Some(ups) = plugin_message(v) {
                     tracing::info!(plugin = %v["origin"]["name"], "claude runs a plugin's message");
                     ups.into_iter().for_each(|u| self.up(u));
                 }
@@ -871,12 +871,12 @@ mod tests {
     fn mcp_calls_read_tool_use_meta() {
         let v = json!({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t1", "name": "mcp__backboard__list_tasks", "input": {}},
-            {"type": "tool_use", "id": "t2", "name": "mcp__acme-pack__get_order", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "mcp__acme-orders__get_order", "input": {}},
         ]}, "tool_use_meta": [{"id": "t2", "display_name": "Fetch an order"}, {"id": "t1", "display_name": "List tasks"}]});
         let c = v["message"]["content"].as_array().unwrap();
         let (a, b) = (tool_call(&v, &c[0]), tool_call(&v, &c[1]));
         assert_eq!((a["title"].as_str(), a["_meta"]["moe"]["server"].as_str()), (Some("backboard: list tasks"), Some("backboard")));
-        assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-pack: Fetch an order"), Some("acme-pack")));
+        assert_eq!((b["title"].as_str(), b["_meta"]["moe"]["server"].as_str()), (Some("acme-orders: Fetch an order"), Some("acme-orders")));
         assert_eq!((a["_meta"]["moe"]["tool"].as_str(), b["_meta"]["moe"]["tool"].as_str()), (Some("list_tasks"), Some("get_order")));
         let plain = tool_call(&json!({}), &json!({"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/a"}}));
         assert_eq!((plain["title"].as_str(), plain.get("_meta")), (Some("Read /a"), None));

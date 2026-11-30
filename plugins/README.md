@@ -5,8 +5,8 @@ Plugins are sandboxed WebAssembly components written in TypeScript.
 ```
 plugins/
 ├── sdk/            @moe/plugin-sdk: typed API, `moe-plugin` CLI, project template
-├── backboard/      built-in: Backboard sync (MCP, kanban cards <-> tasks, "now" panel)
-├── scm/            built-in: the repo's PRs/MRs and CI runs, GitHub (gh) or GitLab (glab) picked from the remote
+├── backboard/      built-in: Backboard sync (MCP, kanban cards <-> tasks, "now" panel); optional ~/Library/Application Support/Moe/backboard.json maps projects to boards
+├── scm/            built-in: the repo's PRs/MRs and CI runs, GitHub (gh) or GitLab (glab) picked from the remote; for a self-hosted forge add `open:https://your.host/` to its `plugin.json`
 └── stats-band/     example: a status band with the session's numbers
 ```
 
@@ -39,7 +39,7 @@ Every call that leaves the sandbox needs a permission in `plugin.json`:
 | `app.open` | `open:<path prefix>` |
 | `fs.readText`, `fs.readJson`, `fs.exists` | `read:<path prefix>` |
 | `mcp.register`, `mcp.call` | `mcp:<command prefix>` |
-| `exec.run` | `exec:<command prefix>` (an exact path, e.g. `exec:~/.cargo/bin/deploy`; no shell) |
+| `exec.run` | `exec:<command prefix>` (an exact path, e.g. `exec:~/.cargo/bin/mytool`; no shell) |
 | `board.list`, `board.upsert`, `board.link`, `board.move`, `cardMoved` event | `board` |
 
 ## Notifications (toasts)
@@ -63,3 +63,13 @@ Put Fluent files in `locales/en.ftl`, `locales/pt-BR.ftl`, etc. inside your plug
 
 A denied call throws `MoeError` with the permission it needs. The contract underneath is
 `wit/moe-plugin.wit`.
+
+## Backboard configuration
+
+By default every project goes to the `personal` board. To route projects to other boards, create `~/Library/Application Support/Moe/backboard.json`:
+
+```json
+{ "defaultBoard": "personal", "boards": { "work": ["Api", "Web"] } }
+```
+
+Projects are matched by name, case-insensitively, and use the spelling listed here as their Backboard project.

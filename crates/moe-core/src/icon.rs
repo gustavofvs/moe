@@ -74,7 +74,7 @@ fn appiconset_png(dir: &Path, depth: u8) -> Option<PathBuf> {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|e| e == "png") && is_image(p))
-                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+                .max_by_key(|p| std::fs::metadata(p).map_or(0, |m| m.len()));
             if best.is_some() {
                 return best;
             }
@@ -252,16 +252,16 @@ mod tests {
     #[test]
     fn root_tsx_object_href() {
         let d = tmp("root");
-        put(&d, "app/root.tsx", br#"export const links = () => [{ rel: 'icon', href: 'fav.png' }];"#);
+        put(&d, "app/root.tsx", br"export const links = () => [{ rel: 'icon', href: 'fav.png' }];");
         put(&d, "app/fav.png", PNG);
         assert_eq!(discover(&d), Some(ProjectIcon::File(d.join("app/fav.png"))));
     }
 
     #[test]
     fn hrefs_cannot_escape_or_go_remote() {
-        assert!(href_candidates("../secret.png", "index.html").is_empty());
-        assert!(href_candidates("https://x.dev/a.png", "index.html").is_empty());
-        assert!(href_candidates("//x.dev/a.png", "index.html").is_empty());
+        assert_eq!(href_candidates("../secret.png", "index.html"), [] as [std::string::String; 0]);
+        assert_eq!(href_candidates("https://x.dev/a.png", "index.html"), [] as [std::string::String; 0]);
+        assert_eq!(href_candidates("//x.dev/a.png", "index.html"), [] as [std::string::String; 0]);
         assert_eq!(href_candidates("a.png", "src/index.html"), ["src/a.png", "public/a.png", "a.png"]);
     }
 

@@ -1,5 +1,4 @@
 //! Development artifacts (docs, diagrams, charts, diffs) and inline chart fences.
-//! See docs/claude-desktop-artifacts-re.md for how this maps to Claude Desktop.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,7 +41,7 @@ pub fn parse_chart(json: &str) -> Option<ChartSpec> {
         "pie" | "donut" => ChartKind::Pie,
         _ => ChartKind::Bar,
     };
-    let label = |x: &Value| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string());
+    let label = |x: &Value| x.as_str().map_or_else(|| x.to_string(), str::to_string);
     let points: Vec<(String, f64)> = if let Some(data) = v["data"].as_array() {
         data.iter()
             .filter_map(|d| {

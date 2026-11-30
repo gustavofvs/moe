@@ -265,7 +265,7 @@ pub struct Step {
 pub struct PermOption {
     pub id: String,
     pub name: String,
-    /// allow_once, allow_always, reject_once, reject_always.
+    /// `allow_once`, `allow_always`, `reject_once`, `reject_always`.
     pub kind: String,
 }
 
@@ -517,13 +517,13 @@ pub struct Transcript {
     /// Every artifact version, oldest first.
     #[serde(default)]
     pub artifacts: Vec<crate::Artifact>,
-    /// The agent's plugin band (Claude Code mods' AbovePrompt tree); redrawn live, not saved.
+    /// The agent's plugin band (Claude Code mods' `AbovePrompt` tree); redrawn live, not saved.
     #[serde(skip)]
     pub above_prompt: Option<Value>,
-    /// The agent's MCP servers and their state (Claude's mcp_status), for Conectores.
+    /// The agent's MCP servers and their state (Claude's `mcp_status`), for Conectores.
     #[serde(default)]
     pub mcp: Vec<McpServer>,
-    /// What fills the context window, by category (Claude's get_context_usage).
+    /// What fills the context window, by category (Claude's `get_context_usage`).
     #[serde(default)]
     pub context: Option<ContextUsage>,
     /// Claude Code's background tasks, oldest first (Moe's `_meta.moe.task`); live, not saved.
@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(p.preview(1), None);
         // Saved transcripts from before previews still load.
         let old = json!({"header": "h", "question": "q", "multi": false, "options": [["a", ""]]});
-        assert!(serde_json::from_value::<Question>(old).unwrap().previews.is_empty());
+        assert_eq!(serde_json::from_value::<Question>(old).unwrap().previews, [] as [std::string::String; 0]);
     }
 
     #[test]

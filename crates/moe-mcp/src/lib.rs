@@ -1,7 +1,7 @@
 //! Sessions MCP: lets an agent inside Moe see and drive other Moe sessions.
 //!
 //! Tool names and shapes follow Claude Desktop's `ccd_session`, `ccd_session_mgmt` and
-//! `ccd_turn` servers (docs/claude-desktop-sessions-re.md), so prompts written for
+//! `ccd_turn` servers, so prompts written for
 //! Claude Code transfer. Each agent gets `moe mcp` as a stdio MCP server; that process
 //! forwards calls over a Unix socket to the running app, which owns the sessions.
 

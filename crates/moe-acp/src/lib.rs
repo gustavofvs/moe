@@ -164,7 +164,7 @@ pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path, own_group: boo
 }
 
 /// The user's login-shell PATH (fish, zsh, bash…), read once. Apps opened from Finder or the
-/// Dock get a minimal PATH, and tools set up only in the user's shell (e.g. fish_user_paths with
+/// Dock get a minimal PATH, and tools set up only in the user's shell (e.g. `fish_user_paths` with
 /// Homebrew's rustup) would be missing for agents and gates.
 fn login_path() -> &'static str {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -369,12 +369,9 @@ fn pump(weak: &Weak<Client>, events: &mpsc::UnboundedSender<Event>, reader: impl
             (None, line)
         };
         let Some(client) = weak.upgrade() else { break };
-        let open = match serde_json::from_str::<Value>(raw.trim()) {
-            Ok(msg) => dispatch(weak, events, msg),
-            Err(_) => {
-                tracing::debug!(line = %raw, "non-JSON line from agent");
-                true
-            }
+        let open = if let Ok(msg) = serde_json::from_str::<Value>(raw.trim()) { dispatch(weak, events, msg) } else {
+            tracing::debug!(line = %raw, "non-JSON line from agent");
+            true
         };
         match seq {
             Some(s) => client.seq.store(s, Ordering::Relaxed),
@@ -476,7 +473,7 @@ mod tests {
     #[test]
     fn agents_have_commands_and_codes_round_trip() {
         for a in AgentKind::ALL {
-            assert!(!a.command().0.is_empty());
+            assert_ne!(a.command().0, "");
             assert_eq!(AgentKind::from_code(a.code()), Some(a));
         }
     }

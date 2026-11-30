@@ -11,7 +11,7 @@ default-members = ["crates/moe"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -60,6 +60,27 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 # Hex colors read better without separators.
 unreadable_literal = "allow"
+# Style lints that flag UI and glue code without pointing at bugs.
+many_single_char_names = "allow"
+similar_names = "allow"
+needless_pass_by_value = "allow"
+format_push_string = "allow"
+cast_possible_wrap = "allow"
+type_complexity = "allow"
+used_underscore_binding = "allow"
+unused_self = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+large_types_passed_by_value = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+too_many_arguments = "allow"
+match_same_arms = "allow"
+needless_for_each = "allow"
+return_self_not_must_use = "allow"
+struct_field_names = "allow"
+should_implement_trait = "allow"
+large_enum_variant = "allow"
+comparison_chain = "allow"
 
 # Stable incremental builds: dependencies get no debug info (smaller link step),
 # our crates keep line tables for backtraces.

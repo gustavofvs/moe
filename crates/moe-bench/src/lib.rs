@@ -2,7 +2,7 @@
 //! a change (to itself, a prompt, a model) made agents better or worse.
 //!
 //! A suite is a folder of tasks (bench/tasks). Each task has:
-//! - `task.json`: {"prompt": "...", "check": "shell command, exit 0 = pass", "timeout_secs": 600}
+//! - `task.json`: `{"prompt": "...", "check": "shell command, exit 0 = pass", "timeout_secs": 600}`
 //! - `repo/`: the starting project, copied into a fresh git repo per run
 //! - `hidden/` (optional): files copied in only after the agent is done (tests it cannot see or game)
 //!

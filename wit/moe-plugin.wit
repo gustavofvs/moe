@@ -292,7 +292,7 @@ interface mcp {
 }
 
 /// Runs a program outside the sandbox. Permission: "exec:<command prefix>" ("~/" allowed),
-/// an exact path such as "exec:~/.cargo/bin/deploy", never a bare name or a shell: the
+/// an exact path such as "exec:~/.cargo/bin/mytool", never a bare name or a shell: the
 /// permission is as strong as the program it names.
 interface exec {
     record output {

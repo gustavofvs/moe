@@ -177,7 +177,7 @@ mod tests {
         let mut i = PluginI18n::default();
         i.add_ftl(
             "en",
-            r#"
+            r"
 hello = Hello, { $name }!
 alerts = { $n ->
     [one] { $n } alert
@@ -186,24 +186,24 @@ alerts = { $n ->
 only-en = Fallback works
 btn = Deploy
     .tooltip = Deliver { $tag }
-"#,
+",
         )
         .unwrap();
         i.add_ftl(
             "pt-BR",
-            r#"
+            r"
 hello = Olá, { $name }!
 alerts = { $n ->
     [one] { $n } alerta
    *[other] { $n } alertas
 }
-"#,
+",
         )
         .unwrap();
 
-        assert_eq!(i.format("pt-BR", "hello", &[s_arg("name", "Deploy")]), "Olá, Deploy!");
-        assert_eq!(i.format("pt", "hello", &[s_arg("name", "Deploy")]), "Olá, Deploy!");
-        assert_eq!(i.format("en", "hello", &[s_arg("name", "Deploy")]), "Hello, Deploy!");
+        assert_eq!(i.format("pt-BR", "hello", &[s_arg("name", "Ana")]), "Olá, Ana!");
+        assert_eq!(i.format("pt", "hello", &[s_arg("name", "Ana")]), "Olá, Ana!");
+        assert_eq!(i.format("en", "hello", &[s_arg("name", "Ana")]), "Hello, Ana!");
         assert_eq!(i.format("pt-BR", "alerts", &[n_arg("n", 1.0)]), "1 alerta");
         assert_eq!(i.format("pt-BR", "alerts", &[n_arg("n", 3.0)]), "3 alertas");
         assert_eq!(i.format("en", "alerts", &[n_arg("n", 1.0)]), "1 alert");

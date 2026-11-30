@@ -7,6 +7,7 @@
 /plugins/*/dist
 # Agent worktrees (Claude Code isolation)
 /.claude/worktrees/
-# Deploy plugin: internal, not published (builds locally when plugins/deploy exists).
-/plugins/deploy/
-/assets/plugins/deploy.*
+# Private plugins named plugins/private-*: built by build-plugins.sh when present, never tracked.
+/plugins/private-*/
+/assets/plugins/private-*
+.DS_Store

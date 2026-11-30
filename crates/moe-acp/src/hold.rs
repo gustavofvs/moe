@@ -24,7 +24,7 @@ const JOURNAL_CAP: usize = 64 << 20;
 /// How long a holder whose agent exited waits for a Moe to collect the exit notice.
 const GRACE: Duration = Duration::from_secs(600);
 /// An agent nobody is attached to and that said nothing for this long is stopped
-/// (MOE_HOLD_IDLE_TTL, seconds, overrides it).
+/// (`MOE_HOLD_IDLE_TTL`, seconds, overrides it).
 const IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
 fn home() -> PathBuf {
@@ -407,7 +407,7 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
 
         let (c2, mut rx2) = Client::attach(&sock, 1).unwrap();
         assert!(matches!(next(&mut rx2), Event::Update(v) if v["n"] == 2), "only lines after seq 1 are replayed");
-        let _ = c2.request("ping", json!({}));
+        drop(c2.request("ping", json!({})));
         assert!(matches!(next(&mut rx2), Event::Orphan(v) if v["id"] == 99));
         assert!(matches!(next(&mut rx2), Event::Exited(_)));
         server.join().unwrap();

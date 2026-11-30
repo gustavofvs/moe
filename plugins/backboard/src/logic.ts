@@ -3,18 +3,30 @@
 /** Backboard status for each Moe kanban lane. */
 export const STATUS: Record<string, string> = { inbox: "inbox", building: "now", validating: "now", needs_you: "waiting", ready: "now", done: "done" };
 
-/** The product names Backboard's acme board accepts as project. */
-const ACME = ["Pack", "Hub", "Portal", "Chat", "Data", "Input", "Mono", "Knot", "Uno", "Universo", "Sorte", "Disparador", "Infra", "Email"];
+/** Optional ~/Library/Application Support/Moe/backboard.json: Backboard boards and the projects each one accepts. */
+export interface Config {
+  /** Board for projects no entry lists. */
+  defaultBoard?: string;
+  /** Board name → project names it accepts, e.g. { "work": ["Api", "Web"] }. */
+  boards?: Record<string, string[]>;
+}
+
+export const DEFAULT_BOARD = "personal";
+
+/** The board and Backboard project name for a Moe project: a listed project keeps the listed spelling. */
+export function route(project: string, cfg: Config | undefined): { board: string; label: string; listed: boolean } {
+  for (const [board, names] of Object.entries(cfg?.boards ?? {})) {
+    const hit = names.find((n) => n.toLowerCase() === project.toLowerCase());
+    if (hit) return { board, label: hit, listed: true };
+  }
+  return { board: cfg?.defaultBoard ?? DEFAULT_BOARD, label: project.charAt(0).toUpperCase() + project.slice(1), listed: false };
+}
 
 /** Backboard's convention: a short title, at most 70 characters. */
 export const fitTitle = (t: string): string => {
   const s = t.trim().replace(/\s+/g, " ");
   return s.length <= 70 ? s : `${s.slice(0, 69).trimEnd()}…`;
 };
-
-/** Backboard's project name: the product on acme, the repo/app name (capitalised) on personal work. */
-export const projectLabel = (project: string, acme: boolean): string =>
-  (acme && ACME.find((p) => p.toLowerCase() === project.toLowerCase())) || project.charAt(0).toUpperCase() + project.slice(1);
 
 export const sameProject = (a: string | undefined, b: string): boolean => (a ?? "").toLowerCase() === b.toLowerCase();
 

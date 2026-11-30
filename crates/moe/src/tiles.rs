@@ -189,7 +189,7 @@ impl Layout {
     }
 
     /// Moves the splitter after child `index` of stack `stack` so it sits at `frac`
-    /// (0..1) of the stack's length. Neighbours share their flex; none goes below MIN_FLEX.
+    /// (0..1) of the stack's length. Neighbours share their flex; none goes below `MIN_FLEX`.
     pub fn drag(&mut self, stack: u64, index: usize, frac: f32) {
         fn find(n: &mut Node, id: u64) -> Option<&mut Vec<Node>> {
             let Node::Stack { id: sid, children, .. } = n else { return None };
