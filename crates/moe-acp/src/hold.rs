@@ -431,6 +431,54 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A kill must end the agent's descendants too (`claude`, MCP servers), not only the adapter.
+    /// `term_group` only acts in a group leader, so the holder runs as its own process (as `spawn` does).
+    #[test]
+    fn kill_ends_the_agents_descendants() {
+        // The child holder gets the folder through the env (its pid differs from ours).
+        let child_dir = std::env::var_os("MOE_TEST_HOLDER").map(PathBuf::from);
+        let dir = child_dir.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("moe-hold-group-{}", std::process::id())));
+        let sock = dir.join("h.sock");
+        if child_dir.is_some() {
+            // Child mode: this process is the holder; the agent leaves a grandchild behind.
+            let agent = format!(r#"echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'; sleep {} & read l"#, std::env::var("MOE_TEST_SLEEP").unwrap());
+            serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent], Duration::from_secs(600)).unwrap();
+            return;
+        }
+        // A sleep length unique to this run, so a leftover from another run is not mistaken for ours.
+        let secs = (1000 + std::process::id() % 5000).to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hold::tests::kill_ends_the_agents_descendants", "--nocapture"])
+            .env("MOE_TEST_HOLDER", &dir)
+            .env("MOE_TEST_SLEEP", &secs)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        while !alive_at(&sock) {
+            assert!(t.elapsed() < Duration::from_secs(10), "holder did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (c, mut rx) = Client::attach(&sock, 0).unwrap();
+        assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 1));
+        let grandchild = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(grandchild(), "the agent's grandchild should be running");
+        c.terminate();
+        let t = Instant::now();
+        while grandchild() {
+            assert!(t.elapsed() < Duration::from_secs(5), "grandchild survived the kill");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(holder.wait().unwrap().success(), "the holder exits cleanly after the kill");
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Moe restarts in the middle of a turn and the turn ends while no client is attached:
     /// the next attach, from the seq Moe saved, still gets the turn's end.
     #[test]

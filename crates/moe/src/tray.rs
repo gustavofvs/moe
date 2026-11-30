@@ -35,13 +35,15 @@ pub struct Snapshot {
     pub needs_you: Vec<CardRow>,
     /// Sum of the worker limits of the projects that have workers running.
     pub wip_limit: i64,
+    /// Cards in WIP (a worker holds them: building, validating, needs_you), as the board counts them.
+    pub wip: usize,
     /// With the window closed (no sessions loaded): live holders, i.e. agents still working.
     pub holders: usize,
 }
 
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { lang: Lang::En, sessions: vec![], needs_you: vec![], wip_limit: 0, holders: 0 }
+        Self { lang: Lang::En, sessions: vec![], needs_you: vec![], wip_limit: 0, wip: 0, holders: 0 }
     }
 }
 
@@ -49,7 +51,6 @@ impl Default for Snapshot {
 pub enum Act {
     Focus(u64),
     Open,
-    CloseWindow,
     /// Quit Moe, agents keep running under their holders.
     QuitApp,
     QuitAll,
@@ -74,17 +75,13 @@ impl Snapshot {
         self.sessions.iter().filter(|s| s.active).count() + self.holders
     }
 
-    fn workers(&self) -> usize {
-        self.sessions.iter().filter(|s| s.active && s.worker).count()
-    }
-
     pub fn needs_user(&self) -> bool {
         !self.needs_you.is_empty() || self.sessions.iter().any(|s| s.waiting)
     }
 
     pub fn model(&self) -> Model {
         let i = I18n::new(self.lang);
-        let (n, w) = (self.running(), self.workers());
+        let (n, w) = (self.running(), self.wip);
         let counts = (w > 0).then(|| format!("{w}/{}", self.wip_limit));
         let title = [self.needs_user().then(|| "●".to_string()), counts].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let header = if self.holders > 0 && self.sessions.is_empty() {
@@ -103,7 +100,6 @@ impl Snapshot {
         entries.extend([
             Entry::Separator,
             Entry::Item(i.t("tray-open"), Act::Open),
-            Entry::Item(i.t("tray-close-window"), Act::CloseWindow),
             Entry::Item(i.t("tray-quit-app"), Act::QuitApp),
             Entry::Item(i.t("tray-quit-all"), Act::QuitAll),
         ]);
@@ -133,7 +129,6 @@ impl Moe {
     pub fn tray_snapshot(&self) -> Snapshot {
         let cards = crate::store::with("cards", |db| db.cards(None)).unwrap_or_default();
         let name = |p: &str| Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().into_owned());
-        let mut projects: Vec<String> = vec![];
         let mut sessions = vec![];
         for s in self.sessions.iter().filter(|s| !s.archived) {
             let active = s.running || s.connecting || s.t.awake.is_some();
@@ -143,9 +138,6 @@ impl Moe {
             }
             let card = s.card_id.and_then(|id| cards.iter().find(|c| c.id == id));
             let project = card.map_or_else(|| s.cwd.to_string_lossy().into_owned(), |c| c.project.clone());
-            if active && s.role == "worker" && !projects.contains(&project) {
-                projects.push(project.clone());
-            }
             sessions.push(SessionRow { id: s.id, title: s.title.clone(), project: name(&project), worker: s.role == "worker", active, waiting });
         }
         let needs_you = cards
@@ -153,8 +145,17 @@ impl Moe {
             .filter(|c| c.lane == "needs_you")
             .map(|c| CardRow { id: c.id, title: c.title.clone(), session: self.sessions.iter().find(|s| c.session_key.as_deref() == Some(s.key.as_str())).map(|s| s.id) })
             .collect();
-        let wip_limit = projects.iter().map(|p| crate::orchestra::wip_limit(Path::new(p))).sum();
-        Snapshot { lang: self.i18n.lang, sessions, needs_you, wip_limit, holders: 0 }
+        // As the board: cards in WIP over each such project's limit.
+        let mut by_project: Vec<(&str, usize)> = vec![];
+        for c in cards.iter().filter(|c| c.in_wip()) {
+            match by_project.iter_mut().find(|(p, _)| *p == c.project) {
+                Some((_, n)) => *n += 1,
+                None => by_project.push((&c.project, 1)),
+            }
+        }
+        let wip_limit = by_project.iter().map(|(p, _)| crate::orchestra::wip_limit(Path::new(p))).sum();
+        let wip = by_project.iter().map(|(_, n)| n).sum();
+        Snapshot { lang: self.i18n.lang, sessions, needs_you, wip_limit, wip, holders: 0 }
     }
 }
 
@@ -294,13 +295,6 @@ mod native {
                     }
                 });
             }
-            Act::CloseWindow => {
-                let _ = cx.update(|cx| {
-                    for w in cx.windows() {
-                        let _ = w.update(cx, |_, window, _| window.remove_window());
-                    }
-                });
-            }
             Act::QuitApp => cx.update(|cx| cx.quit()),
             Act::QuitAll => quit_all(snap, cx).await,
         }
@@ -375,7 +369,7 @@ mod tests {
 
     #[test]
     fn workers_show_count_over_limit() {
-        let s = Snapshot { sessions: vec![row(1, true, true, false), row(2, true, true, false), row(3, true, false, false)], wip_limit: 3, ..Default::default() };
+        let s = Snapshot { sessions: vec![row(1, true, true, false), row(2, true, true, false), row(3, true, false, false)], wip_limit: 3, wip: 2, ..Default::default() };
         let m = s.model();
         assert_eq!(m.title, "2/3");
         assert_eq!(m.entries[0], Entry::Header("3 sessions running · 2/3 workers".into()));
@@ -388,6 +382,7 @@ mod tests {
             sessions: vec![row(1, true, true, false)],
             needs_you: vec![CardRow { id: 7, title: "Pick".into(), session: Some(1) }, CardRow { id: 8, title: "Other".into(), session: None }],
             wip_limit: 3,
+            wip: 1,
             ..Default::default()
         };
         let m = s.model();
@@ -401,8 +396,8 @@ mod tests {
 
     #[test]
     fn menu_ends_with_the_three_actions() {
-        let tail: Vec<_> = Snapshot::default().model().entries.into_iter().rev().take(5).collect();
-        assert_eq!(tail[4], Entry::Separator);
+        let tail: Vec<_> = Snapshot::default().model().entries.into_iter().rev().take(4).collect();
+        assert_eq!(tail[3], Entry::Separator);
         assert_eq!(tail[0], Entry::Item("Quit Moe and all agents…".into(), Act::QuitAll));
         assert_eq!(tail[1], Entry::Item("Quit Moe only (agents keep running)".into(), Act::QuitApp));
     }
@@ -414,9 +409,16 @@ mod tests {
         // Item 0 was session 1 on screen; in the rebuilt menu it would have been "Open Moe".
         assert_eq!(act_at(&before, 0), Some(Act::Focus(1)));
         assert_eq!(act_at(&after, 0), Some(Act::Open));
-        assert_eq!(act_at(&before, 4), Some(Act::QuitAll));
-        assert_eq!(act_at(&before, 5), None);
+        assert_eq!(act_at(&before, 3), Some(Act::QuitAll));
+        assert_eq!(act_at(&before, 4), None);
         assert_eq!(act_at(&before, -1), None);
+    }
+
+    #[test]
+    fn idle_workers_in_wip_still_count() {
+        // Three cards held by workers sitting in review/needs_you: the board says 3/3, so does the tray.
+        let s = Snapshot { wip: 3, wip_limit: 3, ..Default::default() };
+        assert_eq!(s.model().title, "3/3");
     }
 
     #[test]

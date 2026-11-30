@@ -496,7 +496,6 @@ tray-idle = Nenhuma sessão rodando
 tray-needs = Precisa de você: #{ $id } { $title }
 tray-session-needs = Esperando você: { $title }
 tray-open = Abrir o Moe
-tray-close-window = Só fechar a janela (os agentes continuam)
 tray-quit-all = Sair do Moe e de todos os agentes…
 tray-confirm-title = Sair do Moe e parar todos os agentes?
 tray-confirm-body = { $n ->
