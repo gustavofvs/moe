@@ -13,7 +13,7 @@ pub struct LimitWindow {
     pub utilization: f32,
     /// Unix timestamp in seconds when this window resets, if known.
     pub resets_at: Option<i64>,
-    /// Optional status from `rate_limit_event` ("allowed", "allowed_warning", "rejected").
+    /// Optional status from `rate_limit_event` ("allowed", `allowed_warning`, "rejected").
     pub status: Option<String>,
 }
 
