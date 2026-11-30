@@ -219,7 +219,9 @@ fn script_command(script: &str, project: &Path, dir: &Path, branch: &str, card: 
 /// Runs one script and logs its output; Err says why it failed (non-zero exit, timeout). Blocking.
 fn run_script(kind: &str, script: &str, timeout: Option<u64>, project: &Path, dir: &Path, branch: &str, card: i64) -> Result<(), String> {
     use std::io::Read;
-    let mut child = script_command(script, project, dir, branch, card).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{kind} script did not start: {e}"))?;
+    use std::os::unix::process::CommandExt;
+    // Own process group, so a timeout can kill the grandchildren too (cp, sleep) that hold the pipes.
+    let mut child = script_command(script, project, dir, branch, card).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{kind} script did not start: {e}"))?;
     // Drained on threads so a chatty script can't fill the pipe and stall.
     let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || r.map(|mut r| { let mut b = String::new(); let _ = r.read_to_string(&mut b); b }).unwrap_or_default());
     let (out, err) = (drain(child.stdout.take().map(|r| Box::new(r) as _)), drain(child.stderr.take().map(|r| Box::new(r) as _)));
@@ -228,6 +230,7 @@ fn run_script(kind: &str, script: &str, timeout: Option<u64>, project: &Path, di
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
             Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(format!("{kind} script timed out after {}s", timeout.unwrap_or(600)));
@@ -451,6 +454,7 @@ fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str)
     } else {
         String::new()
     };
+    let run = worktree_scripts(dir).and_then(|w| w.run).map(|r| format!("\n- This project's run command (dev server etc.): `{r}`; start it with run_in_terminal when you need it running.")).unwrap_or_default();
     format!(
         "You are a Moe worker on card #{id} \"{title}\". You work only in your own git worktree {dir} on branch {branch}; do not touch other checkouts.
 
@@ -464,7 +468,7 @@ How to work:
 - Moe already mirrors this card to Backboard and keeps the task in sync. Do not call Backboard's add_task or update_task for it, whatever other instructions say about starting work there.
 - Commit your work on your branch with clear messages.
 - When it is done and your own checks pass, call board_move with card={id}, lane=\"validating\", epoch={epoch}, and a note saying what changed and what you verified. Moe then runs the project's gates and a clean-context reviewer reads your diff.
-- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}",
+- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}{run}",
         id = card.id,
         title = card.title,
         dir = dir.display(),
@@ -1176,7 +1180,21 @@ mod tests {
         std::fs::write(d.join(".moe/worktree.toml"), "setup = 'echo boom >&2; exit 3'").unwrap();
         assert!(setup_worktree(Path::new("/x"), &d, "b", 1).unwrap().contains("boom"));
         std::fs::write(d.join(".moe/worktree.toml"), "setup = 'sleep 5'\ntimeout = 1").unwrap();
+        let t = std::time::Instant::now();
         assert!(setup_worktree(Path::new("/x"), &d, "b", 1).unwrap().contains("timed out"));
+        assert!(t.elapsed().as_secs() < 3, "the grandchild sleep must die with the script");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn brief_mentions_the_run_command_only_when_set() {
+        let d = std::env::temp_dir().join(format!("moe-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        let card = Card::default();
+        assert!(!worker_prompt(&card, &d, "b", 1, "x").contains("run command"));
+        std::fs::write(d.join(".moe/worktree.toml"), "run = 'npm run dev'").unwrap();
+        assert!(worker_prompt(&card, &d, "b", 1, "x").contains("run command (dev server etc.): `npm run dev`"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
