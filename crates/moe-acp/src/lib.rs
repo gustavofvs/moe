@@ -148,15 +148,15 @@ pub(crate) fn tail_collector(mut stderr: impl Read + Send + 'static) -> Arc<Mute
 }
 
 /// Starts the agent process with piped stdio and the usual PATH.
-pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path) -> Result<Child> {
+/// `own_group`: the agent leads its own process group, so its descendants can be killed with it.
+pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path, own_group: bool) -> Result<Child> {
     let exe = which(bin).ok_or_else(|| AcpError::NotFound(bin.to_string()))?;
-    let child = Command::new(exe)
-        .args(args)
-        .current_dir(cwd)
-        .env("PATH", search_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let mut cmd = Command::new(exe);
+    cmd.args(args).current_dir(cwd).env("PATH", search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
+    let child = cmd
         .spawn()
         .map_err(|source| AcpError::Spawn { bin: bin.to_string(), source })?;
     tracing::info!(bin = %bin, ?args, cwd = %cwd.display(), "agent process started");
@@ -242,7 +242,7 @@ impl Client {
 
     /// Starts any ACP agent program.
     pub fn spawn_command(bin: &str, args: &[String], cwd: &Path, events: mpsc::UnboundedSender<Event>) -> Result<Arc<Self>> {
-        let mut child = start_child(bin, args, cwd)?;
+        let mut child = start_child(bin, args, cwd, false)?;
         let stdin = child.stdin.take().ok_or(AcpError::Pipe("stdin"))?;
         let stdout = child.stdout.take().ok_or(AcpError::Pipe("stdout"))?;
         let stderr = child.stderr.take().ok_or(AcpError::Pipe("stderr"))?;

@@ -188,7 +188,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     if alive_at(sock) {
         return Err(AcpError::Hold(format!("{} already has a holder", sock.display())));
     }
-    let mut child = start_child(program, args, cwd)?;
+    let mut child = start_child(program, args, cwd, true)?;
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or(AcpError::Pipe("stdin"))?));
     let stdout = child.stdout.take().ok_or(AcpError::Pipe("stdout"))?;
     let tail = tail_collector(child.stderr.take().ok_or(AcpError::Pipe("stderr"))?);
@@ -249,7 +249,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
         if !expired && st.exit.is_none() && st.client.is_none() && st.last_activity.elapsed() > idle_ttl {
             tracing::info!(idle_secs = st.last_activity.elapsed().as_secs(), "idle TTL reached with no client; stopping the agent");
             expired = true;
-            let _ = child.lock().unwrap().kill();
+            kill_agent(&child);
         }
     }
     let _ = std::fs::remove_file(sock);
@@ -257,18 +257,17 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     Ok(())
 }
 
-/// SIGTERM to the agent's descendants (`claude`, its MCP servers: killing only the adapter leaves
-/// them behind). They share the holder's process group (`spawn` makes it the leader), so the
-/// holder ignores the signal first; a holder started by hand in someone's shell is left alone.
+/// Ends the agent and everything it started (`claude`, its MCP servers): killing only the adapter
+/// leaves them behind. The agent leads its own process group (see `start_child`); SIGKILL, because
+/// a SIGTERM can be ignored (an ignored signal is inherited by every descendant).
 #[allow(unsafe_code)]
-fn term_group() {
-    // SAFETY: plain libc calls with no pointers; ignoring SIGTERM only affects this holder, and the agent was spawned before.
-    unsafe {
-        if libc::getpgrp() == libc::getpid() {
-            libc::signal(libc::SIGTERM, libc::SIG_IGN);
-            libc::killpg(libc::getpgrp(), libc::SIGTERM);
-        }
+fn kill_agent(child: &Mutex<std::process::Child>) {
+    let mut c = child.lock().unwrap();
+    if let Ok(pid) = i32::try_from(c.id()) {
+        // SAFETY: a plain libc call with no pointers; the group is the agent's own, never the holder's.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
     }
+    let _ = c.kill();
 }
 
 fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>) -> std::io::Result<()> {
@@ -312,8 +311,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
             // Moe asked for it, so it already knows: without this the holder lingers GRACE with a live socket
             // and the next connect attaches to the dead agent ("agent exited" on the first message).
             state.lock().unwrap().delivered = true;
-            let _ = child.lock().unwrap().kill();
-            term_group();
+            kill_agent(child);
             continue;
         }
         state.lock().unwrap().last_activity = Instant::now();
@@ -431,50 +429,40 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A kill must end the agent's descendants too (`claude`, MCP servers), not only the adapter.
-    /// `term_group` only acts in a group leader, so the holder runs as its own process (as `spawn` does).
+    /// A kill must end the agent's descendants too (`claude`, MCP servers), not only the adapter,
+    /// even when SIGTERM is ignored in the environment (the grandchild inherits that).
     #[test]
     fn kill_ends_the_agents_descendants() {
-        // The child holder gets the folder through the env (its pid differs from ours).
-        let child_dir = std::env::var_os("MOE_TEST_HOLDER").map(PathBuf::from);
-        let dir = child_dir.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("moe-hold-group-{}", std::process::id())));
-        let sock = dir.join("h.sock");
-        if child_dir.is_some() {
-            // Child mode: this process is the holder; the agent leaves a grandchild behind.
-            let agent = format!(r#"echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'; sleep {} & read l"#, std::env::var("MOE_TEST_SLEEP").unwrap());
-            serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent], Duration::from_secs(600)).unwrap();
-            return;
-        }
-        // A sleep length unique to this run, so a leftover from another run is not mistaken for ours.
-        let secs = (1000 + std::process::id() % 5000).to_string();
+        let dir = std::env::temp_dir().join(format!("moe-hold-group-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "hold::tests::kill_ends_the_agents_descendants", "--nocapture"])
-            .env("MOE_TEST_HOLDER", &dir)
-            .env("MOE_TEST_SLEEP", &secs)
-            .process_group(0)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let t = Instant::now();
+        let sock = dir.join("h.sock");
+        // A sleep length unique to this run, so a leftover from another run is not mistaken for ours.
+        let secs = 1000 + std::process::id() % 5000;
+        let server = {
+            let (sock, dir) = (sock.clone(), dir.clone());
+            // `trap '' TERM`: the grandchild ignores SIGTERM, as under a runner that does.
+            let agent = format!(r#"trap '' TERM; echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'; sleep {secs} & read l"#);
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent], Duration::from_secs(600)).unwrap())
+        };
         while !alive_at(&sock) {
-            assert!(t.elapsed() < Duration::from_secs(10), "holder did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
         let (c, mut rx) = Client::attach(&sock, 0).unwrap();
         assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 1));
         let grandchild = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(grandchild(), "the agent's grandchild should be running");
-        c.terminate();
         let t = Instant::now();
-        while grandchild() {
-            assert!(t.elapsed() < Duration::from_secs(5), "grandchild survived the kill");
-            std::thread::sleep(Duration::from_millis(50));
+        while !grandchild() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the agent's grandchild never started");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(holder.wait().unwrap().success(), "the holder exits cleanly after the kill");
+        c.terminate();
+        drop(c);
+        let t = Instant::now();
+        while grandchild() || !server.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(5), "grandchild or holder survived the kill");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
