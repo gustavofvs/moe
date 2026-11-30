@@ -16,6 +16,7 @@ mod tiles;
 mod toast;
 mod tray;
 mod session;
+mod slash;
 mod settings;
 mod settings_window;
 mod spinner;

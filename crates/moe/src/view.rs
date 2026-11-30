@@ -3382,22 +3382,25 @@ impl Moe {
                     .with_animation(eid("att", n as u64), Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()), |el, v| el.opacity(v)),
             );
         }
-        // "/" lists commands: Moe's own first, then the agent's, filtered by what is typed.
         let typed = self.composer.read(cx).value().to_string();
-        let slash = (typed.starts_with('/') && !typed.contains(' ')).then(|| {
-            let q = typed.trim_start_matches('/').to_lowercase();
-            let mut cmds: Vec<(String, String)> = vec![("clear".into(), i.t("cmd-clear"))];
-            if let Some(s) = self.cur() {
-                cmds.extend(s.t.commands.iter().filter(|c| c.as_str() != "clear").map(|c| (c.clone(), String::new())));
-            }
-            cmds.retain(|(c, _)| c.to_lowercase().starts_with(&q) || (!q.is_empty() && c.to_lowercase().contains(&q)));
-            cmds.truncate(8);
-            cmds
-        });
-        let slash_list = slash.filter(|c| !c.is_empty()).map(|cmds| {
-            let mut list = v_flex().mb(z(6.)).p(z(4.)).rounded(z(12.)).border_1().border_color(p.border).bg(p.card).shadow(p.card_shadow());
-            for (n, (name, desc)) in cmds.into_iter().enumerate() {
-                let fill = if name == "clear" { "/clear".to_string() } else { format!("/{name} ") };
+        // "/" lists the agent's commands and skills (slash.rs); Up/Down/Enter/Tab/Esc are caught below.
+        let slash_list = Some(self.slash_items(cx)).filter(|c| !c.is_empty()).map(|cmds| {
+            let sel = self.slash_sel.min(cmds.len() - 1);
+            let mut list = v_flex()
+                .id("slash-list")
+                .mb(z(6.))
+                .p(z(4.))
+                .rounded(z(12.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card)
+                .shadow(p.card_shadow())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.slash_open = false;
+                    cx.notify();
+                }));
+            for (n, c) in cmds.into_iter().enumerate() {
+                let desc = if c.hint.is_empty() { c.description } else { format!("{} {}", c.hint, c.description) };
                 list = list.child(
                     h_flex()
                         .id(eid("slash", n as u64))
@@ -3406,16 +3409,11 @@ impl Moe {
                         .py(z(6.))
                         .rounded(z(8.))
                         .cursor_pointer()
+                        .when(n == sel, |d| d.bg(p.hover))
                         .hover(move |st| st.bg(p.hover))
-                        .child(div().text_size(z(14.)).text_color(p.text).child(format!("/{name}")))
+                        .child(div().flex_none().text_size(z(14.)).text_color(p.text).child(format!("/{}", c.name)))
                         .child(div().min_w_0().truncate().text_size(z(13.)).text_color(p.subtle).child(desc))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let v = fill.clone();
-                            this.composer.update(cx, |s, cx| {
-                                s.set_value(v, window, cx);
-                                s.focus(window, cx);
-                            });
-                        })),
+                        .on_click(cx.listener(move |this, _, window, cx| this.slash_pick(n, window, cx))),
                 );
             }
             list
@@ -3451,6 +3449,22 @@ impl Moe {
                     .shadow(p.card_shadow())
                     .overflow_hidden()
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths(), cx)))
+                    .capture_action(cx.listener(|this, _: &input::MoveUp, _, cx| this.slash_key(cx, |t, cx| t.slash_move(-1, cx))))
+                    .capture_action(cx.listener(|this, _: &input::MoveDown, _, cx| this.slash_key(cx, |t, cx| t.slash_move(1, cx))))
+                    .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
+                        this.slash_key(cx, |t, cx| {
+                            t.slash_open = false;
+                            cx.notify();
+                        })
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::Enter, window, cx| {
+                        let sel = this.slash_sel;
+                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx))
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
+                        let sel = this.slash_sel;
+                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx))
+                    }))
                     .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                         if this.paste_image(cx) {
                             cx.stop_propagation();

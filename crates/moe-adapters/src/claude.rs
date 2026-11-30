@@ -68,6 +68,11 @@ fn ask_status(w: &Mutex<ChildStdin>) {
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-st-ctx-{n}"), "request": {"subtype": "get_context_usage"}}));
 }
 
+/// Asks for the slash commands and skills with their descriptions (the init message lists bare names).
+fn ask_commands(w: &Mutex<ChildStdin>) {
+    write_line(w, &json!({"type": "control_request", "request_id": format!("moe-cmds-{}", next_id()), "request": {"subtype": "initialize"}}));
+}
+
 /// A random v4-shaped uuid, for the steer's echo (no uuid crate for one id).
 fn uuid4() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -183,6 +188,7 @@ impl Claude {
         );
         ask_ui(&me.stdin);
         ask_status(&me.stdin);
+        ask_commands(&me.stdin);
         Ok(me)
     }
 }
@@ -686,6 +692,14 @@ impl Translate {
                     }
                     reply(Ok(json!({"applied": true})));
                     t.finish();
+                    return;
+                }
+                if rid.starts_with("moe-cmds-") {
+                    if r["subtype"] == "success" {
+                        let cmds = r["response"]["commands"].clone();
+                        tracing::info!(commands = cmds.as_array().map_or(0, Vec::len), "claude commands with descriptions");
+                        self.up(json!({"sessionUpdate": "available_commands_update", "availableCommands": cmds}));
+                    }
                     return;
                 }
                 if rid.starts_with("moe-st-mcp") && r["subtype"] == "success" {
