@@ -78,7 +78,8 @@ export const errorText = (stdout: string, stderr: string): string =>
 /** Toast for the CI run on `branch`: sticky + indeterminate while it runs, then green/red once it ends. `prev` is the
  * status the plugin last saw for that run, so a run that was already finished when the plugin started stays quiet. */
 export type CiToast = { state: "running" | "success" | "failed"; id: number };
-export const ciToast = (run: Pipeline | undefined, prev: CiToast | undefined): CiToast | undefined => {
+export const ciToast = (run: Pipeline | undefined, prev: CiToast | undefined, refreshFailed = false): CiToast | undefined => {
+  if (refreshFailed) return prev; // no fresh data: keep the toast and the remembered run until a refresh works
   if (!run) return undefined;
   if (["running", "pending", "created", "preparing", "waiting_for_resource", "scheduled"].includes(run.status)) return { state: "running", id: run.id };
   if ((run.status === "success" || run.status === "failed") && prev?.state === "running" && prev.id === run.id) return { state: run.status, id: run.id };

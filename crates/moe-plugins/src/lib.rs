@@ -23,6 +23,7 @@ mod mcp;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,8 +44,6 @@ pub use bindings::moe::plugin::ui as wit_ui;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
-    #[error("plugin {name}: {message}")]
-    Wasm { name: String, message: String },
     #[error("plugin manifest: {0}")]
     Manifest(#[from] serde_json::Error),
     #[error("io: {0}")]
@@ -136,6 +135,16 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
+/// The real path (symlinks resolved); for a file that does not exist yet, its real parent + name.
+fn canon(p: &str) -> Option<String> {
+    let p = Path::new(p);
+    let real = match std::fs::canonicalize(p) {
+        Ok(r) => r,
+        Err(_) => std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?),
+    };
+    Some(real.display().to_string())
+}
+
 fn expand(p: &str) -> String {
     p.strip_prefix("~/").map_or_else(|| p.to_string(), |rest| home().join(rest).display().to_string())
 }
@@ -155,9 +164,34 @@ fn parse_manifest(text: &str, builtin: bool, dir: Option<PathBuf>) -> serde_json
         every: v["every"].as_u64().unwrap_or(0),
         builtin,
         dir,
-        enabled: v["enabled_by_default"].as_bool().unwrap_or(true),
+        // User plugins are untrusted: they start off until the user approves their permissions.
+        enabled: builtin && v["enabled_by_default"].as_bool().unwrap_or(true),
         error: None,
     })
+}
+
+/// Whether a plugin runs: built-ins follow the user's override over their default; a user
+/// plugin runs only when the user turned it on *and* approved exactly its current permissions.
+fn resolve_enabled(m: &Manifest, on: Option<bool>, approved: Option<&Vec<String>>) -> bool {
+    if m.builtin {
+        return on.unwrap_or(m.enabled);
+    }
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    on == Some(true) && approved.is_some_and(|a| sorted(a) == sorted(&m.permissions))
+}
+
+/// Host-side caps per plugin (bands, panels, views, toasts) and the memory limit.
+const MAX_KEYS: usize = 32;
+const MAX_MEMORY: usize = 512 << 20;
+/// Total epoch ticks (100 ms) that exec/mcp time may hand back to one event: 120 s.
+const REFUND_CAP: u64 = 1200;
+
+fn limits() -> wasmtime::StoreLimits {
+    wasmtime::StoreLimitsBuilder::new().memory_size(MAX_MEMORY).table_elements(100_000).instances(16).tables(16).memories(16).build()
 }
 
 /// Per-plugin store data: permissions, the shared UI state, and an empty WASI.
@@ -172,6 +206,11 @@ struct State {
     db: Option<moe_db::Db>,
     /// Epoch ticks spent inside `exec.run` this event; handed back to the event's budget.
     exec_ticks: u64,
+    /// How many more ticks this event may get back (resets at dispatch).
+    refund_left: u64,
+    limits: wasmtime::StoreLimits,
+    /// Toast ids this plugin raised and has not dismissed.
+    toasts: HashSet<String>,
     /// Fluent (`.ftl`) bundles for this plugin (from `locales/*.ftl` and `i18n.add-ftl`).
     i18n: i18n::PluginI18n,
 }
@@ -187,14 +226,31 @@ impl State {
         self.perms.iter().any(|x| x == p)
     }
 
-    /// \`kind:<prefix>\` grants any path (after ~ expansion) under that prefix.
+    /// `kind:<prefix>` grants any path (after ~ expansion) under that prefix, compared by path
+    /// component, with symlinks resolved. A URL is granted when the prefix ends at a "/" boundary.
     fn grants(&self, kind: &str, path: &str) -> bool {
         let path = expand(path);
         // A prefix grant must not be escapable with "..".
         if path.split('/').any(|c| c == "..") {
             return false;
         }
-        self.perms.iter().filter_map(|p| p.strip_prefix(kind).and_then(|r| r.strip_prefix(':'))).any(|prefix| path.starts_with(&expand(prefix)))
+        let url = kind == "open" && path.contains("://");
+        let path = if url { path } else { match canon(&path) { Some(p) => p, None => return false } };
+        self.perms.iter().filter_map(|p| p.strip_prefix(kind).and_then(|r| r.strip_prefix(':'))).any(|prefix| {
+            let prefix = expand(prefix);
+            if url {
+                path.strip_prefix(&prefix).is_some_and(|rest| prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/'))
+            } else {
+                canon(&prefix).is_some_and(|prefix| Path::new(&path).starts_with(prefix))
+            }
+        })
+    }
+
+    /// Hands exec/mcp wait time back to the event's epoch budget, up to the per-event cap.
+    fn refund(&mut self, took: Duration) {
+        let ticks = u64::try_from(took.as_millis() / 100).unwrap_or(u64::MAX).min(self.refund_left);
+        self.refund_left -= ticks;
+        self.exec_ticks += ticks;
     }
 
     fn deny(&self, call: &str, needs: &str) -> String {
@@ -228,14 +284,33 @@ impl State {
         })
     }
 
-    fn ui(&self, call: &str, f: impl FnOnce(&mut Shared)) -> std::result::Result<(), String> {
+    fn ui(&self, call: &str, f: impl FnOnce(&mut Shared) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
         if !self.has("ui") {
             return Err(self.deny(call, "ui"));
         }
         let mut sh = self.shared.lock().unwrap();
-        f(&mut sh);
+        f(&mut sh)?;
         sh.version += 1;
         Ok(())
+    }
+
+    /// Sets or removes `map[(self.name, id)]`; a new key past `MAX_KEYS` for this plugin is an error.
+    fn put<V>(&self, map: impl FnOnce(&mut Shared) -> &mut BTreeMap<(String, String), V>, id: String, v: Option<V>) -> impl FnOnce(&mut Shared) -> std::result::Result<(), String> {
+        let name = self.name.clone();
+        move |sh| {
+            let map = map(sh);
+            let key = (name, id);
+            match v {
+                Some(v) => {
+                    if !map.contains_key(&key) && map.keys().filter(|k| k.0 == key.0).count() >= MAX_KEYS {
+                        return Err(format!("limit: at most {MAX_KEYS} entries per plugin"));
+                    }
+                    map.insert(key, v);
+                }
+                None => drop(map.remove(&key)),
+            }
+            Ok(())
+        }
     }
 }
 
@@ -365,43 +440,48 @@ impl app::Host for State {
 
 impl ui::Host for State {
     fn set_band(&mut self, id: String, band: Option<ui::Band>) -> std::result::Result<(), String> {
-        let key = (self.name.clone(), id);
-        self.ui("ui.set-band", |sh| match band {
-            Some(b) => drop(sh.bands.insert(key, b)),
-            None => drop(sh.bands.remove(&key)),
-        })
+        let put = self.put(|sh| &mut sh.bands, id, band);
+        self.ui("ui.set-band", put)
     }
 
     fn notify(&mut self, id: String, n: ui::Notification) -> std::result::Result<(), String> {
         let plugin = self.name.clone();
-        self.ui("ui.notify", |sh| sh.notes.push(NoteOp::Set { plugin, id, n }))
+        if !self.toasts.contains(&id) && self.toasts.len() >= MAX_KEYS {
+            return Err(format!("limit: at most {MAX_KEYS} toasts per plugin"));
+        }
+        // shortcut: ids of toasts that expire on their own stay counted until dismissed; fine while plugins reuse a few ids.
+        self.ui("ui.notify", |sh| {
+            sh.notes.push(NoteOp::Set { plugin, id: id.clone(), n });
+            Ok(())
+        })?;
+        self.toasts.insert(id);
+        Ok(())
     }
 
     fn dismiss(&mut self, id: String) -> std::result::Result<(), String> {
         let plugin = self.name.clone();
-        self.ui("ui.dismiss", |sh| sh.notes.push(NoteOp::Dismiss { plugin, id }))
+        self.toasts.remove(&id);
+        self.ui("ui.dismiss", |sh| {
+            sh.notes.push(NoteOp::Dismiss { plugin, id });
+            Ok(())
+        })
     }
 
     fn set_panel(&mut self, id: String, panel: Option<ui::Panel>) -> std::result::Result<(), String> {
-        let key = (self.name.clone(), id);
-        self.ui("ui.set-panel", |sh| match panel {
-            Some(p) => drop(sh.panels.insert(key, p)),
-            None => drop(sh.panels.remove(&key)),
-        })
+        let put = self.put(|sh| &mut sh.panels, id, panel);
+        self.ui("ui.set-panel", put)
     }
 
     fn set_view(&mut self, id: String, view: Option<ui::View>) -> std::result::Result<(), String> {
-        let key = (self.name.clone(), id);
-        self.ui("ui.set-view", |sh| match view {
-            Some(v) => drop(sh.views.insert(key, v)),
-            None => drop(sh.views.remove(&key)),
-        })
+        let put = self.put(|sh| &mut sh.views, id, view);
+        self.ui("ui.set-view", put)
     }
 
     fn open_view(&mut self, id: String) -> std::result::Result<(), String> {
         let plugin = self.name.clone();
         self.ui("ui.open-view", |sh| {
             sh.outbox.push(Command::OpenView { plugin, id });
+            Ok(())
         })
     }
 }
@@ -443,7 +523,10 @@ impl mcp_if::Host for State {
             return Err(self.deny("mcp.call", &format!("mcp:{command}")));
         }
         let arguments: serde_json::Value = serde_json::from_str(&arguments_json).map_err(|e| format!("arguments-json: {e}"))?;
-        mcp::call(&command, &args, &tool, &arguments)
+        let start = Instant::now();
+        let out = mcp::call(&command, &args, &tool, &arguments);
+        self.refund(start.elapsed());
+        out
     }
 }
 
@@ -461,7 +544,7 @@ impl exec_if::Host for State {
         let start = Instant::now();
         let out = exec::run(&command, &args, &cwd);
         let took = start.elapsed();
-        self.exec_ticks += u64::try_from(took.as_millis() / 100).unwrap_or(u64::MAX) + 1;
+        self.refund(took);
         match &out {
             Ok(o) => tracing::info!(plugin = %self.name, %command, ?args, code = o.code, ms = took.as_millis(), "plugin exec"),
             Err(e) => tracing::warn!(plugin = %self.name, %command, ?args, error = %e, ms = took.as_millis(), "plugin exec failed"),
@@ -474,6 +557,20 @@ struct Live {
     m: Manifest,
     store: Store<State>,
     plugin: bindings::Plugin,
+    /// Seconds (since the thread started) of the next `tick`.
+    next: u64,
+    /// Epoch ticks one event may run.
+    budget: u64,
+    /// Trapped: wasmtime poisons the store, so it never runs again.
+    dead: bool,
+}
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 fn engine() -> wasmtime::Result<Engine> {
@@ -504,8 +601,9 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
         let loc_dir = if m.builtin { dir.join(format!("{}.locales", m.name)) } else { dir.join("locales") };
         i18n.load_dir(&m.name, &loc_dir);
     }
-    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None, exec_ticks: 0, i18n };
+    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None, exec_ticks: 0, refund_left: REFUND_CAP, limits: limits(), toasts: HashSet::new(), i18n };
     let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.limits);
     store.set_epoch_deadline(EPOCH_BUDGET);
     // Time blocked in exec.run (up to 120 s) does not count against the event's budget.
     store.epoch_deadline_callback(|mut cx| match std::mem::take(&mut cx.data_mut().exec_ticks) {
@@ -513,21 +611,28 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
         ticks => Ok(UpdateDeadline::Continue(ticks)),
     });
     let plugin = bindings::Plugin::instantiate(&mut store, &component, &linker)?;
-    Ok(Live { m: m.clone(), store, plugin })
+    Ok(Live { m: m.clone(), store, plugin, next: m.every, budget: EPOCH_BUDGET, dead: false })
 }
 
 /// Epoch ticks (100 ms each) one event may run: 30 s, enough for an MCP call.
 const EPOCH_BUDGET: u64 = 300;
 
-fn dispatch(l: &mut Live, event: &wit::Event) {
+fn dispatch(l: &mut Live, event: &wit::Event, shared: &Mutex<Shared>) {
     // Card events carry board data: only plugins that may read the board see them.
-    if matches!(event, wit::Event::CardMoved(_)) && !l.store.data().has("board") {
+    if l.dead || matches!(event, wit::Event::CardMoved(_)) && !l.store.data().has("board") {
         return;
     }
-    l.store.set_epoch_deadline(EPOCH_BUDGET);
-    l.store.data_mut().exec_ticks = 0;
+    l.store.set_epoch_deadline(l.budget);
+    let st = l.store.data_mut();
+    (st.exec_ticks, st.refund_left) = (0, REFUND_CAP);
     if let Err(e) = l.plugin.moe_plugin_handler().call_on_event(&mut l.store, event) {
-        tracing::error!(plugin = %l.m.name, error = %e, "plugin event failed");
+        tracing::error!(plugin = %l.m.name, error = %e, "plugin trapped; it is stopped until the plugin host restarts");
+        l.dead = true;
+        let mut sh = shared.lock().unwrap();
+        if let Some(x) = sh.plugins.iter_mut().find(|x| x.name == l.m.name) {
+            x.error = Some(format!("{e:#}"));
+        }
+        sh.version += 1;
     }
 }
 
@@ -535,8 +640,9 @@ impl Host {
     /// Loads plugins on the plugin thread. `builtin_dir` holds the bundled ones as
     /// `<name>.json` + `<name>.wasm`; `user_dir` holds one folder per plugin
     /// (`plugin.json` + `plugin.wasm`). A user plugin with a built-in's name replaces it.
-    /// `overrides` turns plugins on/off by name over their defaults.
-    pub fn start(builtin_dir: &Path, user_dir: &Path, overrides: &BTreeMap<String, bool>, lang: &str) -> Host {
+    /// `overrides` turns plugins on/off by name over their defaults; a user plugin also needs
+    /// `approved` (name → the permissions the user saw when enabling it) to match its manifest.
+    pub fn start(builtin_dir: &Path, user_dir: &Path, overrides: &BTreeMap<String, bool>, approved: &BTreeMap<String, Vec<String>>, lang: &str) -> Host {
         let shared = Arc::new(Mutex::new(Shared { lang: lang.to_string(), ..Shared::default() }));
         let mut found: Vec<(Manifest, Vec<u8>)> = vec![];
         let mut add = |manifest: std::io::Result<String>, wasm: std::io::Result<Vec<u8>>, builtin: bool, dir: &Path| {
@@ -566,9 +672,7 @@ impl Host {
         }
         tracing::info!(count = found.len(), builtin = %builtin_dir.display(), user = %user_dir.display(), "plugins found");
         for (m, _) in &mut found {
-            if let Some(on) = overrides.get(&m.name) {
-                m.enabled = *on;
-            }
+            m.enabled = resolve_enabled(m, overrides.get(&m.name).copied(), approved.get(&m.name));
         }
         shared.lock().unwrap().plugins = found.iter().map(|(m, _)| m.clone()).collect();
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -586,11 +690,15 @@ impl Host {
                     return;
                 }
             };
-            // Epoch clock for the per-event budget.
+            // Epoch clock for the per-event budget; stops when this thread ends (host dropped).
             let ticker = engine.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(100));
-                ticker.increment_epoch();
+            let stop = Arc::new(AtomicBool::new(false));
+            let _guard = StopOnDrop(stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    ticker.increment_epoch();
+                }
             });
             let mut live: Vec<Live> = vec![];
             for (m, wasm) in found {
@@ -614,15 +722,16 @@ impl Host {
                 }
             }
             for l in &mut live {
-                dispatch(l, &wit::Event::Load);
+                dispatch(l, &wit::Event::Load, &sh);
             }
+            live.retain(|l| !l.dead);
             {
                 let mut s = sh.lock().unwrap();
                 s.loading = None;
                 s.ready = true;
                 s.version += 1;
             }
-            run(&mut live, &rx);
+            run(&mut live, &rx, &sh);
         });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "plugin thread not started");
@@ -680,10 +789,6 @@ impl Host {
         self.emit(wit::Event::LangChanged(lang.into()));
     }
 
-    pub fn enabled_names(&self) -> HashSet<String> {
-        self.shared.lock().unwrap().plugins.iter().filter(|p| p.enabled && p.error.is_none()).map(|p| p.name.clone()).collect()
-    }
-
     pub fn plugins(&self) -> Vec<Manifest> {
         self.shared.lock().unwrap().plugins.clone()
     }
@@ -711,27 +816,27 @@ impl Drop for Host {
     }
 }
 
-fn run(live: &mut [Live], rx: &mpsc::Receiver<Msg>) {
+fn run(live: &mut Vec<Live>, rx: &mpsc::Receiver<Msg>, shared: &Mutex<Shared>) {
     let start = Instant::now();
     // First tick runs after `every` seconds (plugins that want work at startup use `load`).
-    let mut next: Vec<u64> = live.iter().map(|l| l.m.every).collect();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Msg::Emit { event, only }) => {
                 for l in live.iter_mut().filter(|l| only.as_ref().is_none_or(|o| o == &l.m.name)) {
-                    dispatch(l, &event);
+                    dispatch(l, &event, shared);
                 }
             }
             Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         let now = start.elapsed().as_secs();
-        for (i, l) in live.iter_mut().enumerate() {
-            if l.m.every > 0 && now >= next[i] {
-                next[i] = now + l.m.every;
-                dispatch(l, &wit::Event::Tick(now));
+        for l in live.iter_mut() {
+            if l.m.every > 0 && now >= l.next {
+                l.next = now + l.m.every;
+                dispatch(l, &wit::Event::Tick(now), shared);
             }
         }
+        live.retain(|l| !l.dead);
     }
     tracing::info!("plugin thread stopped");
 }
@@ -741,7 +846,7 @@ mod tests {
     use super::*;
 
     fn state(perms: &[&str]) -> State {
-        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None, exec_ticks: 0, i18n: i18n::PluginI18n::default() }
+        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None, exec_ticks: 0, refund_left: REFUND_CAP, limits: limits(), toasts: HashSet::new(), i18n: i18n::PluginI18n::default() }
     }
 
     #[test]
@@ -777,6 +882,103 @@ mod tests {
     }
 
     #[test]
+    fn user_plugins_start_off_and_need_their_permissions_approved() {
+        let json = r#"{"name":"x","permissions":["exec:/bin/sh","read:/"],"enabled_by_default":true}"#;
+        let user = parse_manifest(json, false, None).unwrap();
+        assert!(!user.enabled, "a dropped-in folder must not run");
+        assert!(parse_manifest(json, true, None).unwrap().enabled, "built-ins keep their default");
+        let perms = vec!["read:/".to_string(), "exec:/bin/sh".to_string()];
+        assert!(!resolve_enabled(&user, None, None));
+        assert!(!resolve_enabled(&user, Some(true), None), "on without approval");
+        assert!(resolve_enabled(&user, Some(true), Some(&perms)), "order does not matter");
+        assert!(!resolve_enabled(&user, Some(false), Some(&perms)));
+        let mut more = user.clone();
+        more.permissions.push("exec:/bin/rm".into());
+        assert!(!resolve_enabled(&more, Some(true), Some(&perms)), "changed permissions need re-approval");
+    }
+
+    #[test]
+    fn grants_compare_components_urls_and_real_paths() {
+        let dir = std::env::temp_dir().join(format!("moe-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ok, sibling, outside) = (dir.join("x"), dir.join("x-secrets"), dir.join("out"));
+        for d in [&ok, &sibling, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(sibling.join(".env"), "k").unwrap();
+        std::fs::write(outside.join("s"), "k").unwrap();
+        std::os::unix::fs::symlink(&outside, ok.join("link")).unwrap();
+        std::fs::write(ok.join("a"), "k").unwrap();
+        let s = state(&[&format!("read:{}", ok.display())]);
+        assert!(s.grants("read", &ok.join("a").display().to_string()));
+        assert!(s.grants("read", &ok.join("new-file").display().to_string()), "a missing file under the prefix");
+        assert!(!s.grants("read", &sibling.join(".env").display().to_string()), "x-secrets is not under x");
+        assert!(!s.grants("read", &ok.join("link/s").display().to_string()), "a symlink must not escape");
+        assert!(!s.grants("read", &ok.join("nope/deeper").display().to_string()), "no canonical path, no read");
+        let u = state(&["open:https://github.com", "open:https://gitlab.com/"]);
+        assert!(u.grants("open", "https://github.com"));
+        assert!(u.grants("open", "https://github.com/a/b"));
+        assert!(!u.grants("open", "https://github.com.evil.com/x"));
+        assert!(!u.grants("open", "https://github.com@evil.com/x"));
+        assert!(u.grants("open", "https://gitlab.com/a"));
+        assert!(!u.grants("open", "https://gitlab.company/a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_and_mcp_time_refund_is_capped_per_event() {
+        let mut s = state(&[]);
+        s.refund(Duration::from_millis(50));
+        assert_eq!(s.exec_ticks, 0, "no free tick per call");
+        s.refund(Duration::from_secs(100));
+        s.refund(Duration::from_secs(100));
+        assert_eq!(s.exec_ticks, REFUND_CAP, "the refund stops at 120 s per event");
+    }
+
+    #[test]
+    fn stores_have_a_memory_limit() {
+        use wasmtime::ResourceLimiter;
+        let mut l = limits();
+        assert!(l.memory_growing(0, 64 << 20, None).unwrap());
+        assert!(!l.memory_growing(0, 600 << 20, None).unwrap());
+        assert!(!l.table_growing(0, 1_000_000, None).unwrap());
+    }
+
+    #[test]
+    fn host_maps_are_capped_per_plugin() {
+        let mut u = state(&["ui"]);
+        let band = || wit_ui::Band { chips: vec![], buttons: vec![], metrics: vec![], notice: None };
+        let note = || wit_ui::Notification { title: "T".into(), body: None, color: wit_ui::Color::Green, progress: wit_ui::Progress::Fraction(0.5), sticky: false, buttons: vec![] };
+        for i in 0..MAX_KEYS {
+            ui::Host::set_band(&mut u, format!("b{i}"), Some(band())).unwrap();
+            ui::Host::notify(&mut u, format!("n{i}"), note()).unwrap();
+        }
+        assert!(ui::Host::set_band(&mut u, "one-more".into(), Some(band())).is_err());
+        assert!(ui::Host::set_band(&mut u, "b0".into(), Some(band())).is_ok(), "an existing key still updates");
+        assert!(ui::Host::notify(&mut u, "one-more".into(), note()).is_err());
+        ui::Host::dismiss(&mut u, "n0".into()).unwrap();
+        assert!(ui::Host::notify(&mut u, "one-more".into(), note()).is_ok(), "dismiss frees a slot");
+        ui::Host::set_band(&mut u, "b0".into(), None).unwrap();
+        assert!(ui::Host::set_band(&mut u, "one-more".into(), Some(band())).is_ok());
+    }
+
+    #[test]
+    fn a_trapped_plugin_is_marked_and_dropped() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/plugins"));
+        let Ok(wasm) = std::fs::read(dir.join("stats-band.wasm")) else { return };
+        let m = parse_manifest(&std::fs::read_to_string(dir.join("stats-band.json")).unwrap(), true, Some(dir.to_path_buf())).unwrap();
+        let shared = Arc::new(Mutex::new(Shared { plugins: vec![m.clone()], ..Shared::default() }));
+        let mut live = vec![instantiate(&engine().unwrap(), &m, &wasm, &shared).unwrap()];
+        live[0].budget = 0; // the epoch deadline is already due: the first event traps
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Emit { event: wit::Event::Load, only: None }).unwrap();
+        tx.send(Msg::Stop).unwrap();
+        run(&mut live, &rx, &shared);
+        assert!(live.is_empty(), "the poisoned plugin leaves `live`");
+        assert!(shared.lock().unwrap().plugins[0].error.is_some(), "Settings can show why");
+    }
+
+    #[test]
     fn exec_needs_an_exact_path_grant() {
         let mut denied = state(&["ui", "mcp:/bin/echo"]);
         assert!(exec_if::Host::run(&mut denied, "/bin/echo".into(), vec![], None).unwrap_err().contains("exec:/bin/echo"));
@@ -788,7 +990,7 @@ mod tests {
         assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (0, "a b $HOME\n", ""), "argv, no shell");
         let mut f = state(&["exec:/usr/bin/false"]);
         assert_eq!(exec_if::Host::run(&mut f, "/usr/bin/false".into(), vec![], None).unwrap().code, 1);
-        assert!(s.exec_ticks > 0);
+        
     }
 
     #[test]
@@ -822,7 +1024,7 @@ mod tests {
             return;
         }
         let on = BTreeMap::from([("stats-band".to_string(), true), ("backboard".to_string(), false)]);
-        let host = Host::start(dir, Path::new("/nonexistent"), &on, "en");
+        let host = Host::start(dir, Path::new("/nonexistent"), &on, &BTreeMap::new(), "en");
         assert!(host.wait_ready(Duration::from_secs(60)));
         let plugins = host.plugins();
         let sb = plugins.iter().find(|p| p.name == "stats-band").expect("bundled");

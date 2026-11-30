@@ -2,10 +2,18 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+const TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn call(command: &str, args: &[String], tool: &str, arguments: &Value) -> Result<String, String> {
+    call_within(command, args, tool, arguments, TIMEOUT)
+}
+
+fn call_within(command: &str, args: &[String], tool: &str, arguments: &Value, timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("{command}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let msgs = [
@@ -18,19 +26,27 @@ pub fn call(command: &str, args: &[String], tool: &str, arguments: &Value) -> Re
     }
     drop(stdin);
     let out = child.stdout.take().ok_or("no stdout")?;
-    let mut reply = None;
-    for line in BufReader::new(out).lines() {
-        let Ok(line) = line else { break };
-        if let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v["id"] == 2
-        {
-            reply = Some(v);
-            break;
+    // Read in a thread: a hung server must not block the plugin thread forever.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["id"] == 2
+            {
+                let _ = tx.send(v);
+                break;
+            }
         }
-    }
+    });
+    let reply = rx.recv_timeout(timeout);
     let _ = child.kill();
     let _ = child.wait();
-    let v = reply.ok_or("MCP server closed before answering")?;
+    if matches!(reply, Err(mpsc::RecvTimeoutError::Timeout)) {
+        tracing::warn!(%command, tool, "MCP server timed out; killed");
+        return Err(format!("MCP server timed out after {} s", timeout.as_secs()));
+    }
+    let v = reply.map_err(|_| "MCP server closed before answering")?;
     if let Some(e) = v.get("error") {
         return Err(e["message"].as_str().unwrap_or("error").to_string());
     }
@@ -40,4 +56,17 @@ pub fn call(command: &str, args: &[String], tool: &str, arguments: &Value) -> Re
         return Err(text);
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hung_server_times_out() {
+        let start = std::time::Instant::now();
+        let e = call_within("/bin/sh", &["-c".into(), "exec sleep 30".into()], "t", &json!({}), Duration::from_secs(1)).unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 }

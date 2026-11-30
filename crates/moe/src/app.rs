@@ -108,6 +108,7 @@ pub struct Moe {
     pub open: HashSet<(u64, usize)>,
     pub plugins: moe_plugins::Host,
     pub plugin_overrides: BTreeMap<String, bool>,
+    plugin_approved: BTreeMap<String, Vec<String>>,
     plugin_version: u64,
     pub(crate) toasts: crate::toast::Toasts,
     textures: HashMap<usize, Arc<gpui::Image>>,
@@ -193,7 +194,7 @@ impl Moe {
         ];
         let side_placeholder = i18n.t("side-placeholder");
         let ask_placeholder = i18n.t("ask-other-placeholder");
-        let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, lang.code());
+        let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, &s.plugin_approved, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
         let mut me = Moe {
             i18n,
@@ -237,6 +238,7 @@ impl Moe {
             open: HashSet::new(),
             plugins,
             plugin_overrides: s.plugins.clone(),
+            plugin_approved: s.plugin_approved.clone(),
             plugin_version: 0,
             toasts: crate::toast::Toasts::default(),
             textures: HashMap::new(),
@@ -350,6 +352,7 @@ impl Moe {
             level: Some(self.level.code().into()),
             projects: self.projects.clone(),
             plugins: self.plugin_overrides.clone(),
+            plugin_approved: self.plugin_approved.clone(),
             thinking: Some(self.thinking_expanded),
             thinking_display: Some(self.thinking_display.clone()),
             perm_mode: Some(self.new_perm_mode.clone()),
@@ -2294,8 +2297,12 @@ impl Moe {
     pub fn set_plugin_enabled(&mut self, name: &str, on: bool, cx: &mut Context<Self>) {
         tracing::info!(plugin = name, on, "plugin toggled");
         self.plugin_overrides.insert(name.to_string(), on);
+        // Turning a plugin on is the approval of the permissions its card lists.
+        if on && let Some(m) = self.plugins.plugins().into_iter().find(|m| m.name == name) {
+            self.plugin_approved.insert(name.to_string(), m.permissions);
+        }
         self.save_settings();
-        self.plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &self.plugin_overrides, self.i18n.lang.code());
+        self.plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &self.plugin_overrides, &self.plugin_approved, self.i18n.lang.code());
         self.toasts.retain_app();
         self.plugin_version = u64::MAX;
         cx.notify();
