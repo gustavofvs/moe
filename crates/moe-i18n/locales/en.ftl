@@ -486,3 +486,22 @@ mc-how-sent = {""}
 mc-how-steered = (steering)
 mc-how-queued = (queued)
 mc-how-interrupted = (interrupting)
+
+
+tray-header = { $n ->
+    [one] 1 session running
+   *[other] { $n } sessions running
+} · { $w }/{ $l } workers
+tray-idle = No sessions running
+tray-needs = Needs you: #{ $id } { $title }
+tray-session-needs = Waiting for you: { $title }
+tray-open = Open Moe
+tray-close-window = Close window only (agents keep running)
+tray-quit-all = Quit Moe and all agents…
+tray-confirm-title = Quit Moe and stop all agents?
+tray-confirm-body = { $n ->
+    [one] 1 running turn or worker will be interrupted.
+   *[other] { $n } running turns or workers will be interrupted.
+} Their cards stay where they are; the leases will expire.
+tray-confirm-quit = Quit and stop agents
+tray-confirm-cancel = Cancel

@@ -14,6 +14,7 @@ mod orchestra;
 mod panels;
 mod tiles;
 mod toast;
+mod tray;
 mod session;
 mod settings;
 mod settings_window;
@@ -135,6 +136,38 @@ fn load_fonts(cx: &mut App) {
     }
 }
 
+/// Opens Moe's window, or brings the open one forward (also from the menu bar item).
+fn open_main_window(cx: &mut App) {
+    if cx.windows().is_empty() {
+        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(860.), px(560.))),
+                window_background: WindowBackgroundAppearance::Opaque,
+                // Center traffic lights vertically on the 48pt workspace bar (z(BAR_H) = 40*1.2 = 48pt → center 23.5pt, button_h/2 ≈ 7pt → y = 16.5pt).
+                titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(16.), px(16.5))) }),
+                ..TitleBar::window_options()
+            },
+            |window, cx| {
+                theme::apply_theme(Some(window), cx);
+                // gpui-component sizes are in rems: scale them with Claude's zoom.
+                window.set_rem_size(px(16. * theme::ZOOM));
+                let view = cx.new(|cx| Moe::new(window, cx));
+            #[cfg(target_os = "macos")]
+            cx.set_global(tray::CurrentMoe(view.downgrade()));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        );
+        if let Err(e) = opened {
+            tracing::error!(error = %e, "could not open the window");
+            cx.quit();
+        }
+    
+    }
+    cx.activate(true);
+}
+
 fn main() -> Result<()> {
     // Opened from the Dock, Moe gets a minimal PATH: every child (git and the gpg it signs with,
     // cargo in gates, agents) needs the user's login-shell one.
@@ -225,29 +258,8 @@ fn main() -> Result<()> {
             let _ = std::process::Command::new("open").arg(dir).spawn();
         });
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(860.), px(560.))),
-                window_background: WindowBackgroundAppearance::Opaque,
-                // Center traffic lights vertically on the 48pt workspace bar (z(BAR_H) = 40*1.2 = 48pt → center 23.5pt, button_h/2 ≈ 7pt → y = 16.5pt).
-                titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(16.), px(16.5))) }),
-                ..TitleBar::window_options()
-            },
-            |window, cx| {
-                theme::apply_theme(Some(window), cx);
-                // gpui-component sizes are in rems: scale them with Claude's zoom.
-                window.set_rem_size(px(16. * theme::ZOOM));
-                let view = cx.new(|cx| Moe::new(window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        );
-        if let Err(e) = opened {
-            tracing::error!(error = %e, "could not open the window");
-            cx.quit();
-        }
-        cx.activate(true);
+        open_main_window(cx);
+        tray::install(cx);
     });
     Ok(())
 }
