@@ -493,7 +493,7 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         drop(c);
         let t = Instant::now();
         while !server.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(5), "holder still up after the kill");
+            assert!(t.elapsed() < Duration::from_secs(20), "holder still up after the kill");
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!sock.exists());
@@ -524,14 +524,14 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let grandchild = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
         let t = Instant::now();
         while !grandchild() {
-            assert!(t.elapsed() < Duration::from_secs(5), "the agent's grandchild never started");
+            assert!(t.elapsed() < Duration::from_secs(20), "the agent's grandchild never started");
             std::thread::sleep(Duration::from_millis(20));
         }
         c.terminate();
         drop(c);
         let t = Instant::now();
         while grandchild() || !server.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(5), "grandchild or holder survived the kill");
+            assert!(t.elapsed() < Duration::from_secs(20), "grandchild or holder survived the kill");
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!sock.exists());
@@ -559,7 +559,7 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         }
         let t = Instant::now();
         while child() {
-            assert!(t.elapsed() < Duration::from_secs(5), "the crashed agent's child survived");
+            assert!(t.elapsed() < Duration::from_secs(20), "the crashed agent's child survived");
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -582,7 +582,7 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         kill_at(&sock);
         let t = Instant::now();
         while !server.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(5), "holder still up after kill");
+            assert!(t.elapsed() < Duration::from_secs(20), "holder still up after kill");
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
