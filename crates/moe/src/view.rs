@@ -1455,7 +1455,7 @@ impl Moe {
                                 .gap(z(8.))
                                 .text_size(z(13.5))
                                 .text_color(p.muted)
-                                .child(icon(ph!("robot"), 15., p.muted))
+                                .child(icon(ph!("tree-structure"), 15., p.muted))
                                 .child(div().flex_1().min_w_0().truncate().child(t.title.trim_start_matches("Agent: ").to_string()))
                                 .when_some(t.activity.as_ref().filter(|_| r.running), |d, (l, n)| d.child(div().flex_none().text_size(z(11.)).text_color(p.subtle).child(format!("{l} · {n}"))))
                                 .child(dot),
