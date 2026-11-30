@@ -13,7 +13,7 @@ ADR 0011 hardcodes one preparation for new worker worktrees: an APFS clone of a 
 
 A project commits `.moe/worktree.toml` with optional keys `setup`, `run`, `archive` (shell snippets) and `timeout` (seconds, default 600; unknown keys are rejected so typos show up). Moe reads it from the new worktree.
 
-- `setup` runs once when a worker worktree is created; the worker's brief waits for it, as it did for the clone.
+- `setup` runs once, when a worker worktree is created (not when a respawn reuses it, so it can't overwrite the worker's own build state; the default `clone_target` is idempotent and still runs); the worker's brief waits for it, as it did for the clone.
 - `archive` runs before the worktree is removed (after integration).
 - `run` is a command the worker or user can start (a dev server). Moe does not start it: it adds it to the worker's brief.
 - Scripts run via `/bin/sh -c` in their own process group, cwd = the worktree, off the UI thread, with MOE_PROJECT (main checkout), MOE_WORKTREE, MOE_BRANCH and MOE_CARD; stdout/stderr go to tracing. On timeout the whole group is killed.
