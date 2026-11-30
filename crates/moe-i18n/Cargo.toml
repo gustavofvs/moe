@@ -10,6 +10,9 @@ fluent-bundle = "0.16"
 unic-langid = { version = "0.9", features = ["macros"] }
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
 
 [lints]
 workspace = true

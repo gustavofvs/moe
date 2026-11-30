@@ -66,7 +66,10 @@ impl Codex {
 
     pub fn start(acp: Acp, sid: String, cwd: &Path, mcp: &[(String, String, Vec<String>, Vec<(String, String)>)], choice: &Choice) -> Result<Arc<Self>> {
         let bin = moe_acp::which("codex").ok_or(AdapterError::NotFound("codex"))?;
-        let mut child = Command::new(&bin).arg("app-server").current_dir(cwd).env("PATH", moe_acp::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg("app-server").current_dir(cwd).env("PATH", moe_acp::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        moe_acp::configure_background_command(&mut cmd);
+        let mut child = cmd.spawn()?;
         tracing::info!(bin = %bin.display(), cwd = %cwd.display(), "codex app-server started");
         let stdin = child.stdin.take().ok_or(AdapterError::Backend("codex has no stdin".into()))?;
         let stdout = child.stdout.take().ok_or(AdapterError::Backend("codex has no stdout".into()))?;
@@ -364,7 +367,7 @@ fn models_from_list(v: &Value) -> Value {
 }
 
 fn models_from_local_cache() -> Option<Value> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let home = moe_acp::home_dir();
     let bytes = std::fs::read(home.join(".codex/models_cache.json")).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     let m = models_from_list(&v);
@@ -373,7 +376,20 @@ fn models_from_local_cache() -> Option<Value> {
 
 /// `/bin/zsh -lc 'cargo test'` → `cargo test`: the shell wrapper is noise in the UI.
 fn display_cmd(c: &str) -> String {
-    for pre in ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "] {
+    for pre in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "bash -lc ",
+        "zsh -lc ",
+        "cmd /c ",
+        "cmd /C ",
+        "cmd.exe /c ",
+        "cmd.exe /C ",
+        "powershell -Command ",
+        "powershell.exe -Command ",
+        "pwsh -Command ",
+        "pwsh.exe -Command ",
+    ] {
         if let Some(rest) = c.strip_prefix(pre) {
             let r = rest.trim();
             let unq = r.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).or_else(|| r.strip_prefix('"').and_then(|x| x.strip_suffix('"')));
@@ -633,9 +649,7 @@ mod tests {
         assert_eq!(c["mcp_servers"]["moe"], json!({"command": "/bin/moe", "args": ["mcp"], "env": {"MOE_SESSION": "3"}}));
     }
 
-    /// A codex whose stdin goes to `sh -c script`.
-    fn codex(script: &str) -> Arc<Codex> {
-        let mut child = Command::new("/bin/sh").args(["-c", script]).stdin(Stdio::piped()).spawn().unwrap();
+    fn codex_cmd(mut child: Child) -> Arc<Codex> {
         let stdin = child.stdin.take().unwrap();
         Arc::new(Codex {
             stdin: Mutex::new(stdin),
@@ -653,6 +667,42 @@ mod tests {
         })
     }
 
+    fn codex_exit() -> Arc<Codex> {
+        #[cfg(unix)]
+        let child = Command::new("/bin/sh").args(["-c", "exit 0"]).stdin(Stdio::piped()).spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd.exe").args(["/C", "exit 0"]).stdin(Stdio::piped()).spawn().unwrap();
+        codex_cmd(child)
+    }
+
+    fn codex_sink() -> Arc<Codex> {
+        #[cfg(unix)]
+        let child = Command::new("/bin/sh").args(["-c", "cat >/dev/null"]).stdin(Stdio::piped()).spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "while ($null -ne [Console]::In.ReadLine()) {}"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        codex_cmd(child)
+    }
+
+    fn codex_capture(out: &Path) -> Arc<Codex> {
+        #[cfg(unix)]
+        let child = Command::new("/bin/sh").args(["-c", &format!("cat >'{}'", out.display())]).stdin(Stdio::piped()).spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("while ($null -ne ($l = [Console]::In.ReadLine())) {{ [IO.File]::AppendAllText('{}', \"$l`n\") }}", out.display()),
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        codex_cmd(child)
+    }
+
     fn translate() -> Translate {
         Translate { acp: Acp::new(), sid: "s".into(), outputs: HashMap::new(), streamed: HashSet::new() }
     }
@@ -665,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_prompt_to_a_dead_codex_fails_instead_of_hanging() {
-        let me = codex("exit 0");
+        let me = codex_exit();
         me.child.lock().unwrap().wait().unwrap();
         let rx = prompt_err(&me);
         assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
@@ -674,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_turn_start_error_ends_the_prompt() {
-        let me = codex("cat >/dev/null");
+        let me = codex_sink();
         let rx = prompt_err(&me);
         let id = *me.waiting.lock().unwrap().keys().next().unwrap();
         translate().on(&me, &json!({"id": id, "error": {"message": "model gone"}}));
@@ -685,7 +735,7 @@ mod tests {
     fn a_stop_before_turn_started_interrupts_the_turn_when_it_starts() {
         let out = std::env::temp_dir().join(format!("moe-codex-stop-{}", std::process::id()));
         let _ = std::fs::remove_file(&out);
-        let me = codex(&format!("cat >'{}'", out.display()));
+        let me = codex_capture(&out);
         *me.cancelled.lock().unwrap() = true;
         translate().on(&me, &json!({"method": "turn/started", "params": {"turn": {"id": "t-9"}}}));
         let t = std::time::Instant::now();
@@ -701,7 +751,7 @@ mod tests {
     fn command_output_goes_live_as_a_tail_and_buffers_are_released() {
         assert_eq!(tail("aébc", 3), "bc", "never cuts a char");
         assert_eq!(tail("abc", 10), "abc");
-        let me = codex("cat >/dev/null");
+        let me = codex_sink();
         let mut tr = translate();
         tr.on(&me, &json!({"method": "item/commandExecution/outputDelta", "params": {"itemId": "c1", "delta": "x"}}));
         assert!(tr.outputs.contains_key("c1"));
@@ -715,6 +765,8 @@ mod tests {
     #[test]
     fn shell_wrapper_is_stripped() {
         assert_eq!(display_cmd("/bin/zsh -lc 'echo moe-ok .'"), "echo moe-ok .");
+        assert_eq!(display_cmd("cmd.exe /C \"cargo test\""), "cargo test");
+        assert_eq!(display_cmd("powershell.exe -Command 'cargo test'"), "cargo test");
         assert_eq!(display_cmd("ls -la"), "ls -la");
     }
 

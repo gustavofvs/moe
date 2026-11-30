@@ -116,7 +116,20 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn sh(dir: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
-    let child = std::process::Command::new("/bin/zsh").arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", moe_acp::search_path()).stdout(std::process::Stdio::piped()).spawn();
+    #[cfg(unix)]
+    let mut command = {
+        let mut c = std::process::Command::new("/bin/zsh");
+        c.arg("-lc").arg(format!("{cmd} 2>&1"));
+        c
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = std::process::Command::new("cmd.exe");
+        c.arg("/C").arg(format!("{cmd} 2>&1"));
+        moe_acp::configure_background_command(&mut c);
+        c
+    };
+    let child = command.current_dir(dir).env("PATH", moe_acp::search_path()).stdout(std::process::Stdio::piped()).spawn();
     let Ok(mut child) = child else { return (false, "could not run the check".into()) };
     let out = child.stdout.take();
     let reader = std::thread::spawn(move || {

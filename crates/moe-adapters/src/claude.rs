@@ -183,8 +183,9 @@ impl Claude {
         }
         // Without this, -p sends no thinking text at all (Claude Desktop passes it too).
         let thinking = choice.thinking.as_deref().filter(|t| matches!(*t, "summarized" | "highlights" | "omitted")).unwrap_or("summarized");
-        cmd.args(["--thinking-display", thinking]);
-        let mut child = cmd.current_dir(cwd).env("PATH", moe_acp::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        cmd.args(["--thinking-display", thinking]).current_dir(cwd).env("PATH", moe_acp::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        moe_acp::configure_background_command(&mut cmd);
+        let mut child = cmd.spawn()?;
         tracing::info!(bin = %bin.display(), cwd = %cwd.display(), mcp = servers.len(), "claude started");
         let stdin = child.stdin.take().ok_or(AdapterError::Backend("claude has no stdin".into()))?;
         let stdout = child.stdout.take().ok_or(AdapterError::Backend("claude has no stdout".into()))?;
@@ -353,8 +354,8 @@ fn cache_ttl_secs(usage: &Value) -> Option<u64> {
 
 /// `model` from ~/.claude/settings.json, if set.
 fn configured_model() -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let text = std::fs::read_to_string(std::path::Path::new(&home).join(".claude/settings.json")).ok()?;
+    let home = moe_acp::home_dir();
+    let text = std::fs::read_to_string(home.join(".claude/settings.json")).ok()?;
     serde_json::from_str::<Value>(&text).ok()?["model"].as_str().map(str::to_string)
 }
 
@@ -897,7 +898,10 @@ mod tests {
 
     #[test]
     fn a_prompt_to_a_dead_claude_fails_instead_of_hanging() {
+        #[cfg(unix)]
         let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).stdin(Stdio::piped()).spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd.exe").args(["/C", "exit 0"]).stdin(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         child.wait().unwrap();
         let claude = Claude { mode: Mutex::new(None), model: Mutex::new(None), stdin: Mutex::new(stdin), child: Mutex::new(child), turn: Arc::new(Mutex::new(Turn { done: None, cancelled: false, steers: HashMap::new(), changes: HashMap::new(), result: None })) };
