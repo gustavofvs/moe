@@ -9,6 +9,7 @@ mod app;
 mod assets;
 mod board_view;
 mod limits;
+mod moe_cards;
 mod orchestra;
 mod panels;
 mod tiles;

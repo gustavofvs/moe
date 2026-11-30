@@ -116,6 +116,11 @@ pub struct Tool {
     /// The MCP server that ran the call (Moe's `_meta.moe.server`), shown as "Used <title>".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The MCP tool's own name (Moe's `_meta.moe.tool`) and its raw input, for tools Moe draws itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
     /// A subagent's work under this Agent call (Moe's `_meta.moe.subagent`): its latest tool and
     /// how many it called, shown as "Read · 4" while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -746,6 +751,8 @@ impl Transcript {
                     diffs: vec![],
                     images: vec![],
                     server: None,
+                    name: None,
+                    input: None,
                     activity: None,
                 };
                 fill_tool(&mut tool, u);
@@ -968,6 +975,10 @@ fn fill_tool(t: &mut Tool, u: &Value) {
     if let Some(s) = u["_meta"]["moe"]["server"].as_str() {
         t.server = Some(s.to_string());
     }
+    if let Some(n) = u["_meta"]["moe"]["tool"].as_str() {
+        t.name = Some(n.to_string());
+        t.input = u["rawInput"].as_object().map(|_| u["rawInput"].clone());
+    }
     let sub = &u["_meta"]["moe"]["subagent"];
     if let (Some(latest), Some(n)) = (sub["latest"].as_str(), sub["count"].as_u64()) {
         t.activity = Some((latest.to_string(), n as u32));
@@ -1106,7 +1117,7 @@ mod tests {
     }
 
     fn tool(kind: &str, title: &str, status: ToolStatus) -> Tool {
-        Tool { id: String::new(), title: title.into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, activity: None }
+        Tool { id: String::new(), title: title.into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None }
     }
 
     #[test]
@@ -1160,6 +1171,12 @@ mod tests {
         t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "2", "title": "backboard: list tasks", "kind": "other", "status": "in_progress", "_meta": {"moe": {"server": "backboard"}}})));
         t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "2", "status": "completed"})));
         assert_eq!(t.tools().nth(1).unwrap().server.as_deref(), Some("backboard"));
+        // Moe's own tools keep their name and raw input for the card view.
+        t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "3", "title": "moe: integrate", "kind": "other", "status": "in_progress", "rawInput": {"card": 33}, "_meta": {"moe": {"server": "moe", "tool": "integrate"}}})));
+        t.apply(&up(json!({"sessionUpdate": "tool_call_update", "toolCallId": "3", "status": "completed"})));
+        let moe = t.tools().nth(2).unwrap();
+        assert_eq!((moe.name.as_deref(), moe.input.as_ref().map(|i| i["card"].clone())), (Some("integrate"), Some(json!(33))));
+        assert_eq!(t.tools().next().unwrap().name, None);
     }
 
     #[test]

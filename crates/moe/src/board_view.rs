@@ -73,7 +73,7 @@ fn clean_status_line(raw: &str) -> (String, bool) {
     (trimmed.to_string(), false)
 }
 
-fn lane_accent(lane: &str, p: &Pal) -> Hsla {
+pub(crate) fn lane_accent(lane: &str, p: &Pal) -> Hsla {
     match lane {
         "building" => p.acc,
         "validating" => p.acc.opacity(0.85),

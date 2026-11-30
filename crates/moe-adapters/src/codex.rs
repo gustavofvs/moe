@@ -408,7 +408,7 @@ impl Translate {
                 let title = crate::mcp_label(server, it["tool"].as_str().unwrap_or_default(), None);
                 let failed = it["error"].is_object() || it["success"] == false;
                 let status = if !completed { "in_progress" } else if failed { "failed" } else { "completed" };
-                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"], "_meta": {"moe": {"server": server.replace('_', " ")}}}));
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"], "_meta": {"moe": {"server": server.replace('_', " "), "tool": it["tool"]}}}));
             }
             // ChatGPT-backed image generation (Codex's image_generation feature): the picture
             // lands in the chat; the step shows the prompt Codex actually used.

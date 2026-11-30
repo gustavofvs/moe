@@ -2044,6 +2044,36 @@ impl Moe {
                     _ => text.lines().next().unwrap_or_default().trim_start_matches("[moe] ").to_string(),
                 };
                 let more = kind != "note" || text.lines().count() > 1;
+                // "[moe] card #N … moved A → B: note" reads as a card; queued notes (joined with
+                // "\n[moe] ") get one card each. Any other line keeps the compact row.
+                let moves: Vec<Option<crate::moe_cards::Moved>> = if kind == "note" {
+                    text.split("\n[moe] ").enumerate().map(|(n, seg)| crate::moe_cards::moved(&if n == 0 { seg.to_string() } else { format!("[moe] {seg}") })).collect()
+                } else {
+                    vec![]
+                };
+                let mcards: Vec<crate::moe_cards::MoeCard> = if !moves.is_empty() && moves.iter().all(Option::is_some) {
+                    moves
+                        .into_iter()
+                        .flatten()
+                        .map(|m| crate::moe_cards::MoeCard {
+                            icon: ph!("columns"),
+                            key: "mc-moved".into(),
+                            args: vec![("n", format!("#{}", m.id))],
+                            title: Some(m.title),
+                            lane: Some((m.from, m.to)),
+                            detail: m.note,
+                            failed: false,
+                            live: false,
+                            target: Some(crate::moe_cards::Target::Card(m.id)),
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                if !mcards.is_empty() {
+                    let cards: Vec<AnyElement> = mcards.iter().enumerate().map(|(n, c)| self.moe_card_header(c, k.wrapping_add(n as u64 * 1_000_003), open, sid, idx, &p, cx)).collect();
+                    return v_flex().w_full().gap(z(6.)).children(cards).into_any_element();
+                }
                 v_flex()
                     .w_full()
                     .gap(z(6.))
@@ -2444,6 +2474,87 @@ impl Moe {
         v_flex().w_full().child(header).child(reveal(eid("stepsc", key(sid, from)), open, list)).into_any_element()
     }
 
+    /// The card for a call to one of Moe's own tools (None: draw the generic row).
+    fn moe_card_for(&self, t: &Tool) -> Option<crate::moe_cards::MoeCard> {
+        use crate::moe_cards::{Lookup, State};
+        if t.server.as_deref() != Some("moe") {
+            return None;
+        }
+        let state = match t.status {
+            ToolStatus::Pending | ToolStatus::Running => State::Live,
+            ToolStatus::Done => State::Done,
+            ToolStatus::Failed => State::Failed,
+        };
+        let card_title = |n: i64| self.cards_by_id.get(&n).map(|c| c.title.clone());
+        let session_card = |sid: u64| self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.card_id);
+        crate::moe_cards::card(t.name.as_deref()?, t.input.as_ref().unwrap_or(&serde_json::Value::Null), &t.output, state, &Lookup { card_title: &card_title, session_card: &session_card })
+    }
+
+    /// A Moe card row: icon, headline, card title, lane chip(s); a note under it (2 lines, all of
+    /// it when open). A click focuses the card or session; the caret opens the details.
+    fn moe_card_header(&self, c: &crate::moe_cards::MoeCard, k: u64, open: bool, sid: u64, idx: usize, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
+        use crate::moe_cards::Target;
+        let (i, p) = (&self.i18n, *p);
+        let args: Vec<(&str, moe_i18n::Value)> = c.args.iter().map(|(n, v)| (*n, if *n == "what" && v.starts_with("mc-") { i.t(v).into() } else { v.clone().into() })).collect();
+        let headline = i.ta(&c.key, &args).trim_end().to_string();
+        let tint = if c.failed { p.red } else { p.muted };
+        let chip = |lane: &str| {
+            let a = crate::board_view::lane_accent(lane, &p);
+            div().flex_none().px(z(7.)).rounded_full().text_size(z(12.)).text_color(a).bg(a.opacity(0.14)).child(i.t(&format!("lane-{lane}")))
+        };
+        let target = c.target.clone();
+        let headline_el: AnyElement = if c.live {
+            ShimmerText::new(headline).id(eid("mc-sh", k)).highlight_color(p.text).duration(Duration::from_millis(3000)).into_any_element()
+        } else {
+            headline.into_any_element()
+        };
+        let main = h_flex()
+            .id(eid("mc", k))
+            .flex_1()
+            .min_w_0()
+            .gap(z(8.))
+            .when(target.is_some(), |d| d.cursor_pointer())
+            .child(icon(c.icon, 15., tint))
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if c.failed { p.red } else { p.text }).child(headline_el))
+            .when_some(c.title.clone(), |d, t| d.child(div().min_w_0().truncate().text_color(p.muted).child(t)))
+            .when_some(c.lane.clone(), |d, (from, to)| {
+                d.when(!from.is_empty(), |d| d.child(chip(&from)).child(icon(ph!("caret-right"), 12., p.subtle))).child(chip(&to))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| match &target {
+                Some(Target::Card(n)) => this.open_card_ref(*n, cx),
+                Some(Target::Session(s)) => {
+                    this.board = None;
+                    this.select(*s, cx);
+                }
+                None => {}
+            }));
+        let has_more = c.detail.is_some();
+        v_flex()
+            .w_full()
+            .gap(z(3.))
+            .px(z(10.))
+            .py(z(6.))
+            .rounded(z(8.))
+            .border_1()
+            .border_color(if c.failed { p.red.opacity(0.5) } else { p.line })
+            .text_size(z(14.))
+            .line_height(z(20.))
+            .child(
+                h_flex().gap(z(8.)).child(main).child(
+                    div()
+                        .id(eid("mc-caret", k))
+                        .flex_none()
+                        .cursor_pointer()
+                        .child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 14., p.subtle))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx))),
+                ),
+            )
+            .when_some(c.detail.clone(), |d, t| {
+                d.child(div().ml(z(23.)).text_size(z(13.)).line_height(z(18.)).text_color(if c.failed { p.red } else { p.subtle }).when(!open, |d| d.line_clamp(2)).child(t)).when(!has_more, |d| d)
+            })
+            .into_any_element()
+    }
+
     /// One step like Claude Code's: no icon, the label shimmering while it runs, "Failed" in red
     /// when it failed; open, it shows Input and Output.
     fn tool(&self, s: &Session, idx: usize, t: &Tool, p: &Pal, cx: &mut Context<Self>) -> AnyElement {
@@ -2461,7 +2572,8 @@ impl Moe {
             let name = if name.chars().count() > 24 { name.chars().take(23).collect::<String>() + "…" } else { name.clone() };
             format!("{name} · {n}")
         });
-        let header = h_flex()
+        let mcard = self.moe_card_for(t);
+        let generic = h_flex()
             .id(eid("tool", k))
             .gap(z(8.))
             .min_h(z(24.))
@@ -2478,6 +2590,10 @@ impl Moe {
             })
             .child(icon(if open { ph!("caret-down") } else { ph!("caret-right") }, 14., p.subtle))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_open(sid, idx, cx)));
+        let header: AnyElement = match &mcard {
+            Some(c) => self.moe_card_header(c, k, open, sid, idx, &p, cx),
+            None => generic.into_any_element(),
+        };
         if !open {
             return v_flex().w_full().child(header).into_any_element();
         }
@@ -4221,7 +4337,7 @@ mod tests {
     fn steps_summary_reads_like_claude() {
         use moe_core::{Tool, ToolStatus};
         use moe_i18n::{I18n, Lang};
-        let t = |kind: &str, status| Tool { id: String::new(), title: "x".into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, activity: None };
+        let t = |kind: &str, status| Tool { id: String::new(), title: "x".into(), kind: kind.into(), status, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None };
         let ok = ToolStatus::Done;
         let ts = [t("execute", ok), t("read", ok), t("execute", ToolStatus::Failed), t("read", ok), t("execute", ok), t("other", ok)];
         let refs: Vec<&Tool> = ts.iter().collect();
@@ -4534,7 +4650,7 @@ mod list_tests {
     use super::*;
 
     fn tool() -> Item {
-        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, activity: None })
+        Item::Tool(Tool { id: String::new(), title: String::new(), kind: String::new(), status: ToolStatus::Pending, command: None, output: String::new(), diffs: vec![], images: vec![], server: None, name: None, input: None, activity: None })
     }
 
     #[test]
