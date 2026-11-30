@@ -3454,15 +3454,15 @@ impl Moe {
                         this.slash_key(cx, |t, cx| {
                             t.slash_open = false;
                             cx.notify();
-                        })
+                        });
                     }))
                     .capture_action(cx.listener(|this, _: &input::Enter, window, cx| {
                         let sel = this.slash_sel;
-                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx))
+                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
                     }))
                     .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
                         let sel = this.slash_sel;
-                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx))
+                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
                     }))
                     .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                         if this.paste_image(cx) {

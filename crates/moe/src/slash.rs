@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(names("rev"), ["review", "code-review"]);
         assert_eq!(names("cpt"), ["compact"]);
         assert_eq!(names("REV"), ["review", "code-review"]);
-        assert!(names("zzz").is_empty());
+        assert_eq!(names("zzz"), [] as [std::string::String; 0]);
     }
 
     #[test]

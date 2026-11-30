@@ -73,7 +73,7 @@ fn ask_commands(w: &Mutex<ChildStdin>) {
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-cmds-{}", next_id()), "request": {"subtype": "initialize"}}));
 }
 
-/// The ACP update for the `initialize` control_response (None when it failed).
+/// The ACP update for the `initialize` `control_response` (None when it failed).
 fn commands_update(r: &Value) -> Option<Value> {
     (r["subtype"] == "success").then(|| json!({"sessionUpdate": "available_commands_update", "availableCommands": r["response"]["commands"]}))
 }

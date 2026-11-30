@@ -192,18 +192,15 @@ impl Backend for Codex {
 fn user_input(blocks: &[Value], skills: &HashMap<String, String>) -> Vec<Value> {
     let mut out: Vec<Value> = vec![];
     for b in blocks {
-        match b["type"].as_str() {
-            Some("image") => out.push(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})),
-            _ => {
-                let Some(t) = crate::block_text(b) else { continue };
-                for name in t.split_whitespace().filter_map(|w| w.strip_prefix('/')) {
-                    let seen = out.iter().any(|i| i["type"] == "skill" && i["name"] == name);
-                    if let (Some(path), false) = (skills.get(name), seen) {
-                        out.push(json!({"type": "skill", "name": name, "path": path}));
-                    }
+        if let Some("image") = b["type"].as_str() { out.push(json!({"type": "image", "url": format!("data:{};base64,{}", b["mimeType"].as_str().unwrap_or("image/png"), b["data"].as_str().unwrap_or(""))})) } else {
+            let Some(t) = crate::block_text(b) else { continue };
+            for name in t.split_whitespace().filter_map(|w| w.strip_prefix('/')) {
+                let seen = out.iter().any(|i| i["type"] == "skill" && i["name"] == name);
+                if let (Some(path), false) = (skills.get(name), seen) {
+                    out.push(json!({"type": "skill", "name": name, "path": path}));
                 }
-                out.push(json!({"type": "text", "text": t, "text_elements": []}));
             }
+            out.push(json!({"type": "text", "text": t, "text_elements": []}));
         }
     }
     out
@@ -520,7 +517,7 @@ mod tests {
         assert_eq!(paths.len(), 1);
         let text = json!({"type": "text", "text": "/pdf make it, then /pdf again /off /nope a/pdf"});
         assert_eq!(
-            user_input(&[text.clone()], &paths),
+            user_input(std::slice::from_ref(&text), &paths),
             [json!({"type": "skill", "name": "pdf", "path": "/s/pdf/SKILL.md"}), json!({"type": "text", "text": "/pdf make it, then /pdf again /off /nope a/pdf", "text_elements": []})]
         );
         assert_eq!(user_input(&[text], &HashMap::new()).len(), 1);

@@ -541,9 +541,9 @@ fn merge_commands(old: &[Cmd], update: &Value) -> Vec<Cmd> {
         if cmd.description.is_empty()
             && let Some(o) = old.iter().find(|o| o.name == cmd.name)
         {
-            cmd.description = o.description.clone();
+            cmd.description.clone_from(&o.description);
             if cmd.hint.is_empty() {
-                cmd.hint = o.hint.clone();
+                cmd.hint.clone_from(&o.hint);
             }
         }
         if !out.iter().any(|o| o.name == cmd.name) {
@@ -1253,7 +1253,7 @@ mod tests {
         t.apply(&up(json!({"sessionUpdate": "compaction", "status": "in_progress"})));
         t.apply(&up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": 150_000, "postTokens": 32_000})));
         assert_eq!(t.items.iter().filter(|i| matches!(i, Item::Compact { .. })).count(), 1);
-        assert!(t.items.iter().any(|i| *i == Item::Compact { done: true, from: 150_000, to: Some(32_000), idle: false }));
+        assert!(t.items.contains(&Item::Compact { done: true, from: 150_000, to: Some(32_000), idle: false }));
         t.apply(&up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"cacheTtlSecs": 3600}}})));
         assert_eq!(t.cache_ttl_secs, Some(3600));
         t.apply(&up(json!({"sessionUpdate": "usage_update", "used": 5000, "size": 200_000, "cost": {"amount": 0.42, "currency": "USD"}})));
