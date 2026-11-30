@@ -208,7 +208,7 @@ impl Moe {
         let left_pad = 82.;
         #[cfg(not(target_os = "macos"))]
         let left_pad = 12.;
-        TitleBar::new().h(z(BAR_H)).pl(z(left_pad)).bg(p.chrome).border_b_1().border_color(p.line).child(
+        TitleBar::new().h(z(BAR_H)).pl(z(left_pad)).bg(p.rail()).border_b_1().border_color(p.line).child(
             h_flex().size_full()
                 .child(
                     h_flex().flex_none().h_full().gap(z(2.)).pr(z(8.))

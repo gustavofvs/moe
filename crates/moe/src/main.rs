@@ -150,6 +150,9 @@ fn open_main_window(cx: &mut App) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(860.), px(560.))),
+                #[cfg(target_os = "macos")]
+                window_background: WindowBackgroundAppearance::Blurred,
+                #[cfg(not(target_os = "macos"))]
                 window_background: WindowBackgroundAppearance::Opaque,
                 // Center traffic lights vertically on the 48pt workspace bar (z(BAR_H) = 40*1.2 = 48pt → center 23.5pt, button_h/2 ≈ 7pt → y = 16.5pt).
                 #[cfg(target_os = "macos")]

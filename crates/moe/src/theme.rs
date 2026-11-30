@@ -73,9 +73,12 @@ impl Pal {
         Self::new(cx.theme().mode.is_dark())
     }
 
-    /// Solid fixed color for the left session rail / sidebar (no window vibrancy).
+    /// Tint over the native macOS material; other platforms keep their solid chrome.
     pub fn rail(self) -> Hsla {
-        self.chrome
+        #[cfg(target_os = "macos")]
+        { self.chrome.opacity(if self.dark { 0.72 } else { 0.80 }) }
+        #[cfg(not(target_os = "macos"))]
+        { self.chrome }
     }
 
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
@@ -104,7 +107,10 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         t.highlight_theme = if p.dark { gpui_component::highlighter::HighlightTheme::default_dark() } else { gpui_component::highlighter::HighlightTheme::default_light() };
         let button_ink = c(if p.dark { 0x2A1B14 } else { 0xFFF9F2 });
         let k = &mut t.colors;
-        k.background = p.content;
+        #[cfg(target_os = "macos")]
+        { k.background = gpui::transparent_black(); }
+        #[cfg(not(target_os = "macos"))]
+        { k.background = p.content; }
         k.foreground = p.text;
         k.border = p.border;
         k.input = p.border;
@@ -133,7 +139,7 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         k.list_hover = p.hover;
         k.selection = p.acc.opacity(0.30);
         k.ring = p.acc;
-        k.sidebar = p.chrome;
+        k.sidebar = p.rail();
         k.sidebar_foreground = p.text;
         k.sidebar_border = p.line;
         k.sidebar_accent = p.sel;

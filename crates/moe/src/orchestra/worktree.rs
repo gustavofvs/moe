@@ -47,6 +47,18 @@ pub(super) fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(
     Ok((dir, branch, true))
 }
 
+/// A saved worker can outlive its checkout after integration. Recreate that exact checkout on reconnect.
+pub(crate) fn restore_session_worktree(project: &Path, card: i64, cwd: &Path) -> Result<(), String> {
+    if cwd.is_dir() {
+        return Ok(());
+    }
+    if cwd != worktree_dir(project, card) {
+        return Err(format!("working directory is unavailable: {}", cwd.display()));
+    }
+    let base = super::base_branch(project).ok_or("project base branch is not set")?;
+    ensure_worktree(project, card, &base).map(|_| ())
+}
+
 /// Symlinks sibling dependencies (such as `../lib.core`) next to the worker's worktree
 /// so relative path dependencies resolve identically to the main checkout (card #18).
 fn link_sibling_deps(project: &Path, worktree: &Path) {

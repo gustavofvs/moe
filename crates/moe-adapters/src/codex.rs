@@ -384,31 +384,75 @@ fn models_from_local_cache() -> Option<Value> {
 
 /// `/bin/zsh -lc 'cargo test'` or `/bin/zsh -c 'ls'` → `cargo test` / `ls`: the shell wrapper is noise in the UI.
 fn display_cmd(c: &str) -> String {
-    for pre in [
-        "/bin/zsh -lc ",
-        "/bin/zsh -c ",
-        "/bin/bash -lc ",
-        "/bin/bash -c ",
-        "bash -lc ",
-        "bash -c ",
-        "zsh -lc ",
-        "zsh -c ",
-        "cmd /c ",
-        "cmd /C ",
-        "cmd.exe /c ",
-        "cmd.exe /C ",
-        "powershell -Command ",
-        "powershell.exe -Command ",
-        "pwsh -Command ",
-        "pwsh.exe -Command ",
-    ] {
-        if let Some(rest) = c.strip_prefix(pre) {
+    let Some((exe, args)) = c.split_once(char::is_whitespace) else { return c.to_string() };
+    let shell = exe.trim_matches(['\'', '"']).rsplit(['/', '\\']).next().unwrap_or(exe);
+    let prefixes: &[&str] = match shell {
+        "sh" | "bash" | "zsh" | "fish" | "dash" => &["-lc ", "-c ", "-l -c "],
+        "cmd" | "cmd.exe" => &["/D /S /C ", "/d /s /c ", "/C ", "/c "],
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => &["-Command ", "-NoProfile -Command ", "-NoProfile -NonInteractive -Command "],
+        _ => return c.to_string(),
+    };
+    for prefix in prefixes {
+        if let Some(rest) = args.trim_start().strip_prefix(prefix) {
             let r = rest.trim();
-            let unq = r.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).or_else(|| r.strip_prefix('"').and_then(|x| x.strip_suffix('"')));
-            return unq.unwrap_or(r).to_string();
+            return r.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))
+                .or_else(|| r.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
+                .unwrap_or(r).to_string();
         }
     }
     c.to_string()
+}
+
+/// Codex sends MCP tool approvals as an empty form, distinguished from forms asking for data.
+fn mcp_approval(p: &Value, id: &Value) -> Option<(Value, Value, bool)> {
+    if !matches!(p["mode"].as_str(), Some("form" | "openai/form" | "openaiForm"))
+        || p["_meta"]["codex_approval_kind"] != "mcp_tool_call"
+        || p["requestedSchema"]["type"] != "object"
+        || !p["requestedSchema"]["properties"].as_object()?.is_empty()
+        || p["requestedSchema"]["required"].as_array().is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    let server = p["serverName"].as_str()?;
+    let name = p["_meta"]["tool_name"].as_str()?;
+    let persist = &p["_meta"]["persist"];
+    let session = persist == "session" || persist.as_array().is_some_and(|a| a.iter().any(|v| v == "session"));
+    let mut options = permission_options();
+    if !session && let Some(options) = options.as_array_mut() {
+        options.retain(|o| o["optionId"] != "always");
+    }
+    let tool = json!({
+        "toolCallId": format!("mcp-approval-{id}"),
+        "title": p["message"].as_str().unwrap_or(name),
+        "kind": "other",
+        "rawInput": p["_meta"]["tool_params"],
+        "_meta": {"moe": {"tool": format!("mcp__{server}__{name}"), "server": server}}
+    });
+    Some((tool, options, session))
+}
+
+fn mcp_approval_response(choice: Option<&str>, session: bool) -> Value {
+    let action = match choice {
+        Some("allow" | "always") => "accept",
+        Some("reject") => "decline",
+        _ => "cancel",
+    };
+    let meta = (session && choice == Some("always")).then(|| json!({"persist": "session"}));
+    json!({"action": action, "content": null, "_meta": meta})
+}
+
+/// Prefer Codex's parsed actions for common reads and searches; retain the command in Input.
+fn command_label(it: &Value, command: &str) -> (String, &'static str) {
+    let Some(actions) = it["commandActions"].as_array().filter(|a| a.len() == 1) else {
+        return (command.to_string(), "execute");
+    };
+    let a = &actions[0];
+    match a["type"].as_str() {
+        Some("read") => (format!("Read {}", a["path"].as_str().or(a["name"].as_str()).unwrap_or(command)), "read"),
+        Some("listFiles") => (format!("List {}", a["path"].as_str().unwrap_or("files")), "search"),
+        Some("search") => (format!("Search {}", a["query"].as_str().or(a["path"].as_str()).unwrap_or(command)), "search"),
+        _ => (command.to_string(), "execute"),
+    }
 }
 
 fn step_status(s: &str) -> &'static str {
@@ -443,6 +487,26 @@ impl Translate {
 
     fn server_request(&mut self, me: &Arc<Codex>, method: &str, id: Value, p: &Value) {
         match method {
+            "mcpServer/elicitation/request" => {
+                let Some((tool_call, options, session)) = mcp_approval(p, &id) else {
+                    tracing::warn!("codex MCP elicitation requires an unsupported form; cancelled");
+                    me.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"action": "cancel", "content": null, "_meta": null}}));
+                    return;
+                };
+                if me.choice.lock().unwrap().permission_mode.as_deref() == Some("bypassPermissions")
+                    && p["_meta"]["codex_strict_auto_review"] != true
+                    && p["_meta"]["codex_requires_user_input"] != true
+                {
+                    me.send(&json!({"jsonrpc": "2.0", "id": id, "result": mcp_approval_response(Some("allow"), false)}));
+                    return;
+                }
+                let weak = Arc::downgrade(me);
+                self.acp.ask_permission(&self.sid, tool_call, options, move |choice, _| {
+                    if let Some(me) = weak.upgrade() {
+                        me.send(&json!({"jsonrpc": "2.0", "id": id, "result": mcp_approval_response(choice.as_deref(), session)}));
+                    }
+                });
+            }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let tool_call = approval_tool_call(method, p);
                 let weak = Arc::downgrade(me);
@@ -547,7 +611,8 @@ impl Translate {
                     Some("failed" | "declined") => "failed",
                     _ => "in_progress",
                 };
-                let mut u = json!({"sessionUpdate": kind, "toolCallId": id, "title": cmd, "kind": "execute", "status": status, "rawInput": {"command": cmd}});
+                let (title, action) = command_label(it, &cmd);
+                let mut u = json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": action, "status": status, "rawInput": {"command": cmd}});
                 if completed {
                     let buffered = self.outputs.remove(&id);
                     let out = it["aggregatedOutput"].as_str().map(str::to_string).or(buffered).unwrap_or_default();
@@ -571,7 +636,7 @@ impl Translate {
                 let title = crate::mcp_label(server, it["tool"].as_str().unwrap_or_default(), None);
                 let failed = it["error"].is_object() || it["success"] == false;
                 let status = if !completed { "in_progress" } else if failed { "failed" } else { "completed" };
-                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": it["result"], "_meta": {"moe": {"server": server.replace('_', " "), "tool": it["tool"]}}}));
+                self.up(json!({"sessionUpdate": kind, "toolCallId": id, "title": title, "kind": "other", "status": status, "rawInput": it["arguments"], "rawOutput": if it["error"].is_object() { &it["error"] } else { &it["result"] }, "_meta": {"moe": {"server": server.replace('_', " "), "tool": it["tool"]}}}));
             }
             // ChatGPT-backed image generation (Codex's image_generation feature): the picture
             // lands in the chat; the step shows the prompt Codex actually used.
@@ -622,6 +687,47 @@ fn approval_tool_call(method: &str, p: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_tool_approvals_are_routed_without_approving_arbitrary_forms() {
+        let p = json!({"mode": "form", "serverName": "moe", "message": "Allow board_list?", "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "board_list", "tool_params": {}, "persist": ["session", "always"]}, "requestedSchema": {"type": "object", "properties": {}}});
+        let (tool, options, session) = mcp_approval(&p, &json!(42)).unwrap();
+        assert_eq!(tool["_meta"]["moe"]["tool"], "mcp__moe__board_list");
+        assert!(options.as_array().unwrap().iter().any(|o| o["optionId"] == "always"));
+        assert_eq!(mcp_approval_response(Some("always"), session), json!({"action": "accept", "content": null, "_meta": {"persist": "session"}}));
+        assert_eq!(mcp_approval_response(Some("reject"), session)["action"], "decline");
+        assert_eq!(mcp_approval_response(None, session)["action"], "cancel");
+        let mut form = p.clone();
+        form["requestedSchema"]["properties"] = json!({"password": {"type": "string"}});
+        assert!(mcp_approval(&form, &json!(42)).is_none());
+        form = p;
+        form["_meta"]["codex_approval_kind"] = json!("browser_auth");
+        assert!(mcp_approval(&form, &json!(42)).is_none());
+    }
+
+    #[test]
+    fn mcp_approval_requests_reach_the_permission_handler() {
+        let me = codex_sink();
+        let mut tr = translate();
+        let p = json!({"mode": "form", "serverName": "moe", "message": "Allow board_list?", "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "board_list"}, "requestedSchema": {"type": "object", "properties": {}}});
+        tr.server_request(&me, "mcpServer/elicitation/request", json!(42), &p);
+        assert_eq!(tr.acp.waiting.lock().unwrap().len(), 1, "MCP approval must not fall through to unsupported-method");
+        tr.acp.waiting.lock().unwrap().clear();
+        me.choice.lock().unwrap().permission_mode = Some("bypassPermissions".into());
+        tr.server_request(&me, "mcpServer/elicitation/request", json!(43), &p);
+        assert!(tr.acp.waiting.lock().unwrap().is_empty(), "bypass mode must also cover MCP tool approvals");
+        let mut strict = p;
+        strict["_meta"]["codex_requires_user_input"] = json!(true);
+        tr.server_request(&me, "mcpServer/elicitation/request", json!(44), &strict);
+        assert_eq!(tr.acp.waiting.lock().unwrap().len(), 1, "explicit user-input requests must still be shown");
+    }
+
+    #[test]
+    fn parsed_command_actions_give_readable_titles() {
+        let it = json!({"commandActions": [{"type": "read", "path": "src/main.rs", "name": "main.rs"}]});
+        assert_eq!(command_label(&it, "sed -n '1,30p' src/main.rs"), ("Read src/main.rs".into(), "read"));
+        assert_eq!(command_label(&json!({}), "git status"), ("git status".into(), "execute"));
+    }
 
     #[test]
     fn a_picked_skill_goes_out_as_a_skill_input() {
@@ -779,6 +885,8 @@ mod tests {
         assert_eq!(display_cmd("/bin/zsh -lc 'echo moe-ok .'"), "echo moe-ok .");
         assert_eq!(display_cmd("cmd.exe /C \"cargo test\""), "cargo test");
         assert_eq!(display_cmd("powershell.exe -Command 'cargo test'"), "cargo test");
+        assert_eq!(display_cmd("/opt/homebrew/bin/bash -c 'gh pr checks 1'"), "gh pr checks 1");
+        assert_eq!(display_cmd("/usr/local/bin/zsh -lc \"cargo test\""), "cargo test");
         assert_eq!(display_cmd("ls -la"), "ls -la");
     }
 

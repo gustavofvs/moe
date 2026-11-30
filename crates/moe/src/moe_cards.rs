@@ -124,7 +124,7 @@ pub fn card(name: &str, input: &Value, output: &str, state: State, look: &Lookup
     } else {
         c.args.push(("n", String::new()));
     }
-    match name {
+    if !failed { match name {
         "board_add" if c.title.is_none() => c.title = text("title").map(|t| clip(t, 90)),
         "board_move" => {
             c.lane = text("lane").map(|l| (String::new(), l.to_string()));
@@ -155,7 +155,7 @@ pub fn card(name: &str, input: &Value, output: &str, state: State, look: &Lookup
             c.detail = items.and_then(|a| a.iter().find(|s| s["status"] == "in_progress")).and_then(|s| s["content"].as_str()).map(|s| clip(s, 120));
         }
         _ => {}
-    }
+    }}
     Some(c)
 }
 
@@ -274,6 +274,9 @@ mod tests {
         assert!(c.failed);
         assert_eq!((c.key.as_str(), c.detail.as_deref()), ("mc-failed", Some("card #33 is in building, not ready")));
         assert_eq!(c.args[0], ("what", "mc-name-integrate".to_string()));
+        let c = run("update_plan", json!({"items": [{"content": "x", "status": "in_progress"}]}), "approval failed", State::Failed).unwrap();
+        assert_eq!(c.args[0], ("what", "mc-name-update_plan".to_string()));
+        assert_eq!(c.detail.as_deref(), Some("approval failed"));
     }
 
     #[test]

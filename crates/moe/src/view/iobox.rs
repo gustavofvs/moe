@@ -42,7 +42,7 @@ pub(super) fn lang_for(t: &Tool, text: &str, input: bool) -> String {
     if !input && looks_like_diff(text) {
         return "diff".into();
     }
-    if t.kind == "execute" {
+    if t.command.is_some() || t.kind == "execute" {
         return if input { "bash".into() } else { String::new() };
     }
     if t.server.is_some() || t.input.is_some() {

@@ -37,6 +37,20 @@ fn git_state_summary(dir: &Path) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Role instructions are separate from the short conversation handoff and must survive engine changes.
+fn role_instructions(role: &str, transcript: &moe_core::Transcript) -> Option<String> {
+    let kind = match role {
+        "coordinator" => "orchestrator",
+        "worker" | "reviewer" => "worker",
+        "side" => "side",
+        _ => return None,
+    };
+    transcript.items.iter().rev().find_map(|item| match item {
+        Item::User { text, system: Some(k), .. } if k == kind => Some(text.clone()),
+        _ => None,
+    })
+}
+
 impl Moe {
     /// Migrates a single session to `(target_agent, target_model)` on the default profile.
     pub fn migrate_session(&mut self, sid: u64, target_agent: AgentKind, target_model: Option<String>, cx: &mut Context<Self>) {
@@ -104,6 +118,13 @@ impl Moe {
             .map(|c| CardContext { id: c.id, title: c.title, spec: c.spec, note: c.note, branch: c.branch });
         let git_summary = git_state_summary(&cwd);
 
+        let instructions = if role == "coordinator" {
+            let board = crate::orchestra::cards_json(&Self::board_cards(&cwd), &self.sessions);
+            Some(crate::orchestra::coordinator_prompt(&cwd, &board))
+        } else {
+            self.sessions.iter().find(|s| s.id == sid).and_then(|s| role_instructions(&role, &s.t))
+        };
+
         let handoff = {
             let Some(s) = self.session_mut(sid) else { return };
             let was_active = was_running || !s.queued.is_empty();
@@ -113,6 +134,7 @@ impl Moe {
             s.running = false;
             s.connecting = false;
             s.t.resume = None;
+            s.preamble = instructions;
             let h = build_handoff(&s.t, &from_label, &to_label, git_summary.as_deref(), card_ctx.as_ref(), was_active);
             s.agent = target_agent;
             s.profile_id = target_profile;
@@ -279,5 +301,22 @@ impl Moe {
             self.migrate_batch(BatchScope::EngineSessions { from_agent: from_code.to_string() }, target, target_model, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_restores_role_instructions_separately_from_recent_chat() {
+        let mut t = moe_core::Transcript::default();
+        t.items.push(Item::User { text: "orchestrator rules".into(), images: vec![], at: 0, system: Some("orchestrator".into()) });
+        t.items.push(Item::User { text: "worker contract".into(), images: vec![], at: 0, system: Some("worker".into()) });
+        t.items.push(Item::User { text: "recent handoff".into(), images: vec![], at: 0, system: Some("migrate".into()) });
+        assert_eq!(role_instructions("coordinator", &t).as_deref(), Some("orchestrator rules"));
+        assert_eq!(role_instructions("worker", &t).as_deref(), Some("worker contract"));
+        assert_eq!(role_instructions("reviewer", &t).as_deref(), Some("worker contract"));
+        assert!(role_instructions("chat", &t).is_none());
     }
 }

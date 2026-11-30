@@ -32,6 +32,11 @@ impl Moe {
         s.connecting = true;
         let (agent, cwd, profile_id) = (s.agent, s.cwd.clone(), s.profile_id.clone());
         let extra_env = self.profile_env(agent, profile_id.as_deref());
+        let worktree = self.sessions.iter().find(|s| s.id == sid)
+            .filter(|s| matches!(s.role.as_str(), "worker" | "reviewer") && s.worktree.as_ref() == Some(&s.cwd))
+            .and_then(|s| s.card_id)
+            .and_then(|id| crate::store::with("session card", |db| db.card(id)))
+            .map(|c| (std::path::PathBuf::from(c.project), c.id));
         let Some(s) = self.session_mut(sid) else { return };
         let meta = json!({"model": s.model, "effort": s.effort, "thinking": thinking, "resume": s.t.resume, "permission_mode": s.perm_mode});
         // Antigravity resumes with session/load and replays its history: drop the replay.
@@ -45,7 +50,12 @@ impl Moe {
             let k = key.clone();
             let c2 = cwd.clone();
             let env_hold = extra_env.clone();
-            let held = cx.background_executor().spawn(async move { moe_acp::hold::spawn_with_env(&k, agent, &c2, &env_hold).and_then(|sock| Client::attach(&sock, 0)) }).await;
+            let held = cx.background_executor().spawn(async move {
+                if let Some((project, card)) = worktree {
+                    crate::orchestra::restore_session_worktree(&project, card, &c2).map_err(moe_acp::AcpError::Hold)?;
+                }
+                moe_acp::hold::spawn_with_env(&k, agent, &c2, &env_hold).and_then(|sock| Client::attach(&sock, 0))
+            }).await;
             let client = match held {
                 Ok((c, mut events)) => {
                     let fwd = tx.clone();

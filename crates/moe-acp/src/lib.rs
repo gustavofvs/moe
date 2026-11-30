@@ -9,7 +9,7 @@ mod platform;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -22,6 +22,8 @@ pub use platform::{configure_background_command, home_dir, search_path, which};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
+    #[error("working directory {cwd} is unavailable: {source}")]
+    WorkingDirectory { cwd: PathBuf, source: std::io::Error },
     #[error("{0} not found (looked in PATH, ~/.local/bin, Homebrew, mise)")]
     NotFound(String),
     #[error("could not start {bin}: {source}")]
@@ -160,6 +162,10 @@ pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path, own_group: boo
 }
 
 pub(crate) fn start_child_with_env(bin: &str, args: &[String], cwd: &Path, own_group: bool, extra_env: &[(String, String)]) -> Result<Child> {
+    let metadata = std::fs::metadata(cwd).map_err(|source| AcpError::WorkingDirectory { cwd: cwd.to_path_buf(), source })?;
+    if !metadata.is_dir() {
+        return Err(AcpError::WorkingDirectory { cwd: cwd.to_path_buf(), source: std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory") });
+    }
     let exe = which(bin).ok_or_else(|| AcpError::NotFound(bin.to_string()))?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -420,7 +426,6 @@ pub fn permission_answered(answers: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
 
     #[test]
     fn search_path_includes_the_login_shell_path() {
@@ -428,6 +433,12 @@ mod tests {
         assert!(std::env::split_paths(platform::login_path()).filter(|d| d.is_absolute()).all(|d| all.contains(&d)));
     }
     use super::*;
+
+    #[test]
+    fn a_missing_cwd_is_reported_as_the_directory_instead_of_the_executable() {
+        let dir = std::env::temp_dir().join(format!("moe-missing-cwd-{}", std::process::id())).join("missing");
+        assert!(matches!(start_child("not-a-real-command", &[], &dir, false), Err(AcpError::WorkingDirectory { .. })));
+    }
 
     #[test]
     fn agents_have_commands_and_codes_round_trip() {
