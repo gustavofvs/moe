@@ -237,21 +237,23 @@ impl Moe {
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(expand_tip.clone()).build(window, cx))
                 .on_click(cx.listener(move |_, _, window, cx| iobox::open_tool_dialog(window, cx, dlg_title.clone(), sections.clone(), k)))
         });
+        // The button sits in the Input heading, or in the Output one when there is no Input.
+        let (in_btn, out_btn) = if input.is_some() { (expand, None) } else { (None, expand) };
         // Claude's result: "Input" only when there is one (cut to a few lines; the dialog has the rest), then "Output" (max-h 400 px).
         let body = v_flex()
             .w_full()
             .min_w_0()
             .mt(z(6.))
             .gap(z(6.))
-            .when_some(input, |d, c| {
+            .when_some(input.clone(), |d, c| {
                 let (shown, _) = iobox::compact(&c, iobox::INPUT_LINES);
                 let prefix = t.command.is_some().then_some(folder);
-                d.child(h_flex().justify_between().items_center().child(heading("tool-input")).children(expand))
+                d.child(h_flex().justify_between().items_center().child(heading("tool-input")).children(in_btn))
                     .child(card().child(h_flex().id(eid("in", k)).items_start().gap(z(8.)).px(z(12.)).py(z(8.))
                         .children(prefix.map(|f| div().flex_none().text_color(p.subtle).child(f)))
                         .child(div().min_w_0().flex_1().child(iobox::code(eid("in-t", k), &shown, &in_lang)))))
             })
-            .child(heading("tool-output"))
+            .child(h_flex().justify_between().items_center().child(heading("tool-output")).children(out_btn))
             .when(!has_output, |d| d.child(div().text_size(z(13.)).text_color(p.subtle).child(i.t(if live { "tool-waiting" } else { "tool-no-output" }))))
             .when(!out_tail.is_empty() && t.diffs.is_empty(), |d| {
                 d.child(iobox::scroll_box(format!("io-out-{sid}-{}", t.id), 400., iobox::code(eid("out", k), &out_tail, &out_lang)))
