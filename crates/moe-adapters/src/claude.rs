@@ -403,8 +403,8 @@ fn tool_call(v: &Value, b: &Value) -> Value {
         "sessionUpdate": "tool_call", "toolCallId": b["id"], "title": tool_title(name, input, display), "kind": tool_kind(name),
         "status": "in_progress", "rawInput": raw, "content": edit_content(name, input),
     });
-    if let Some((server, _)) = mcp_parts(name) {
-        call["_meta"] = json!({"moe": {"server": server.replace('_', " ")}});
+    if let Some((server, tool)) = mcp_parts(name) {
+        call["_meta"] = json!({"moe": {"server": server.replace('_', " "), "tool": tool}});
     }
     call
 }
