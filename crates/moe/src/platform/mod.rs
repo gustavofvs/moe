@@ -5,6 +5,8 @@
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub mod windows_tray;
 
 #[cfg(unix)]
 pub use unix::*;

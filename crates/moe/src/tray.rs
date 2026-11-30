@@ -2,7 +2,7 @@
 //! dot, menu) and `orphan_holders` are pure and tested; `native` draws an `NSStatusItem`.
 //! gpui has no status-item API, so the `AppKit` side is objc2, created and used on the main thread.
 
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
 use std::path::Path;
 
@@ -359,7 +359,136 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub use windows_tray::install;
+
+#[cfg(windows)]
+mod windows_tray {
+    use std::time::{Duration, Instant};
+
+    use gpui::{App, AsyncApp};
+    use moe_i18n::{I18n, Lang};
+
+    use super::{Act, CurrentMoe, Entry, Model, Snapshot, act_at, orphan_holders, sock_keys};
+    use crate::platform::windows_tray as native;
+
+    fn to_menu_items(m: &Model) -> Vec<native::MenuItem> {
+        let mut tag = 0isize;
+        m.entries
+            .iter()
+            .map(|e| match e {
+                Entry::Separator => native::MenuItem::Separator,
+                Entry::Header(t) => native::MenuItem::Header(t.clone()),
+                Entry::Item(t, _) => {
+                    let cur = tag;
+                    tag += 1;
+                    native::MenuItem::Item(t.clone(), cur)
+                }
+            })
+            .collect()
+    }
+
+    pub fn install(cx: &mut App) {
+        native::start();
+        let mut shown: Option<Model> = None;
+        let mut last: Option<Snapshot> = None;
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let moe = cx.update(|cx| cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade()));
+            let snap = match moe {
+                Some(m) => cx.update(|cx| m.read(cx).tray_snapshot()),
+                None => Snapshot {
+                    holders: sock_keys(&moe_acp::hold::run_dir()).iter().filter(|k| moe_acp::hold::alive(k)).count(),
+                    lang: last.as_ref().map_or(Lang::En, |s| s.lang),
+                    ..Default::default()
+                },
+            };
+            let clicks = native::take_clicks();
+            let acts: Vec<Act> = clicks
+                .into_iter()
+                .filter_map(|tag| act_at(&shown.as_ref()?.entries, tag))
+                .collect();
+            if last.as_ref() != Some(&snap) {
+                let model = snap.model();
+                let tip = if model.title.is_empty() {
+                    "Moe".to_string()
+                } else {
+                    format!("Moe — {}", model.title)
+                };
+                native::update(&tip, to_menu_items(&model));
+                shown = Some(model);
+                last = Some(snap.clone());
+            }
+            for a in acts {
+                run(a, &snap, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    async fn run(a: Act, snap: &Snapshot, cx: &mut AsyncApp) {
+        match a {
+            Act::Open => {
+                cx.update(crate::open_main_window);
+            }
+            Act::Focus(id) => {
+                let () = cx.update(|cx| {
+                    crate::open_main_window(cx);
+                    if let Some(m) = cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade()) {
+                        m.update(cx, |m, cx| m.select(id, cx));
+                    }
+                });
+            }
+            Act::QuitApp => cx.update(|cx| {
+                crate::save_sessions(cx);
+                cx.quit();
+            }),
+            Act::QuitAll => quit_all(snap, cx).await,
+        }
+    }
+
+    async fn quit_all(snap: &Snapshot, cx: &mut AsyncApp) {
+        let busy = snap.running();
+        if busy > 0 {
+            let i = I18n::new(snap.lang);
+            let title = i.t("tray-confirm-title");
+            let body = i.ta("tray-confirm-body", &[("n", busy.into())]);
+            if !native::confirm_dialog(&title, &body) {
+                return;
+            }
+        }
+        let keys = cx.update(|cx| {
+            let moe = cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade());
+            let loaded: Vec<String> = moe.map(|m| m.read(cx).sessions.iter().map(|s| s.key.clone()).collect()).unwrap_or_default();
+            let mut all = loaded.clone();
+            if let Some(m) = cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade()) {
+                m.read(cx).sessions.iter().for_each(crate::app::stop_agent);
+            }
+            for k in orphan_holders(&loaded, sock_keys(&moe_acp::hold::run_dir())) {
+                let key = k.clone();
+                std::thread::spawn(move || moe_acp::hold::kill(&key));
+                all.push(k);
+            }
+            all
+        });
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(3) && keys.iter().any(|k| moe_acp::hold::alive(k)) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+        tracing::info!("quitting Moe and all agents from the Windows tray");
+        let () = cx.update(|cx| {
+            crate::save_sessions(cx);
+            cx.quit();
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn install(_: &mut gpui::App) {}
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 //! `UNUserNotificationCenter` and the Dock tile. Polled like the tray, so no hook at each place a
 //! turn ends or a card moves.
 
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -288,7 +288,57 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub use windows_notify::install;
+
+#[cfg(windows)]
+mod windows_notify {
+    use std::time::Duration;
+
+    use gpui::App;
+
+    use super::{State, Target, step};
+    use crate::platform::windows_tray;
+    use crate::tray::CurrentMoe;
+
+    /// Polls Moe twice a second: raises Windows tray notifications on changes and routes clicks.
+    pub fn install(cx: &mut App) {
+        let mut st = State::default();
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let clicks = windows_tray::take_notification_clicks();
+            let input = cx.update(|cx| {
+                let focused = cx.active_window().is_some();
+                cx.try_global::<CurrentMoe>()
+                    .and_then(|g| g.0.upgrade())
+                    .map(|m| m.read(cx).notify_input(focused))
+            });
+            if let Some(input) = input {
+                let (notes, _badge) = step(&mut st, &input);
+                for n in &notes {
+                    windows_tray::show_balloon(&n.title, &n.body, &n.target.id());
+                }
+            }
+            for t in clicks.iter().filter_map(|id| Target::parse(id)) {
+                cx.update(|cx| {
+                    crate::open_main_window(cx);
+                    if let Some(m) = cx.try_global::<CurrentMoe>().and_then(|g| g.0.upgrade()) {
+                        m.update(cx, |m, cx| match t {
+                            Target::Session(id) => {
+                                m.board = None;
+                                m.select(id, cx);
+                            }
+                            Target::Card(id) => m.open_card_ref(id, cx),
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn install(_: &mut gpui::App) {}
 
 #[cfg(test)]
