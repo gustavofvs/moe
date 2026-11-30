@@ -67,9 +67,41 @@ pub enum Segment {
     Mermaid(String),
 }
 
+/// Host lifecycle directives are protocol, while examples inside code remain visible.
+fn visible_message(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("::browser-complete{") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = marker.map_or(0, |c| trimmed.chars().take_while(|x| *x == c).count());
+        if let Some((ch, len)) = fence {
+            out.push_str(line);
+            if marker == Some(ch) && run >= len && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+        } else if run >= 3 {
+            fence = marker.map(|ch| (ch, run));
+            out.push_str(line);
+        } else if !trimmed.starts_with("::browser-complete{")
+            || !trimmed.ends_with('}')
+            || line.starts_with("    ")
+            || line.starts_with('\t')
+        {
+            out.push_str(line);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Splits Markdown into prose and the `chart`, `svg` and `mermaid` fences drawn natively.
 /// Other fences stay in the prose. An unclosed fence (still streaming) stays prose too.
 pub fn segments(text: &str) -> Vec<Segment> {
+    let visible = visible_message(text);
+    let text = visible.as_ref();
     let mut out = vec![];
     let mut prose = String::new();
     let mut rest = text;
@@ -110,6 +142,17 @@ pub fn segments(text: &str) -> Vec<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_lifecycle_directives_do_not_leak_but_code_examples_stay() {
+        let directive = "::browser-complete{title=\"Checked app access availability\"}";
+        assert_eq!(segments(directive), vec![Segment::Text(String::new())]);
+        assert_eq!(visible_message(&format!("Before\n{directive}\nAfter\n")), "Before\nAfter\n");
+        let tick = '`';
+        for example in [format!("{tick}{tick}{tick}text\n{directive}\n{tick}{tick}{tick}"), format!("~~~~text\n{directive}\n~~~~"), format!("    {directive}"), format!("Use {tick}{directive}{tick} here.")] {
+            assert_eq!(visible_message(&example), example);
+        }
+    }
 
     #[test]
     fn charts_parse_both_shapes() {
