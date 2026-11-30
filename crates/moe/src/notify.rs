@@ -123,13 +123,18 @@ pub fn step(st: &mut State, inp: &Input) -> (Vec<Note>, usize) {
     (notes, badge)
 }
 
+/// Side chats live in a panel and are never `current`: they would stay "off screen" and "unseen" forever.
+fn listed(archived: bool, role: &str) -> bool {
+    !archived && role != "side"
+}
+
 impl Moe {
     pub fn notify_input(&self, focused: bool) -> Input {
         let cards = crate::store::with("cards", |db| db.cards(None)).unwrap_or_default();
         let sessions = self
             .sessions
             .iter()
-            .filter(|s| !s.archived)
+            .filter(|s| listed(s.archived, &s.role))
             .map(|s| Sess {
                 id: s.id,
                 title: s.title.clone(),
@@ -348,6 +353,12 @@ mod tests {
         let (n, _) = step(&mut st, &input(true, Some(1), vec![], card(None)));
         assert_eq!(n, vec![Note { title: "Pick".into(), body: String::new(), target: Target::Card(7) }]);
         assert_eq!(step(&mut st, &input(true, Some(1), vec![], card(None))).0, vec![]);
+    }
+
+    #[test]
+    fn side_chats_and_archived_sessions_are_not_listed() {
+        assert!(listed(false, "worker") && listed(false, "main"));
+        assert!(!listed(false, "side") && !listed(true, "main"));
     }
 
     #[test]
