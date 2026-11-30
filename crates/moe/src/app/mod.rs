@@ -35,7 +35,7 @@ pub use plugins::*;
 pub use projects::*;
 pub use sessions::*;
 
-actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit, ClearSelection]);
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit, ClearSelection, FindInChat, FindNext, FindPrev, CloseFind]);
 
 /// Picks option N (0-based) of the question card on screen; N = option count is "Other".
 #[derive(Clone, gpui::Action, PartialEq, Eq)]
@@ -187,6 +187,13 @@ pub struct Moe {
     pub custom_icons: BTreeMap<String, String>,
     /// Cached from `~/.claude/settings.json` (`idleCompaction` / `autoCompactEnabled`, defaults true).
     pub idle_compaction_enabled: bool,
+    /// Sidebar conversation search input (filters active + archived sessions by title & content).
+    pub sidebar_search: Entity<gpui_component::input::InputState>,
+    /// In-chat ⌘F search bar state (#68).
+    pub chat_find_open: bool,
+    pub chat_find: Entity<gpui_component::input::InputState>,
+    pub chat_find_matches: Vec<usize>,
+    pub chat_find_idx: usize,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -245,6 +252,8 @@ impl Moe {
         ];
         let side_placeholder = i18n.t("side-placeholder");
         let ask_placeholder = i18n.t("ask-other-placeholder");
+        let sb_search_ph = i18n.t("search-sidebar-ph");
+        let chat_find_ph = i18n.t("search-chat-ph");
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, &s.plugin_approved, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
         let mut me = Moe {
@@ -331,6 +340,11 @@ impl Moe {
             project_names: s.names.clone(),
             custom_icons: s.icons.clone(),
             idle_compaction_enabled: crate::session::idle_compaction_enabled(),
+            sidebar_search: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(sb_search_ph)),
+            chat_find_open: false,
+            chat_find: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(chat_find_ph)),
+            chat_find_matches: vec![],
+            chat_find_idx: 0,
         };
         me.add_project(me.cwd.clone(), cx);
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
@@ -392,6 +406,18 @@ impl Moe {
             if let InputEvent::PressEnter { .. } = ev {
                 this.web_go(cx);
             }
+        }));
+        let sb_search = me.sidebar_search.clone();
+        me._subs.push(cx.subscribe_in(&sb_search, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        let cf_in = me.chat_find.clone();
+        me._subs.push(cx.subscribe_in(&cf_in, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => this.recompute_chat_find(true, cx),
+            InputEvent::PressEnter { shift, .. } => this.step_chat_find(!shift, cx),
+            _ => {}
         }));
         // Orchestrator rails: renew active workers' leases, expire silent ones.
         cx.spawn(async move |this, cx| {
@@ -493,6 +519,74 @@ impl Moe {
         self.agent_profiles.retain(|p| p.id != id);
         crate::accounts::save_profiles(&self.agent_profiles);
         self.profile_limits.retain(|(_, pid), _| pid.as_deref() != Some(id));
+        cx.notify();
+    }
+
+    /// Opens the in-chat ⌘F search bar and focuses its input (#68).
+    pub fn open_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_find_open = true;
+        self.chat_find.update(cx, |s, cx| s.focus(window, cx));
+        self.recompute_chat_find(true, cx);
+        cx.notify();
+    }
+
+    pub fn close_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_find_open {
+            return;
+        }
+        self.chat_find_open = false;
+        self.chat_find_matches.clear();
+        self.chat_find_idx = 0;
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn recompute_chat_find(&mut self, jump_first: bool, cx: &mut Context<Self>) {
+        let query = self.chat_find.read(cx).value().to_string();
+        let matches = self
+            .cur()
+            .map(|s| {
+                let rows = crate::view::transcript_rows(&s.t.items);
+                crate::search::matching_rows(&s.t.items, &rows, &query)
+            })
+            .unwrap_or_default();
+        self.chat_find_matches = matches;
+        if self.chat_find_matches.is_empty() {
+            self.chat_find_idx = 0;
+        } else if jump_first || self.chat_find_idx >= self.chat_find_matches.len() {
+            self.chat_find_idx = 0;
+            let row = self.chat_find_matches[0];
+            self.follow = false;
+            self.list.scroll_to_reveal_item(row);
+        }
+        cx.notify();
+    }
+
+    pub fn step_chat_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.chat_find_open {
+            return;
+        }
+        if self.chat_find_matches.is_empty() {
+            self.recompute_chat_find(true, cx);
+            return;
+        }
+        let len = self.chat_find_matches.len();
+        self.chat_find_idx = if forward { (self.chat_find_idx + 1) % len } else { (self.chat_find_idx + len - 1) % len };
+        let row = self.chat_find_matches[self.chat_find_idx];
+        self.follow = false;
+        self.list.scroll_to_reveal_item(row);
+        cx.notify();
+    }
+
+    /// Opens a session from sidebar/global search and jumps straight to the first match (#68).
+    pub fn open_search_hit(&mut self, sid: u64, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.board = None;
+        self.select(sid, cx);
+        if !query.trim().is_empty() {
+            self.chat_find_open = true;
+            self.chat_find.update(cx, |s, cx| s.set_value(query, window, cx));
+            self.recompute_chat_find(true, cx);
+        }
         cx.notify();
     }
 

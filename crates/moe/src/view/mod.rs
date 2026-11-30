@@ -13,7 +13,7 @@ use gpui_component::menu::DropdownMenu as _;
 use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
-use crate::app::{Moe, NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, GoBack, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, OpenBoard, Minimize, Zoom, GoForward, FocusComposer, ClearSelection};
+use crate::app::{Moe, NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, GoBack, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, OpenBoard, Minimize, Zoom, GoForward, FocusComposer, ClearSelection, FindInChat, FindNext, FindPrev, CloseFind};
 use crate::theme::{Pal, z};
 
 mod artifacts;
@@ -22,6 +22,7 @@ mod bands;
 mod card_badge;
 pub(crate) use card_badge::sent_back;
 mod chat;
+pub(crate) use chat::transcript_rows;
 mod chrome;
 mod composer;
 mod inspector;
@@ -242,6 +243,10 @@ impl Render for Moe {
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go(false, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.composer.update(cx, |s, cx| s.focus(window, cx))))
             .on_action(cx.listener(|this, _: &ClearSelection, _, cx| this.clear_session_selection(cx)))
+            .on_action(cx.listener(|this, _: &FindInChat, window, cx| this.open_chat_find(window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_chat_find(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrev, _, cx| this.step_chat_find(false, cx)))
+            .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_chat_find(window, cx)))
             // The workspace bar stays above the scrollable columns.
             .child(
                 h_flex()

@@ -714,29 +714,107 @@ impl Moe {
                     .child(i.t("new-session"))
                     .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
             )
-            .child(
+            .child({
+                let q_now = self.sidebar_search.read(cx).value().to_string();
                 h_flex()
-                    .pl(z(8.))
-                    .pr(z(6.))
-                    .pt(z(6.))
-                    .pb(z(2.))
+                    .w_full()
+                    .h(z(28.))
+                    .px(z(8.))
+                    .gap(z(6.))
                     .items_center()
-                    .text_size(z(13.))
-                    .text_color(p.subtle)
-                    .child(div().flex_1().child(i.t("projects")))
-                    .child(
-                        cds_icon_btn("add-project", ph!("plus"), IC_SM, false, true, format!("{} (⌘O)", i.t("add-project")), p)
-                            .size(z(22.))
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
-                    ),
-            )
-            .child(div().id("projects").flex_1().min_h_0().overflow_y_scroll().pb(z(12.)).child(list).when(self.show_archived, |d| {
-                let mut arch = v_flex().pt(z(12.)).child(div().px(z(8.)).pb(z(4.)).text_size(z(13.)).text_color(p.subtle).child(i.t("archived")));
-                for s in self.sessions.iter().filter(|s| s.archived) {
-                    arch = arch.child(self.session_row(s, 10., &visible, p, cx));
+                    .rounded(z(8.))
+                    .bg(p.fill)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(div().flex_1().min_w_0().child(gpui_component::input::Input::new(&self.sidebar_search).small().appearance(false)))
+                    .when(!q_now.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("sb-search-clear")
+                                .cursor_pointer()
+                                .p(z(2.))
+                                .rounded(z(4.))
+                                .hover(move |st| st.bg(p.hover))
+                                .child(icon(ph!("x"), 11., p.subtle))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sidebar_search.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            })
+            .child({
+                let q_raw = self.sidebar_search.read(cx).value().to_string();
+                let q = q_raw.trim().to_string();
+                if q.is_empty() {
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            h_flex()
+                                .pl(z(8.))
+                                .pr(z(6.))
+                                .pt(z(6.))
+                                .pb(z(2.))
+                                .items_center()
+                                .text_size(z(13.))
+                                .text_color(p.subtle)
+                                .child(div().flex_1().child(i.t("projects")))
+                                .child(
+                                    cds_icon_btn("add-project", ph!("plus"), IC_SM, false, true, format!("{} (⌘O)", i.t("add-project")), p)
+                                        .size(z(22.))
+                                        .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+                                ),
+                        )
+                        .child(div().id("projects").flex_1().min_h_0().overflow_y_scroll().pb(z(12.)).child(list).when(self.show_archived, |d| {
+                            let mut arch = v_flex().pt(z(12.)).child(div().px(z(8.)).pb(z(4.)).text_size(z(13.)).text_color(p.subtle).child(i.t("archived")));
+                            for s in self.sessions.iter().filter(|s| s.archived) {
+                                arch = arch.child(self.session_row(s, 10., &visible, p, cx));
+                            }
+                            d.child(arch)
+                        }))
+                        .into_any_element()
+                } else {
+                    let hits = crate::search::search_sessions(&self.sessions, &q, 40);
+                    let mut res = v_flex().id("sb-search-results").flex_1().min_h_0().overflow_y_scroll().gap(z(4.)).pb(z(12.));
+                    if hits.is_empty() {
+                        res = res.child(div().px(z(10.)).py(z(16.)).text_size(z(12.5)).text_color(p.subtle).child(i.t("search-no-results")));
+                    } else {
+                        for h in hits {
+                            let (hit_sid, hit_q) = (h.sid, q.clone());
+                            let active = self.current == Some(h.sid) && self.board.is_none();
+                            res = res.child(
+                                v_flex()
+                                    .id(eid("sb-hit", h.sid))
+                                    .w_full()
+                                    .px(z(8.))
+                                    .py(z(6.))
+                                    .gap(z(2.))
+                                    .rounded(z(8.))
+                                    .cursor_pointer()
+                                    .when(active, |d| d.bg(p.sel))
+                                    .hover(move |st| st.bg(p.hover))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(z(6.))
+                                            .items_center()
+                                            .child(div().flex_1().min_w_0().truncate().text_size(z(13.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(h.title))
+                                            .when(h.archived, |d| d.child(div().flex_none().text_size(z(10.5)).text_color(p.subtle).child(i.t("archived"))))
+                                            .when(h.match_count > 0, |d| d.child(div().flex_none().text_size(z(10.5)).text_color(p.acc).child(h.match_count.to_string()))),
+                                    )
+                                    .when_some(h.snippet, |d, sn| {
+                                        d.child(div().w_full().min_w_0().truncate().text_size(z(11.5)).text_color(p.muted).child(sn))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_search_hit(hit_sid, hit_q.clone(), window, cx);
+                                    })),
+                            );
+                        }
+                    }
+                    res.into_any_element()
                 }
-                d.child(arch)
-            }))
+            })
             .when(sel_count > 0, |d| {
                 let (ids_arch, ids_del) = (sel_ids.clone(), sel_ids.clone());
                 d.child(

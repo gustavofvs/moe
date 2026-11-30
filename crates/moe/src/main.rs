@@ -18,6 +18,7 @@ mod panels;
 mod tiles;
 mod toast;
 mod tray;
+mod search;
 mod session;
 mod slash;
 mod suggest;
@@ -247,6 +248,9 @@ fn main() -> Result<()> {
             KeyBinding::new("shift-cmd-a", AttachImage, None),
             KeyBinding::new("shift-cmd-c", CopyLast, None),
             KeyBinding::new("cmd-l", FocusComposer, None),
+            KeyBinding::new("cmd-f", app::FindInChat, None),
+            KeyBinding::new("cmd-g", app::FindNext, None),
+            KeyBinding::new("shift-cmd-g", app::FindPrev, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("alt-cmd-i", ToggleInspector, None),
             KeyBinding::new("cmd-[", GoBack, None),
