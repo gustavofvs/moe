@@ -6,8 +6,10 @@ cd "$(dirname "$0")/../plugins"
 # bun links node_modules as APFS clones of its global cache: near-free per checkout.
 [ -d node_modules ] || bun install
 mkdir -p ../assets/plugins
-for p in backboard deploy stats-band; do
+for p in backboard deploy gitlab stats-band; do
   (cd "$p" && bunx moe-plugin build)
   cp "$p/dist/plugin.wasm" "../assets/plugins/$p.wasm"
   cp "$p/plugin.json" "../assets/plugins/$p.json"
+  rm -rf "../assets/plugins/$p.locales"
+  [ -d "$p/locales" ] && cp -R "$p/locales" "../assets/plugins/$p.locales"
 done

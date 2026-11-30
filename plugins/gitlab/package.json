@@ -1,0 +1,16 @@
+{
+  "name": "moe-plugin-gitlab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "GitLab in Moe: the repo's open merge requests and recent pipelines through glab.",
+  "scripts": {
+    "build": "moe-plugin build",
+    "install-plugin": "moe-plugin install",
+    "check": "tsc -p tsconfig.json",
+    "test": "node logic.test.mjs"
+  },
+  "dependencies": {
+    "@moe/plugin-sdk": "*"
+  }
+}

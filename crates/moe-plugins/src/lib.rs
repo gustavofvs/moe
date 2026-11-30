@@ -8,8 +8,8 @@
 //!
 //! | host call | permission |
 //! |---|---|
-//! | \`log\`, \`lang\`, \`home\` | always |
-//! | \`set-band\`, \`set-panel\` | \`ui\` |
+//! | \`log\`, \`i18n.*\`, \`lang\`, \`home\` | always |
+//! | \`set-band\`, \`set-panel\`, \`set-view\`, \`open-view\` | \`ui\` |
 //! | \`send\`, \`copy\` | \`send\`, \`copy\` |
 //! | \`read-text\`, \`exists\` | \`read:<path prefix>\` |
 //! | \`open\` | \`open:<path prefix>\` |
@@ -18,6 +18,7 @@
 //! | \`board.*\` and the \`card-moved\` event | \`board\` |
 
 mod exec;
+mod i18n;
 mod mcp;
 
 use std::collections::{BTreeMap, HashSet};
@@ -86,6 +87,7 @@ pub enum Command {
     Send { session: u64, text: String },
     Copy(String),
     Open(String),
+    OpenView { plugin: String, id: String },
 }
 
 /// What plugins currently show and contribute. The UI reads it every frame.
@@ -95,6 +97,8 @@ pub struct Shared {
     pub bands: BTreeMap<(String, String), wit_ui::Band>,
     /// (plugin, id) → panel.
     pub panels: BTreeMap<(String, String), wit_ui::Panel>,
+    /// (plugin, id) → dedicated side-pane view.
+    pub views: BTreeMap<(String, String), wit_ui::View>,
     /// (plugin, server).
     pub mcp: Vec<(String, bindings::moe::plugin::mcp::Server)>,
     pub outbox: Vec<Command>,
@@ -159,6 +163,8 @@ struct State {
     db: Option<moe_db::Db>,
     /// Epoch ticks spent inside `exec.run` this event; handed back to the event's budget.
     exec_ticks: u64,
+    /// Fluent (`.ftl`) bundles for this plugin (from `locales/*.ftl` and `i18n.add-ftl`).
+    i18n: i18n::PluginI18n,
 }
 
 impl WasiView for State {
@@ -224,7 +230,7 @@ impl State {
     }
 }
 
-use bindings::moe::plugin::{app, board as board_if, exec as exec_if, fs, log, mcp as mcp_if, types, ui};
+use bindings::moe::plugin::{app, board as board_if, exec as exec_if, fs, i18n as i18n_if, log, mcp as mcp_if, types, ui};
 
 fn wit_card(c: moe_db::Card) -> board_if::Card {
     board_if::Card { id: c.id, project: c.project, title: c.title, spec: c.spec, lane: c.lane, urgent: c.urgent, branch: c.branch, external_id: c.external_id, note: c.note }
@@ -297,6 +303,22 @@ impl log::Host for State {
     }
 }
 
+impl i18n_if::Host for State {
+    fn add_ftl(&mut self, lang: String, source: String) -> std::result::Result<(), String> {
+        self.i18n.add_ftl(&lang, &source)
+    }
+
+    fn t(&mut self, id: String, args: Vec<i18n_if::Arg>) -> String {
+        let lang = self.shared.lock().unwrap().lang.clone();
+        self.i18n.format(&lang, &id, &args)
+    }
+
+    fn has(&mut self, id: String) -> bool {
+        let lang = self.shared.lock().unwrap().lang.clone();
+        self.i18n.has(&lang, &id)
+    }
+}
+
 impl app::Host for State {
     fn lang(&mut self) -> String {
         self.shared.lock().unwrap().lang.clone()
@@ -346,6 +368,21 @@ impl ui::Host for State {
         self.ui("ui.set-panel", |sh| match panel {
             Some(p) => drop(sh.panels.insert(key, p)),
             None => drop(sh.panels.remove(&key)),
+        })
+    }
+
+    fn set_view(&mut self, id: String, view: Option<ui::View>) -> std::result::Result<(), String> {
+        let key = (self.name.clone(), id);
+        self.ui("ui.set-view", |sh| match view {
+            Some(v) => drop(sh.views.insert(key, v)),
+            None => drop(sh.views.remove(&key)),
+        })
+    }
+
+    fn open_view(&mut self, id: String) -> std::result::Result<(), String> {
+        let plugin = self.name.clone();
+        self.ui("ui.open-view", |sh| {
+            sh.outbox.push(Command::OpenView { plugin, id });
         })
     }
 }
@@ -443,7 +480,12 @@ fn instantiate(engine: &Engine, m: &Manifest, wasm: &[u8], shared: &Arc<Mutex<Sh
     bindings::Plugin::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s)?;
     // Empty WASI: nothing inherited, no preopens, no network.
     let wasi = WasiCtxBuilder::new().allow_tcp(false).allow_udp(false).allow_ip_name_lookup(false).build();
-    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None, exec_ticks: 0 };
+    let mut i18n = i18n::PluginI18n::default();
+    if let Some(dir) = &m.dir {
+        let loc_dir = if m.builtin { dir.join(format!("{}.locales", m.name)) } else { dir.join("locales") };
+        i18n.load_dir(&m.name, &loc_dir);
+    }
+    let state = State { name: m.name.clone(), perms: m.permissions.clone(), shared: shared.clone(), wasi, table: ResourceTable::new(), db_path: moe_db::default_path(), db: None, exec_ticks: 0, i18n };
     let mut store = Store::new(engine, state);
     store.set_epoch_deadline(EPOCH_BUDGET);
     // Time blocked in exec.run (up to 120 s) does not count against the event's budget.
@@ -612,6 +654,7 @@ impl Host {
 
     pub fn set_lang(&self, lang: &str) {
         self.shared.lock().unwrap().lang = lang.into();
+        self.emit(wit::Event::LangChanged(lang.into()));
     }
 
     pub fn enabled_names(&self) -> HashSet<String> {
@@ -647,7 +690,8 @@ impl Drop for Host {
 
 fn run(live: &mut [Live], rx: &mpsc::Receiver<Msg>) {
     let start = Instant::now();
-    let mut next: Vec<u64> = vec![0; live.len()];
+    // First tick runs after `every` seconds (plugins that want work at startup use `load`).
+    let mut next: Vec<u64> = live.iter().map(|l| l.m.every).collect();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Msg::Emit { event, only }) => {
@@ -674,7 +718,7 @@ mod tests {
     use super::*;
 
     fn state(perms: &[&str]) -> State {
-        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None, exec_ticks: 0 }
+        State { name: "t".into(), perms: perms.iter().map(|s| (*s).to_string()).collect(), shared: Arc::default(), wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new(), db_path: PathBuf::new(), db: None, exec_ticks: 0, i18n: i18n::PluginI18n::default() }
     }
 
     #[test]
@@ -687,10 +731,19 @@ mod tests {
         assert!(app::Host::send(&mut s, 1, "x".into()).is_err());
         assert!(app::Host::copy(&mut s, "x".into()).is_err());
         assert!(ui::Host::set_band(&mut s, "b".into(), None).is_err());
+        assert!(ui::Host::set_view(&mut s, "v".into(), None).is_err());
+        assert!(ui::Host::open_view(&mut s, "v".into()).is_err());
         let mut u = state(&["ui"]);
         let band = wit_ui::Band { chips: vec![], buttons: vec![], metrics: vec![wit_ui::Metric { label: "a".into(), value: "1".into(), sub: None }], notice: None };
         assert!(ui::Host::set_band(&mut u, "b".into(), Some(band)).is_ok());
         assert_eq!(u.shared.lock().unwrap().bands.len(), 1);
+        let view = wit_ui::View { title: "Deployments".into(), subtitle: None, icon: Some("globe-simple".into()), badge: None, header_actions: vec![], sections: vec![] };
+        assert!(ui::Host::set_view(&mut u, "v".into(), Some(view)).is_ok());
+        assert_eq!(u.shared.lock().unwrap().views.len(), 1);
+        assert!(ui::Host::open_view(&mut u, "v".into()).is_ok());
+        assert_eq!(u.shared.lock().unwrap().outbox, vec![Command::OpenView { plugin: "t".into(), id: "v".into() }]);
+        assert!(ui::Host::set_view(&mut u, "v".into(), None).is_ok());
+        assert!(u.shared.lock().unwrap().views.is_empty());
     }
 
     #[test]
@@ -745,15 +798,35 @@ mod tests {
         let sb = plugins.iter().find(|p| p.name == "stats-band").expect("bundled");
         assert!(sb.error.is_none(), "{:?}", sb.error);
         assert!(sb.builtin);
+        if let Some(deploy) = plugins.iter().find(|p| p.name == "deploy") {
+            assert!(deploy.error.is_none(), "{:?}", deploy.error);
+            assert!(host.shared.lock().unwrap().views.contains_key(&("deploy".into(), "deployments".into())), "deploy registers its UI view on load");
+        }
         let usage = wit::Usage { cost_usd: Some(0.5), tokens: 1200, turns: 2, agent_secs: 61, context: 0.25 };
         let session = wit::Session { id: 1, title: "t".into(), project: "p".into(), cwd: "/".into(), agent: "claude".into(), branch: None, acp_id: None, usage, last_message: Some("hi".into()) };
         host.emit(wit::Event::Focus(session));
+        let mut drew_en = false;
         for _ in 0..200 {
-            if !host.shared.lock().unwrap().bands.is_empty() {
+            if let Some(b) = host.shared.lock().unwrap().bands.get(&("stats-band".into(), "stats".into())) {
+                assert_eq!(b.metrics[0].label, "cost");
+                assert_eq!(b.metrics[1].sub.as_deref(), Some("2 turns"));
+                drew_en = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(drew_en, "the plugin never drew its band");
+        // Live language switch via FTL (`lang-changed` event).
+        host.set_lang("pt-BR");
+        for _ in 0..200 {
+            if let Some(b) = host.shared.lock().unwrap().bands.get(&("stats-band".into(), "stats".into()))
+                && b.metrics[0].label == "custo"
+            {
+                assert_eq!(b.metrics[1].sub.as_deref(), Some("2 turnos"));
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("the plugin never drew its band");
+        panic!("the plugin never re-rendered in pt-BR after set_lang");
     }
 }

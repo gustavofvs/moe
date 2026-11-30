@@ -75,6 +75,8 @@ interface types {
         action(action-event),
         /// Only sent to plugins with the "board" permission.
         card-moved(card-moved),
+        /// The user switched Moe's UI language (e.g. "en" or "pt-BR").
+        lang-changed(string),
     }
 }
 
@@ -82,6 +84,30 @@ interface types {
 interface log {
     enum level { debug, info, warn, error }
     write: func(level: level, message: string);
+}
+
+/// Fluent (.ftl) localization for plugins. Always allowed.
+interface i18n {
+    variant arg-value {
+        str(string),
+        num(f64),
+    }
+
+    record arg {
+        name: string,
+        value: arg-value,
+    }
+
+    /// Registers Fluent (.ftl) source for a locale tag (e.g. "en", "pt-BR").
+    /// Files in a plugin's `locales/*.ftl` folder are also loaded automatically.
+    add-ftl: func(lang: string, source: string) -> result<_, string>;
+
+    /// Formats a Fluent message (or `msg.attr`) in Moe's active UI language,
+    /// falling back to "en", then any loaded locale, then the id itself.
+    t: func(id: string, args: list<arg>) -> string;
+
+    /// Whether a Fluent message (or `msg.attr`) exists in the active or fallback locale.
+    has: func(id: string) -> bool;
 }
 
 /// The app around the plugin.
@@ -120,10 +146,108 @@ interface ui {
     /// A section in the sidebar.
     record panel { title: string, items: list<item>, action: option<string> }
 
+    enum button-style { primary, secondary, danger, ghost }
+
+    record view-button {
+        label: string,
+        action: string,
+        style: button-style,
+        icon: option<string>,
+        disabled: bool,
+    }
+
+    record badge {
+        text: string,
+        color: color,
+    }
+
+    /// A card/row in a list (environments, deployments, pods, items).
+    record row {
+        title: string,
+        subtitle: option<string>,
+        meta: option<string>,
+        badge: option<badge>,
+        dot: option<color>,
+        selected: bool,
+        action: option<string>,
+        actions: list<view-button>,
+    }
+
+    /// A compact stat card (version, status, replicas, deployed_at).
+    record stat {
+        label: string,
+        value: string,
+        sub: option<string>,
+        color: option<color>,
+    }
+
+    /// A callout/banner (e.g. protected-env confirmation, status outcome, warning).
+    record banner {
+        title: string,
+        detail: option<string>,
+        color: color,
+        buttons: list<view-button>,
+    }
+
+    /// A key-value detail line.
+    record kv {
+        key: string,
+        value: string,
+        mono: bool,
+    }
+
+    /// Preformatted/monospace log or diff output.
+    record code-block {
+        title: option<string>,
+        text: string,
+    }
+
+    /// Centered empty or status state.
+    record empty-state {
+        icon: option<string>,
+        title: string,
+        body: option<string>,
+        status: option<string>,
+        actions: list<view-button>,
+    }
+
+    variant block {
+        chips(list<chip>),
+        banner(banner),
+        stats(list<stat>),
+        actions(list<view-button>),
+        rows(list<row>),
+        kvs(list<kv>),
+        code(code-block),
+        text(string),
+        empty(empty-state),
+    }
+
+    record section {
+        title: option<string>,
+        meta: option<string>,
+        blocks: list<block>,
+    }
+
+    /// A dedicated side-pane UI rendered by Moe for this plugin.
+    record view {
+        title: string,
+        subtitle: option<string>,
+        /// Phosphor icon name (e.g. "globe-simple", "lightning", "database").
+        icon: option<string>,
+        badge: option<badge>,
+        header-actions: list<view-button>,
+        sections: list<section>,
+    }
+
     /// Shows, replaces (same id) or, with none, removes a band.
     set-band: func(id: string, band: option<band>) -> result<_, string>;
     /// Shows, replaces (same id) or, with none, removes a sidebar panel.
     set-panel: func(id: string, panel: option<panel>) -> result<_, string>;
+    /// Shows, replaces (same id) or, with none, removes a dedicated plugin UI pane.
+    set-view: func(id: string, view: option<view>) -> result<_, string>;
+    /// Opens and focuses this plugin's view in the active session's side dock.
+    open-view: func(id: string) -> result<_, string>;
 }
 
 /// Read-only file access. Permission: "read:<path prefix>" ("~/" allowed).
@@ -212,6 +336,7 @@ interface handler {
 
 world plugin {
     import log;
+    import i18n;
     import app;
     import ui;
     import fs;

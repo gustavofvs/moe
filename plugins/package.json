@@ -5,6 +5,7 @@
     "sdk",
     "backboard",
     "deploy",
+    "gitlab",
     "stats-band"
   ],
   "scripts": {

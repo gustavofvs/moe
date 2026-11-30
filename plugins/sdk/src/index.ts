@@ -9,6 +9,7 @@ import * as rawApp from "moe:plugin/app@0.1.0";
 import * as rawBoard from "moe:plugin/board@0.1.0";
 import * as rawExec from "moe:plugin/exec@0.1.0";
 import * as rawFs from "moe:plugin/fs@0.1.0";
+import * as rawI18n from "moe:plugin/i18n@0.1.0";
 import * as rawLog from "moe:plugin/log@0.1.0";
 import * as rawMcp from "moe:plugin/mcp@0.1.0";
 import * as rawUi from "moe:plugin/ui@0.1.0";
@@ -23,6 +24,34 @@ export type Band = Partial<rawUi.Band>;
 export type Panel = rawUi.Panel;
 export type PanelItem = rawUi.Item;
 export type Color = rawUi.Color;
+export type ButtonStyle = rawUi.ButtonStyle;
+export type Badge = rawUi.Badge;
+export type ViewButton = Omit<rawUi.ViewButton, "style" | "disabled"> & { style?: ButtonStyle; disabled?: boolean };
+export type ViewRow = Omit<rawUi.Row, "selected" | "actions"> & { selected?: boolean; actions?: ViewButton[] };
+export type ViewStat = rawUi.Stat;
+export type ViewBanner = Omit<rawUi.Banner, "buttons"> & { buttons?: ViewButton[] };
+export type ViewKv = Omit<rawUi.Kv, "mono"> & { mono?: boolean };
+export type ViewCodeBlock = rawUi.CodeBlock;
+export type ViewEmptyState = Omit<rawUi.EmptyState, "actions"> & { actions?: ViewButton[] };
+export type ViewBlock =
+  | { tag: "chips"; val: rawUi.Chip[] }
+  | { tag: "banner"; val: ViewBanner }
+  | { tag: "stats"; val: ViewStat[] }
+  | { tag: "actions"; val: ViewButton[] }
+  | { tag: "rows"; val: ViewRow[] }
+  | { tag: "kvs"; val: ViewKv[] }
+  | { tag: "code"; val: ViewCodeBlock }
+  | { tag: "text"; val: string }
+  | { tag: "empty"; val: ViewEmptyState };
+export type ViewSection = { title?: string; meta?: string; blocks: ViewBlock[] };
+export type View = {
+  title: string;
+  subtitle?: string;
+  icon?: string;
+  badge?: Badge;
+  headerActions?: ViewButton[];
+  sections: ViewSection[];
+};
 export type ExecOutput = rawExec.Output;
 export type McpServer = Omit<rawMcp.Server, "env"> & { env?: Record<string, string> };
 
@@ -52,6 +81,26 @@ export const log = {
   error: (msg: string) => rawLog.write("error", msg),
 };
 
+export type FtlArgs = Record<string, string | number | bigint>;
+
+/** Fluent (.ftl) localization. Always allowed; `locales/*.ftl` files are also loaded automatically. */
+export const i18n = {
+  /** Registers Fluent (.ftl) source for a locale tag (e.g. "en", "pt-BR"). */
+  addFtl: (lang: string, source: string) => wrap("i18n.addFtl", () => rawI18n.addFtl(lang, source)),
+  /** Formats a Fluent message (or `msg.attr`) in Moe's active UI language. */
+  t(id: string, args?: FtlArgs): string {
+    const list: rawI18n.Arg[] = args
+      ? Object.entries(args).map(([name, val]) => ({
+          name,
+          value: typeof val === "number" ? { tag: "num", val } : typeof val === "bigint" ? { tag: "num", val: Number(val) } : { tag: "str", val },
+        }))
+      : [];
+    return rawI18n.t(id, list);
+  },
+  /** Whether a Fluent message (or `msg.attr`) exists in the active or fallback locale. */
+  has: (id: string): boolean => rawI18n.has(id),
+};
+
 /** The app around the plugin. */
 export const app = {
   /** "en" or "pt-BR". */
@@ -67,6 +116,37 @@ export const app = {
   open: (path: string) => wrap("app.open", () => rawApp.open(path)),
 };
 
+const normButton = (b: ViewButton): rawUi.ViewButton => ({
+  label: b.label,
+  action: b.action,
+  style: b.style ?? "secondary",
+  icon: b.icon,
+  disabled: b.disabled ?? false,
+});
+
+const normBlock = (b: ViewBlock): rawUi.Block => {
+  switch (b.tag) {
+    case "chips":
+      return b;
+    case "banner":
+      return { tag: "banner", val: { ...b.val, buttons: (b.val.buttons ?? []).map(normButton) } };
+    case "stats":
+      return b;
+    case "actions":
+      return { tag: "actions", val: b.val.map(normButton) };
+    case "rows":
+      return { tag: "rows", val: b.val.map((r) => ({ ...r, selected: r.selected ?? false, actions: (r.actions ?? []).map(normButton) })) };
+    case "kvs":
+      return { tag: "kvs", val: b.val.map((k) => ({ ...k, mono: k.mono ?? false })) };
+    case "code":
+      return b;
+    case "text":
+      return b;
+    case "empty":
+      return { tag: "empty", val: { ...b.val, actions: (b.val.actions ?? []).map(normButton) } };
+  }
+};
+
 /** Drawing in Moe. Needs "ui". */
 export const ui = {
   /** Shows or replaces a band above the composer; omitted lists default to empty. */
@@ -77,6 +157,22 @@ export const ui = {
   /** Shows or replaces a sidebar section. */
   panel: (id: string, panel: Panel) => wrap("ui.panel", () => rawUi.setPanel(id, panel)),
   clearPanel: (id: string) => wrap("ui.panel", () => rawUi.setPanel(id, undefined)),
+  /** Shows or replaces a dedicated plugin UI pane in the side dock. */
+  view(id: string, view: View) {
+    wrap("ui.view", () =>
+      rawUi.setView(id, {
+        title: view.title,
+        subtitle: view.subtitle,
+        icon: view.icon,
+        badge: view.badge,
+        headerActions: (view.headerActions ?? []).map(normButton),
+        sections: view.sections.map((s) => ({ title: s.title, meta: s.meta, blocks: s.blocks.map(normBlock) })),
+      }),
+    );
+  },
+  clearView: (id: string) => wrap("ui.view", () => rawUi.setView(id, undefined)),
+  /** Opens and focuses this plugin's view in the active session's side dock. */
+  openView: (id: string) => wrap("ui.openView", () => rawUi.openView(id)),
 };
 
 /** Read-only files. Needs "read:<prefix>"; "~/" is expanded by the host. */
@@ -142,6 +238,8 @@ export interface Plugin {
   action?(event: ActionEvent): void;
   /** A card changed lane. Needs "board". */
   cardMoved?(event: CardMoved): void;
+  /** The user switched Moe's UI language (e.g. "en" or "pt-BR"). */
+  langChanged?(lang: string): void;
 }
 
 /** Turns handlers into the component's `handler` export. */
@@ -164,6 +262,8 @@ export function definePlugin(p: Plugin): { onEvent(event: Event): void } {
             return p.action?.(event.val);
           case "card-moved":
             return p.cardMoved?.(event.val);
+          case "lang-changed":
+            return p.langChanged?.(event.val);
         }
       } catch (e) {
         log.error(`${event.tag}: ${e instanceof Error ? e.message : String(e)}`);

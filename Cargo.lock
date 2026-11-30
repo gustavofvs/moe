@@ -4667,11 +4667,13 @@ dependencies = [
 name = "moe-plugins"
 version = "0.1.0"
 dependencies = [
+ "fluent-bundle",
  "moe-db",
  "rusqlite",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "unic-langid",
  "wasmtime",
  "wasmtime-wasi",
 ]

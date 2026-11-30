@@ -92,7 +92,7 @@ declare module 'moe:plugin/types@0.1.0' {
      */
     externalId?: string,
   }
-  export type Event = EventLoad | EventTick | EventSessionStart | EventTurnEnd | EventFocus | EventAction | EventCardMoved;
+  export type Event = EventLoad | EventTick | EventSessionStart | EventTurnEnd | EventFocus | EventAction | EventCardMoved | EventLangChanged;
   /**
    * Once, right after the plugin is instantiated.
    */
@@ -131,5 +131,12 @@ declare module 'moe:plugin/types@0.1.0' {
   export interface EventCardMoved {
     tag: 'card-moved',
     val: CardMoved,
+  }
+  /**
+   * The user switched Moe's UI language (e.g. "en" or "pt-BR").
+   */
+  export interface EventLangChanged {
+    tag: 'lang-changed',
+    val: string,
   }
 }

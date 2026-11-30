@@ -42,8 +42,38 @@ function build() {
   run("jco", ["guest-types", wit, "--world-name", "plugin", "-o", join(sdk, "src/wit"), "-q"]);
   run("tsc", ["-p", "tsconfig.json"]);
   mkdirSync("dist", { recursive: true });
+  // Auto-register any locales/*.ftl into the component so standalone .wasm files carry their FTL.
+  const ftlInit = [];
+  if (existsSync("locales")) {
+    const files = readdirSync("locales").filter((f) => f.endsWith(".ftl")).sort();
+    for (const f of files) {
+      const lang = f.slice(0, -4);
+      const src = readFileSync(join("locales", f), "utf8");
+      ftlInit.push(`addFtl(${JSON.stringify(lang)}, ${JSON.stringify(src)});`);
+    }
+    rmSync("dist/locales", { recursive: true, force: true });
+    if (files.length > 0) cpSync("locales", "dist/locales", { recursive: true });
+  }
+  const entry =
+    ftlInit.length > 0
+      ? [
+          'import { addFtl } from "moe:plugin/i18n@0.1.0";',
+          'import plugin from "../src/index.ts";',
+          "let ftlReady = false;",
+          "export const handler = {",
+          "  onEvent(event: Parameters<typeof plugin.onEvent>[0]) {",
+          "    if (!ftlReady) {",
+          "      ftlReady = true;",
+          ...ftlInit.map((l) => `      ${l}`),
+          "    }",
+          "    return plugin.onEvent(event);",
+          "  },",
+          "};",
+          "",
+        ].join("\n")
+      : 'import plugin from "../src/index.ts";\nexport const handler = plugin;\n';
   // The SDK is bundled in; the WIT imports stay external for componentize.
-  writeFileSync("dist/entry.ts", 'import plugin from "../src/index.ts";\nexport const handler = plugin;\n');
+  writeFileSync("dist/entry.ts", entry);
   run("esbuild", ["dist/entry.ts", "--bundle", "--format=esm", "--platform=neutral", "--external:moe:plugin/*", "--outfile=dist/plugin.js", "--log-level=warning"]);
   // No HTTP or fetch: plugins get network only through declared host calls (none today).
   run("jco", ["componentize", "dist/plugin.js", "--wit", wit, "--world-name", "plugin", "--disable", "http", "--disable", "fetch-event", "--out", "dist/plugin.wasm"], { stdio: ["inherit", "ignore", "inherit"] });
@@ -59,6 +89,10 @@ function install() {
   mkdirSync(to, { recursive: true });
   cpSync("dist/plugin.wasm", join(to, "plugin.wasm"));
   cpSync("plugin.json", join(to, "plugin.json"));
+  if (existsSync("locales")) {
+    rmSync(join(to, "locales"), { recursive: true, force: true });
+    cpSync("locales", join(to, "locales"), { recursive: true });
+  }
   console.log(`installed ${m.name} → ${to} (restart Moe or toggle it in Settings → Plugins)`);
 }
 
