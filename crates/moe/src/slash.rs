@@ -62,7 +62,8 @@ impl Moe {
         }
         let text = self.composer.read(cx).value().to_string();
         let Some(q) = trigger(&text) else { return vec![] };
-        let own = vec![Cmd { name: "clear".into(), description: self.i18n.t("cmd-clear"), hint: String::new() }];
+        // /clear only works as the whole message, so it is offered only when the "/" starts the composer.
+        let own = if text.starts_with('/') { vec![Cmd { name: "clear".into(), description: self.i18n.t("cmd-clear"), hint: String::new() }] } else { vec![] };
         let all = with_builtin(own, self.cur().map_or(&[][..], |s| &s.t.commands));
         filter(&all, q).into_iter().cloned().collect()
     }
@@ -85,19 +86,16 @@ impl Moe {
         }
     }
 
-    /// Inserts the chosen row; Moe's own `/clear` takes no argument, so it runs right away.
+    /// Inserts the chosen row like any command; /clear needs its own Enter (it ends the session for good).
     pub fn slash_pick(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.slash_items(cx).into_iter().nth(idx) else { return };
         let text = self.composer.read(cx).value().to_string();
-        let value = if c.name == "clear" { "/clear".to_string() } else { complete(&text, &c.name) };
+        let value = complete(&text, &c.name);
         self.slash_open = false;
         self.composer.update(cx, |s, cx| {
             s.set_value(value, window, cx);
             s.focus(window, cx);
         });
-        if c.name == "clear" {
-            self.submit(window, cx);
-        }
         cx.notify();
     }
 }
