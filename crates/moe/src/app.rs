@@ -2325,6 +2325,7 @@ impl Moe {
         self.plugin_overrides.insert(name.to_string(), on);
         self.save_settings();
         self.plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &self.plugin_overrides, self.i18n.lang.code());
+        self.toasts.retain_app();
         self.plugin_version = u64::MAX;
         cx.notify();
     }

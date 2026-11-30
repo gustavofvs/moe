@@ -47,6 +47,11 @@ impl Toasts {
         self.items.retain(|t| !(t.plugin == plugin && t.id == id));
     }
 
+    /// Drops every plugin's toasts, keeping the app's own: a restarted plugin host has no memory of them.
+    pub fn retain_app(&mut self) {
+        self.items.retain(|t| t.plugin == APP);
+    }
+
     pub fn apply(&mut self, op: NoteOp, now: u64) {
         match op {
             NoteOp::Set { plugin, id, n } => self.set(&plugin, &id, n, now),
@@ -216,6 +221,15 @@ mod tests {
         assert!(!t.expire(10 * LIFETIME_MS + LIFETIME_MS - 1));
         assert!(t.expire(11 * LIFETIME_MS));
         assert_eq!(titles(&t), ["half", "sticky"]);
+    }
+
+    #[test]
+    fn plugin_restart_drops_plugin_toasts_but_not_the_apps() {
+        let mut t = Toasts::default();
+        t.set("scm", "ci", n("CI running", true, Progress::Indeterminate), 0);
+        t.set(APP, "card", n("card #1 integrated", true, Progress::None), 0);
+        t.retain_app();
+        assert_eq!(titles(&t), ["card #1 integrated"]);
     }
 
     #[test]
