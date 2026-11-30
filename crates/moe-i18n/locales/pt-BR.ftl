@@ -126,6 +126,7 @@ pick-effort = Esforço
 boot = Iniciando…
 boot-plugin = Carregando o plugin { $name }…
 set-general = Geral
+set-about = Sobre
 set-language = Idioma
 set-orchestrator = Orquestrador
 set-thinking = Mostrar o pensamento expandido

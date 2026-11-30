@@ -1,6 +1,7 @@
 {
   "name": "stats-band",
   "version": "0.2.0",
+  "api": "^0.1",
   "description": "Example of plugin UI: a band above the composer with cost, tokens, turns and agent time for the open session.",
   "permissions": [
     "ui",

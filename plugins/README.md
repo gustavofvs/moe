@@ -42,6 +42,16 @@ Every call that leaves the sandbox needs a permission in `plugin.json`:
 | `exec.run` | `exec:<command prefix>` (an exact path, e.g. `exec:~/.cargo/bin/mytool`; no shell) |
 | `board.list`, `board.upsert`, `board.link`, `board.move`, `cardMoved` event | `board` |
 
+## API version
+
+The plugin API is the version of the WIT package (`wit/moe-plugin.wit`, `moe:plugin@0.1.0`), and `@moe/plugin-sdk` follows it: a breaking WIT change is a MAJOR bump, an additive one a MINOR bump. It is independent of the app's `YYYY.MM.PATCH.MINOR` version (ADR 0016). Declare the API you were written for in `plugin.json`:
+
+```json
+{ "name": "my-plugin", "api": "^0.1" }
+```
+
+Moe refuses a plugin whose MAJOR differs from its own or whose MINOR is higher (Settings shows "needs plugin API ..."). Without `api` the host assumes its current MAJOR and logs a warning.
+
 ## Notifications (toasts)
 
 `ui.notify(id, { title, body?, color?, progress?, sticky?, buttons? })` shows a toast in the corner of the window; calling it again with the same `id` updates it in place. `ui.dismiss(id)` removes it. Needs `ui`.

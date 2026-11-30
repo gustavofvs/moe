@@ -4561,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "moe"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4596,7 +4596,7 @@ dependencies = [
 
 [[package]]
 name = "moe-acp"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "futures",
  "libc",
@@ -4607,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "moe-adapters"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "base64 0.22.1",
  "moe-acp",
@@ -4618,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "moe-bench"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "futures",
  "moe-acp",
@@ -4632,7 +4632,7 @@ dependencies = [
 
 [[package]]
 name = "moe-core"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4642,7 +4642,7 @@ dependencies = [
 
 [[package]]
 name = "moe-db"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4652,7 +4652,7 @@ dependencies = [
 
 [[package]]
 name = "moe-i18n"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "fluent-bundle",
  "tracing",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "moe-mcp"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -4670,7 +4670,7 @@ dependencies = [
 
 [[package]]
 name = "moe-plugins"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "fluent-bundle",
  "moe-db",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "moe-term"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "alacritty_terminal",
  "thiserror 2.0.21",
@@ -4694,7 +4694,7 @@ dependencies = [
 
 [[package]]
 name = "moe-web"
-version = "0.1.0"
+version = "2026.11.0"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.21",

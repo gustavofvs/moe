@@ -1,6 +1,7 @@
 {
   "name": "backboard",
   "version": "0.3.0",
+  "api": "^0.1",
   "description": "Syncs Moe's kanban with Backboard: a card becomes a task (lane → status, max 3 now), inbox/now tasks of your projects become cards. Plain chats never create tasks. Gives agents the board's MCP and shows what is \"now\".",
   "every": 5,
   "permissions": [

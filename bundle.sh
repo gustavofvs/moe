@@ -22,7 +22,8 @@ for d in assets/plugins/*.locales; do [ -d "$d" ] && cp -R "$d" "$APP/Contents/R
 xcrun actool --compile "$PWD/$APP/Contents/Resources" --platform macosx --minimum-deployment-target 13.0 \
   --app-icon Moe --output-partial-info-plist "$PWD/target/moe-icon.plist" "$PWD/assets/Moe.icon" >/dev/null
 
-VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+VERSION=$(tr -d '[:space:]' < VERSION)   # YYYY.MM.PATCH.MINOR (ADR 0016)
+SHORT_VERSION=${VERSION%.*}
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -32,7 +33,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>Moe</string>
   <key>CFBundleDisplayName</key><string>Moe</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$SHORT_VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleIconFile</key><string>Moe</string>
   <key>CFBundleIconName</key><string>Moe</string>

@@ -199,7 +199,13 @@ impl Render for SettingsWindow {
                         ),
                     )
                     .description(i.t("set-notifications-hint")),
-                ),
+                )
+                .item(SettingItem::new(
+                    i.t("set-about"),
+                    SettingField::render(move |_, _, _| {
+                        div().text_size(px(12.)).text_color(p.subtle).child(format!("Moe {} · {}", moe_core::version::full(), env!("MOE_GIT")))
+                    }),
+                )),
         );
 
         // Plugins: clean cards with semantic icons, deduplicated capability pills (hover for full paths), and toggle.

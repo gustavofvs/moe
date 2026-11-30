@@ -1,6 +1,7 @@
 {
   "name": "scm",
   "version": "0.2.0",
+  "api": "^0.1",
   "description": "Source control for the focused session's repo: open PRs/MRs and recent CI runs, through gh for GitHub or glab for GitLab (picked from the git remote); a click opens it in the browser.",
   "every": 60,
   "permissions": [
