@@ -104,13 +104,13 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// A worktree on `moe/card-<id>` for the card (reused on a retry).
-fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, String), String> {
+/// A worktree on `moe/card-<id>` for the card (reused on a retry); the bool says it was just created.
+fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, String, bool), String> {
     let dir = worktree_dir(project, card);
     let branch = format!("moe/card-{card}");
     if dir.join(".git").exists() {
         link_sibling_deps(project, &dir);
-        return Ok((dir, branch));
+        return Ok((dir, branch, false));
     }
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -124,7 +124,7 @@ fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, St
     made?;
     link_sibling_deps(project, &dir);
     tracing::info!(card, dir = %dir.display(), %branch, "worker worktree created");
-    Ok((dir, branch))
+    Ok((dir, branch, true))
 }
 
 /// Symlinks sibling dependencies (such as `../lib.deploy`) next to the worker's worktree
@@ -180,6 +180,95 @@ fn link_sibling_deps(project: &Path, worktree: &Path) {
                 Err(e) => tracing::warn!(sibling = %sib, error = %e, "could not symlink sibling dependency"),
             }
         }
+    }
+}
+
+/// A project's worktree scripts, from the `.moe/worktree.toml` it commits (ADR 0013).
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreeScripts {
+    /// Runs once when a worker worktree is created; replaces the cargo `clone_target` default.
+    pub setup: Option<String>,
+    /// Optional command the worker/user can start (a dev server).
+    pub run: Option<String>,
+    /// Runs before the worktree is removed.
+    pub archive: Option<String>,
+    /// Seconds each script may take (default 600).
+    pub timeout: Option<u64>,
+}
+
+/// The scripts of the worktree `dir`; None when there is no file, or when it does not parse (logged).
+pub fn worktree_scripts(dir: &Path) -> Option<WorktreeScripts> {
+    let text = std::fs::read_to_string(dir.join(".moe/worktree.toml")).ok()?;
+    match toml::from_str(&text) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, ".moe/worktree.toml is invalid; using the defaults");
+            None
+        }
+    }
+}
+
+/// `/bin/sh -c <script>` in the worktree, with the MOE_* variables.
+fn script_command(script: &str, project: &Path, dir: &Path, branch: &str, card: i64) -> std::process::Command {
+    let mut c = std::process::Command::new("/bin/sh");
+    c.arg("-c").arg(script).current_dir(dir).env("MOE_PROJECT", project).env("MOE_WORKTREE", dir).env("MOE_BRANCH", branch).env("MOE_CARD", card.to_string());
+    c
+}
+
+/// Runs one script and logs its output; Err says why it failed (non-zero exit, timeout). Blocking.
+fn run_script(kind: &str, script: &str, timeout: Option<u64>, project: &Path, dir: &Path, branch: &str, card: i64) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    // Own process group, so a timeout can kill the grandchildren too (cp, sleep) that hold the pipes.
+    let mut child = script_command(script, project, dir, branch, card).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{kind} script did not start: {e}"))?;
+    // Drained on threads so a chatty script can't fill the pipe and stall.
+    let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || r.map(|mut r| { let mut b = String::new(); let _ = r.read_to_string(&mut b); b }).unwrap_or_default());
+    let (out, err) = (drain(child.stdout.take().map(|r| Box::new(r) as _)), drain(child.stderr.take().map(|r| Box::new(r) as _)));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout.unwrap_or(600));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{kind} script timed out after {}s", timeout.unwrap_or(600)));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => break Err(format!("{kind} script: {e}")),
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    tracing::info!(card, kind, stdout = %out.trim(), stderr = %err.trim(), "worktree script output");
+    match status? {
+        s if s.success() => Ok(()),
+        s => Err(format!("{kind} script failed ({s}): {}", short(err.trim(), 400))),
+    }
+}
+
+/// Prepares a new worker worktree: the project's setup script, else the cargo default (ADR 0011).
+/// Blocking, off the UI thread. A failure is returned as a note for the card; the worker starts anyway.
+/// The script runs only on a freshly `created` worktree: on a reused one (a respawn) it could overwrite
+/// the worker's own build state. `clone_target` is idempotent, so the default still runs.
+pub fn setup_worktree(project: &Path, dir: &Path, branch: &str, card: i64, created: bool) -> Option<String> {
+    let Some(WorktreeScripts { setup: Some(script), timeout, .. }) = worktree_scripts(dir) else {
+        clone_target(project, dir);
+        return None;
+    };
+    if !created {
+        tracing::info!(card, "worktree reused: setup script not run again");
+        return None;
+    }
+    run_script("setup", &script, timeout, project, dir, branch, card).err().inspect(|e| tracing::warn!(card, error = %e, "worktree setup failed; the worker starts anyway"))
+}
+
+/// Runs the project's archive script, if any, before the worktree is removed. Blocking.
+pub fn archive_worktree(project: &Path, dir: &Path, branch: &str, card: i64) {
+    if let Some(WorktreeScripts { archive: Some(script), timeout, .. }) = worktree_scripts(dir)
+        && let Err(e) = run_script("archive", &script, timeout, project, dir, branch, card)
+    {
+        tracing::warn!(card, error = %e, "worktree archive failed; removing the worktree anyway");
     }
 }
 
@@ -371,6 +460,7 @@ fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str)
     } else {
         String::new()
     };
+    let run = worktree_scripts(dir).and_then(|w| w.run).map(|r| format!("\n- This project's run command (dev server etc.): `{r}`; start it with run_in_terminal when you need it running.")).unwrap_or_default();
     format!(
         "You are a Moe worker on card #{id} \"{title}\". You work only in your own git worktree {dir} on branch {branch}; do not touch other checkouts.
 
@@ -384,7 +474,7 @@ How to work:
 - Moe already mirrors this card to Backboard and keeps the task in sync. Do not call Backboard's add_task or update_task for it, whatever other instructions say about starting work there.
 - Commit your work on your branch with clear messages.
 - When it is done and your own checks pass, call board_move with card={id}, lane=\"validating\", epoch={epoch}, and a note saying what changed and what you verified. Moe then runs the project's gates and a clean-context reviewer reads your diff.
-- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}",
+- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}{run}",
         id = card.id,
         title = card.title,
         dir = dir.display(),
@@ -699,7 +789,7 @@ impl Moe {
                     return Err(format!("card #{id} already has a working worker"));
                 }
                 let base = base_branch(&project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
-                let (dir, branch) = ensure_worktree(&project, id, &base)?;
+                let (dir, branch, created) = ensure_worktree(&project, id, &base)?;
                 // The user's pick for workers (project override, else global) wins over the orchestrator's.
                 let proj_worker = project_pick(&project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
                 let picked = proj_worker.or_else(|| global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c)));
@@ -726,9 +816,12 @@ impl Moe {
                 let card = store::with("card", |db| db.card(id)).unwrap_or(card);
                 let prompt = worker_prompt(&card, &dir, &branch, epoch, &brief);
                 // The brief goes out once the warm target is in place, so no cargo runs mid-clone.
-                let (proj, wdir) = (project.clone(), dir.clone());
+                let (proj, wdir, br) = (project.clone(), dir.clone(), branch.clone());
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor().spawn(async move { clone_target(&proj, &wdir) }).await;
+                    let failed = cx.background_executor().spawn(async move { setup_worktree(&proj, &wdir, &br, id, created) }).await;
+                    if let Some(e) = failed {
+                        store::with("setup note", |db| db.log(id, "note", &e));
+                    }
                     let _ = this.update(cx, |this, cx| this.send_system(sid, prompt, "worker", cx));
                 })
                 .detach();
@@ -771,7 +864,11 @@ impl Moe {
                 if let Some(c) = store::with("card", |db| db.card(id)) {
                     store::with("release", |db| db.release(id));
                     if let Some(w) = c.worktree {
-                        let _ = git(project, &["worktree", "remove", &w]);
+                        let (p, br) = (project.to_path_buf(), c.branch.clone().unwrap_or_default());
+                        cx.background_executor().spawn(async move {
+                            archive_worktree(&p, Path::new(&w), &br, id);
+                            let _ = git(&p, &["worktree", "remove", &w]);
+                        }).detach();
                     }
                 }
             }
@@ -1055,6 +1152,58 @@ mod tests {
         let list = list_adrs(&d);
         assert_eq!(list.iter().map(|a| a.0).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(list[1].2, "accepted");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn worktree_toml_parses_and_rejects_typos() {
+        let s: WorktreeScripts = toml::from_str("setup = 'cp -cRp \"$MOE_PROJECT/target\" .'\narchive = 'true'\ntimeout = 5").unwrap();
+        assert_eq!((s.setup.as_deref(), s.run, s.timeout), (Some("cp -cRp \"$MOE_PROJECT/target\" ."), None, Some(5)));
+        assert_eq!(toml::from_str::<WorktreeScripts>("").unwrap(), WorktreeScripts::default());
+        assert!(toml::from_str::<WorktreeScripts>("setpu = 'x'").is_err());
+    }
+
+    #[test]
+    fn script_command_runs_in_the_worktree_with_moe_env() {
+        let c = script_command("echo hi", Path::new("/p"), Path::new("/w"), "moe/card-3", 3);
+        assert_eq!(c.get_program(), "/bin/sh");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-c", "echo hi"]);
+        assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
+        let env: std::collections::HashMap<_, _> = c.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_string_lossy().into_owned())).collect();
+        assert_eq!((env["MOE_PROJECT"].as_str(), env["MOE_WORKTREE"].as_str(), env["MOE_BRANCH"].as_str(), env["MOE_CARD"].as_str()), ("/p", "/w", "moe/card-3", "3"));
+    }
+
+    #[test]
+    fn setup_and_archive_scripts_run_end_to_end_and_failures_are_reported() {
+        let d = std::env::temp_dir().join(format!("moe-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        std::fs::write(d.join(".moe/worktree.toml"), "setup = 'echo \"$MOE_CARD $MOE_BRANCH\" > setup.marker'\narchive = 'touch archive.marker'").unwrap();
+        assert_eq!(setup_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7, true), None);
+        assert_eq!(std::fs::read_to_string(d.join("setup.marker")).unwrap().trim(), "7 moe/card-7");
+        std::fs::remove_file(d.join("setup.marker")).unwrap();
+        assert_eq!(setup_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7, false), None);
+        assert!(!d.join("setup.marker").exists(), "a reused worktree does not run setup again");
+        archive_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7);
+        assert!(d.join("archive.marker").exists());
+        std::fs::write(d.join(".moe/worktree.toml"), "setup = 'echo boom >&2; exit 3'").unwrap();
+        assert!(setup_worktree(Path::new("/x"), &d, "b", 1, true).unwrap().contains("boom"));
+        std::fs::write(d.join(".moe/worktree.toml"), "setup = 'sleep 5'\ntimeout = 1").unwrap();
+        let t = std::time::Instant::now();
+        assert!(setup_worktree(Path::new("/x"), &d, "b", 1, true).unwrap().contains("timed out"));
+        assert!(t.elapsed().as_secs() < 3, "the grandchild sleep must die with the script");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn brief_mentions_the_run_command_only_when_set() {
+        let d = std::env::temp_dir().join(format!("moe-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        let card = Card::default();
+        assert!(!worker_prompt(&card, &d, "b", 1, "x").contains("run command"));
+        std::fs::write(d.join(".moe/worktree.toml"), "run = 'npm run dev'").unwrap();
+        assert!(worker_prompt(&card, &d, "b", 1, "x").contains("run command (dev server etc.): `npm run dev`"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
