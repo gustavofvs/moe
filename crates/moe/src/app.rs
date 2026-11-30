@@ -262,7 +262,7 @@ impl Moe {
             custom_icons: s.icons.clone(),
             idle_compaction_enabled: crate::session::idle_compaction_enabled(),
         };
-        me.add_project(me.cwd.clone());
+        me.add_project(me.cwd.clone(), cx);
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
         let mut n = me.next_id;
         let saved = crate::store::load_all(|| {
@@ -357,12 +357,14 @@ impl Moe {
         .save();
     }
 
-    /// Adds a project folder (no-op when known, or a worker's worktree) and remembers it.
-    pub fn add_project(&mut self, p: PathBuf) {
+    /// Adds a project folder (no-op when known, or a worker's worktree), remembers it, and finds
+    /// its icon and worktrees right away (startup only does that for the projects it loaded).
+    pub fn add_project(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if !self.projects.contains(&p) && !crate::orchestra::is_worker_worktree(&p) {
             tracing::info!(project = %p.display(), "project added");
-            self.projects.push(p);
+            self.projects.push(p.clone());
             self.save_settings();
+            self.discover_worktrees(p, cx);
         }
     }
 
@@ -1083,7 +1085,7 @@ impl Moe {
             {
                 this.update(cx, |this, cx| {
                     tracing::info!(cwd = %p.display(), "folder picked");
-                    this.add_project(p.clone());
+                    this.add_project(p.clone(), cx);
                     this.cwd = p;
                     this.current = None;
                     this.save_settings();
@@ -1196,7 +1198,7 @@ impl Moe {
         // (add_project already skips workers' worktrees, which `worktrees` may not know yet).
         let in_worktree = self.worktrees.values().flatten().any(|w| w.path == cwd);
         if !in_worktree {
-            self.add_project(cwd.clone());
+            self.add_project(cwd.clone(), cx);
         }
         let mut s = Session::new(id, agent, cwd, self.level);
         s.parent = parent;
