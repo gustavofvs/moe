@@ -5,17 +5,20 @@
 //! into chat items is moe-core's job.
 
 pub mod hold;
+mod platform;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::channel::{mpsc, oneshot};
+use platform::UnixStream;
 use serde_json::{Value, json};
+
+pub use platform::{configure_background_command, home_dir, search_path, which};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -156,79 +159,12 @@ pub(crate) fn start_child(bin: &str, args: &[String], cwd: &Path, own_group: boo
     let exe = which(bin).ok_or_else(|| AcpError::NotFound(bin.to_string()))?;
     let mut cmd = Command::new(exe);
     cmd.args(args).current_dir(cwd).env("PATH", search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if own_group {
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    }
+    platform::configure_child(&mut cmd, own_group);
     let child = cmd
         .spawn()
         .map_err(|source| AcpError::Spawn { bin: bin.to_string(), source })?;
     tracing::info!(bin = %bin, ?args, cwd = %cwd.display(), "agent process started");
     Ok(child)
-}
-
-/// The user's login-shell PATH (fish, zsh, bash…), read once. Apps opened from Finder or the
-/// Dock get a minimal PATH, and tools set up only in the user's shell (e.g. `fish_user_paths` with
-/// Homebrew's rustup) would be missing for agents and gates.
-fn login_path() -> &'static str {
-    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        // fish, zsh and bash all print a quoted "$PATH" joined by ':'.
-        let child = std::process::Command::new(&shell).args(["-l", "-c", "printf %s \"$PATH\""]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
-        let Ok(mut child) = child else { return String::new() };
-        let started = std::time::Instant::now();
-        // A login shell that hangs (a prompt in its rc) must not hang Moe.
-        while child.try_wait().ok().flatten().is_none() {
-            if started.elapsed() > std::time::Duration::from_secs(3) {
-                let _ = child.kill();
-                tracing::warn!(%shell, "login shell PATH timed out; using the built-in list");
-                return String::new();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let mut out = String::new();
-        if let Some(mut o) = child.stdout.take() {
-            let _ = std::io::Read::read_to_string(&mut o, &mut out);
-        }
-        tracing::info!(%shell, entries = out.split(':').count(), "login shell PATH read");
-        out.trim().to_string()
-    })
-}
-
-/// Apps opened from Finder get a minimal PATH: add the user's login-shell PATH and the usual
-/// install places so `cargo`, `npx`, `node`, `agy` and `claude` resolve.
-pub fn search_path() -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    dirs.extend(std::env::split_paths(login_path()).filter(|d| d.is_absolute()));
-    dirs.extend([
-        home.join(".local/bin"),
-        home.join(".local/share/mise/shims"),
-        home.join(".bun/bin"),
-        home.join(".cargo/bin"),
-        home.join(".volta/bin"),
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        "/usr/bin".into(),
-        "/bin".into(),
-    ]);
-    // mise without shims: newest installed node.
-    if let Ok(rd) = std::fs::read_dir(home.join(".local/share/mise/installs/node")) {
-        let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("bin")).collect();
-        v.sort();
-        dirs.extend(v.into_iter().rev());
-    }
-    let mut seen = std::collections::HashSet::new();
-    dirs.retain(|d| seen.insert(d.clone()));
-    std::env::join_paths(dirs).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-/// Full path of `bin` on [`search_path`], if it exists.
-pub fn which(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') {
-        return Some(PathBuf::from(bin)).filter(|p| p.is_file());
-    }
-    std::env::split_paths(&search_path()).map(|d| d.join(bin)).find(|p| p.is_file())
 }
 
 impl Client {
@@ -464,11 +400,12 @@ pub fn permission_answered(answers: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
 
     #[test]
     fn search_path_includes_the_login_shell_path() {
         let all: Vec<PathBuf> = std::env::split_paths(&search_path()).collect();
-        assert!(std::env::split_paths(login_path()).filter(|d| d.is_absolute()).all(|d| all.contains(&d)));
+        assert!(std::env::split_paths(platform::login_path()).filter(|d| d.is_absolute()).all(|d| all.contains(&d)));
     }
     use super::*;
 
@@ -516,26 +453,56 @@ mod tests {
         assert_eq!(error_text(&json!({"message": "bad", "data": "why"})), "bad: why");
     }
 
-    /// A fake agent written in sh: answers initialize, session/new and one prompt,
+    /// A fake agent: answers initialize, session/new and one prompt,
     /// streaming an update in between.
     #[test]
     fn talks_to_a_stdio_agent() {
-        let script = r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+        let (tx, mut rx) = mpsc::unbounded();
+        let dir = std::env::temp_dir().join(format!("moe-acp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        let c = {
+            let script = r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read l; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
 read l; echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'"#;
-        let (tx, mut rx) = mpsc::unbounded();
-        let dir = std::env::temp_dir().join(format!("moe-acp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("agent.sh");
-        std::fs::write(&file, script).unwrap();
-        let c = Client::spawn_command("/bin/sh", &[file.display().to_string()], &dir, tx).unwrap();
+            let file = dir.join("agent.sh");
+            std::fs::write(&file, script).unwrap();
+            Client::spawn_command("/bin/sh", &[file.display().to_string()], &dir, tx).unwrap()
+        };
+        #[cfg(windows)]
+        let c = {
+            let script = r#"$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}')
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}')
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}')"#;
+            let file = dir.join("agent.ps1");
+            std::fs::write(&file, script).unwrap();
+            Client::spawn_command("powershell.exe", &["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), file.display().to_string()], &dir, tx).unwrap()
+        };
         let (sid, _) = futures::executor::block_on(c.open_session(&dir, vec![], json!({}))).unwrap();
         assert_eq!(sid, "s1");
         let done = futures::executor::block_on(c.prompt(&sid, vec![json!({"type": "text", "text": "hello"})], json!({}))).unwrap().unwrap();
         assert_eq!(done["stopReason"], "end_turn");
         let first = futures::executor::block_on(futures::StreamExt::next(&mut rx)).unwrap();
         assert!(matches!(first, Event::Update(v) if v["update"]["content"]["text"] == "hi"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn which_resolves_windows_pathext_executables() {
+        let dir = std::env::temp_dir().join(format!("moe-acp-which-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd_file = dir.join("fake-cli.cmd");
+        std::fs::write(&cmd_file, "@echo off\r\n").unwrap();
+        let found = which(dir.join("fake-cli").to_str().unwrap());
+        assert_eq!(found, Some(cmd_file));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

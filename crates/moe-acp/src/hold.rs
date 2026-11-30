@@ -8,9 +8,6 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -18,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::platform::{self, ProcessGroup, SocketId, UnixListener, UnixStream};
 use crate::{AcpError, AgentKind, Result, start_child, tail_collector};
 
 const JOURNAL_CAP: usize = 64 << 20;
@@ -27,12 +25,8 @@ const GRACE: Duration = Duration::from_secs(600);
 /// (`MOE_HOLD_IDLE_TTL`, seconds, overrides it).
 const IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-}
-
 pub fn run_dir() -> PathBuf {
-    home().join("Library/Application Support/Moe/run")
+    platform::run_dir()
 }
 
 pub fn sock_path(key: &str) -> PathBuf {
@@ -65,16 +59,16 @@ fn kill_at(sock: &Path) {
 }
 
 fn check_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.contains(['/', '\0']) {
+    if key.is_empty() || key.contains(['/', '\\', '\0']) {
         return Err(AcpError::Hold(format!("bad key {key:?}")));
     }
     Ok(())
 }
 
-fn remove_if_same_ino(sock: &Path, ino: u64) {
-    if std::fs::symlink_metadata(sock).ok().map(|m| m.ino()) == Some(ino) {
-        let _ = std::fs::remove_file(sock);
-    }
+fn close_and_remove(listener: &Mutex<Option<UnixListener>>, sock: &Path, id: SocketId) {
+    // Drop the listener before unlinking: on Windows AF_UNIX, an open listener blocks removal/rebind.
+    drop(listener.lock().unwrap().take());
+    platform::remove_if_same_id(sock, id);
 }
 
 /// Starts `<current_exe> hold ...` fully detached and waits until its socket answers.
@@ -88,20 +82,20 @@ pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
         kill_at(&sock);
     }
     let (program, args) = kind.command();
-    let logs = home().join("Library/Logs/Moe");
+    let logs = platform::logs_dir();
     std::fs::create_dir_all(&logs)?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join(format!("hold-{key}.log")))?;
-    let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["hold", "--key", key, "--cwd"])
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["hold", "--key", key, "--cwd"])
         .arg(cwd)
         .arg("--")
         .arg(program)
         .args(args)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
+        .stderr(log);
+    platform::configure_detached(&mut cmd);
+    let mut child = cmd.spawn()?;
     tracing::info!(key, pid = child.id(), "holder started");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -207,7 +201,7 @@ pub fn serve(key: &str, cwd: &Path, program: &str, args: &[String]) -> Result<()
     check_key(key)?;
     let dir = run_dir();
     std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    platform::restrict_dir_permissions(&dir)?;
     serve_at(&sock_path(key), cwd, program, args, GRACE)
 }
 
@@ -216,19 +210,21 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
         return Err(AcpError::Hold(format!("{} already has a holder", sock.display())));
     }
     let mut child = start_child(program, args, cwd, true)?;
+    let group = Arc::new(ProcessGroup::attach(&child));
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or(AcpError::Pipe("stdin"))?));
     let stdout = child.stdout.take().ok_or(AcpError::Pipe("stdout"))?;
     let tail = tail_collector(child.stderr.take().ok_or(AcpError::Pipe("stderr"))?);
     let child = Arc::new(Mutex::new(child));
     let _ = std::fs::remove_file(sock); // stale socket of a dead holder
-    let listener = UnixListener::bind(sock)?;
-    let my_ino = std::fs::symlink_metadata(sock)?.ino();
-    listener.set_nonblocking(true)?;
+    let raw_listener = UnixListener::bind(sock)?;
+    raw_listener.set_nonblocking(true)?;
+    let my_id = platform::socket_id(sock).ok_or_else(|| AcpError::Hold(format!("missing socket {}", sock.display())))?;
+    let listener = Arc::new(Mutex::new(Some(raw_listener)));
     tracing::info!(sock = %sock.display(), "holder listening");
 
     let state = Arc::new(Mutex::new(State { journal: Journal::new(JOURNAL_CAP), client: None, generation: 0, exit: None, delivered: false, last_activity: Instant::now() }));
     {
-        let (state, child, sock) = (state.clone(), child.clone(), sock.to_path_buf());
+        let (state, child, group, listener, sock) = (state.clone(), child.clone(), group.clone(), listener.clone(), sock.to_path_buf());
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -243,9 +239,9 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
-            // The agent led its own group: what it left behind (claude, MCP servers) goes with it. A group
-            // id isn't reused while any member lives, so this can't reach another process; empty is a no-op.
-            kill_group(child.lock().unwrap().id());
+            // The agent led its own group: what it left behind (claude, MCP servers) goes with it.
+            let pid = child.lock().unwrap().id();
+            group.kill_descendants_after_exit(pid);
             let tail = tail.lock().unwrap().trim().to_string();
             tracing::info!(?status, "agent exited");
             let mut st = state.lock().unwrap();
@@ -253,7 +249,7 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
             // Unlinked before the notice goes out, so `alive()` right after it sees the agent as gone.
             // With no client the socket stays: a Moe that comes back can still collect the end.
             if st.client.is_some() {
-                remove_if_same_ino(&sock, my_ino);
+                close_and_remove(&listener, &sock, my_id);
             }
             // `|=`: a kill from Moe already counts as delivered (see handle).
             st.delivered |= st.send(&exit_frame(&tail));
@@ -265,18 +261,20 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
     let idle_ttl = std::env::var("MOE_HOLD_IDLE_TTL").ok().and_then(|s| s.parse().ok()).map_or(IDLE_TTL, Duration::from_secs);
     let mut expired = false;
     loop {
-        match listener.accept() {
-            Ok((conn, _)) => {
+        let accepted = listener.lock().unwrap().as_ref().map(UnixListener::accept);
+        match accepted {
+            Some(Ok((conn, _))) => {
                 let _ = conn.set_nonblocking(false);
-                let (state, stdin, child, sock) = (state.clone(), stdin.clone(), child.clone(), sock.to_path_buf());
+                let (state, stdin, child, group, listener, sock) = (state.clone(), stdin.clone(), child.clone(), group.clone(), listener.clone(), sock.to_path_buf());
                 std::thread::spawn(move || {
-                    if let Err(e) = handle(conn, &state, &stdin, &child, &sock, my_ino) {
+                    if let Err(e) = handle(conn, &state, &stdin, &child, &group, &listener, &sock, my_id) {
                         tracing::debug!(error = %e, "client connection ended");
                     }
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => tracing::warn!(error = %e, "accept failed"),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+            Some(Err(e)) => tracing::warn!(error = %e, "accept failed"),
+            None => std::thread::sleep(Duration::from_millis(20)),
         }
         let st = state.lock().unwrap();
         if st.exit.as_ref().is_some_and(|(_, at)| st.delivered || expired || at.elapsed() > grace) {
@@ -285,37 +283,35 @@ fn serve_at(sock: &Path, cwd: &Path, program: &str, args: &[String], grace: Dura
         if !expired && st.exit.is_none() && st.client.is_none() && st.last_activity.elapsed() > idle_ttl {
             tracing::info!(idle_secs = st.last_activity.elapsed().as_secs(), "idle TTL reached with no client; stopping the agent");
             expired = true;
-            kill_agent(&child);
+            kill_agent(&child, &group);
         }
     }
-    remove_if_same_ino(sock, my_ino);
+    close_and_remove(&listener, sock, my_id);
     tracing::info!("holder done");
     Ok(())
 }
 
-/// SIGKILL to the agent's own process group (it leads it; never the holder's group).
-#[allow(unsafe_code)]
-fn kill_group(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: a plain libc call with no pointers.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
-    }
-}
-
 /// Ends the agent and everything it started (`claude`, its MCP servers): killing only the adapter
-/// leaves them behind. The agent leads its own process group (see `start_child`); SIGKILL, because
-/// a SIGTERM can be ignored (an ignored signal is inherited by every descendant).
-fn kill_agent(child: &Mutex<std::process::Child>) {
+/// leaves them behind.
+fn kill_agent(child: &Mutex<std::process::Child>, group: &ProcessGroup) {
     let mut c = child.lock().unwrap();
     // Already gone: its pid (and group id) may belong to another process by now.
     if c.try_wait().ok().flatten().is_some() {
         return;
     }
-    kill_group(c.id());
-    let _ = c.kill();
+    group.kill_tree(&mut c);
 }
 
-fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::ChildStdin>, child: &Mutex<std::process::Child>, sock: &Path, my_ino: u64) -> std::io::Result<()> {
+fn handle(
+    conn: UnixStream,
+    state: &Mutex<State>,
+    stdin: &Mutex<std::process::ChildStdin>,
+    child: &Mutex<std::process::Child>,
+    group: &ProcessGroup,
+    listener: &Mutex<Option<UnixListener>>,
+    sock: &Path,
+    my_id: SocketId,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
@@ -342,7 +338,7 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
         }
         tracing::info!(from, last = st.journal.last, "client attached");
         if let (true, Some((tail, _))) = (ok, &st.exit) {
-            remove_if_same_ino(sock, my_ino); // before the notice: see the stdout thread
+            close_and_remove(listener, sock, my_id); // before the notice: see the stdout thread
             st.delivered = writeln!(live, "{}", exit_frame(tail)).is_ok();
         }
         if ok {
@@ -358,12 +354,12 @@ fn handle(conn: UnixStream, state: &Mutex<State>, stdin: &Mutex<std::process::Ch
         if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["moe_hold"] == "kill") {
             tracing::info!("kill requested");
             // Unlink right away so a quick reconnect (e.g. right after /clear) never attaches to
-            // this dying holder; `remove_if_same_ino` ensures our exit won't unlink a newer one.
-            remove_if_same_ino(sock, my_ino);
+            // this dying holder; `remove_if_same_id` ensures our exit won't unlink a newer one.
+            close_and_remove(listener, sock, my_id);
             // Moe asked for it, so it already knows: without this the holder lingers GRACE with a live socket
             // and the next connect attaches to the dead agent ("agent exited" on the first message).
             state.lock().unwrap().delivered = true;
-            kill_agent(child);
+            kill_agent(child, group);
             continue;
         }
         state.lock().unwrap().last_activity = Instant::now();
@@ -410,24 +406,87 @@ mod tests {
         panic!("no event in 10s");
     }
 
+    #[cfg(unix)]
+    fn shell_inline(script: &str) -> (&'static str, Vec<String>) {
+        ("/bin/sh", vec!["-c".into(), script.into()])
+    }
+
+    #[cfg(windows)]
+    fn shell_inline(script: &str) -> (&'static str, Vec<String>) {
+        ("powershell.exe", vec!["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-Command".into(), script.into()])
+    }
+
+    #[cfg(unix)]
+    fn shell_file(dir: &Path, name: &str, script: &str) -> (&'static str, Vec<String>) {
+        let p = dir.join(format!("{name}.sh"));
+        std::fs::write(&p, script).unwrap();
+        ("/bin/sh", vec![p.display().to_string()])
+    }
+
+    #[cfg(windows)]
+    fn shell_file(dir: &Path, name: &str, script: &str) -> (&'static str, Vec<String>) {
+        let p = dir.join(format!("{name}.ps1"));
+        std::fs::write(&p, script).unwrap();
+        ("powershell.exe", vec!["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), p.display().to_string()])
+    }
+
+    #[cfg(unix)]
+    fn stream_pair(dir: &Path) -> (UnixStream, UnixStream) {
+        let _ = dir;
+        UnixStream::pair().unwrap()
+    }
+
+    #[cfg(windows)]
+    fn stream_pair(dir: &Path) -> (UnixStream, UnixStream) {
+        let sock = dir.join("pair.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let client = UnixStream::connect(&sock).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        (server, client)
+    }
+
+    #[cfg(windows)]
+    fn pid_alive(pid: u32) -> bool {
+        let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!(r#""{pid}""#))
+    }
+
+    #[cfg(windows)]
+    fn kill_pid(pid: u32) {
+        let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
+    }
+
     /// A fake agent behind a real socket: replay from a seq, an orphan response, the exit notice.
     #[test]
     fn holder_replays_and_survives_a_client() {
         let dir = std::env::temp_dir().join(format!("moe-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("agent.sh");
-        std::fs::write(
-            &script,
+        #[cfg(unix)]
+        let (prog, args) = shell_file(
+            &dir,
+            "agent",
             r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}'
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":2}}'
 read l
 echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
-        )
-        .unwrap();
+        );
+        #[cfg(windows)]
+        let (prog, args) = shell_file(
+            &dir,
+            "agent",
+            r#"[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"n":2}}')
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}')"#,
+        );
         let sock = dir.join("h.sock");
         let server = {
-            let (sock, dir, script) = (sock.clone(), dir.clone(), script.display().to_string());
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &[script], Duration::from_secs(5)).unwrap())
+            let (sock, dir) = (sock.clone(), dir.clone());
+            std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(5)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(20));
@@ -456,30 +515,63 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
     #[test]
     fn dropped_slow_client_gets_eof() {
         use std::io::Read;
-        let (a, mut b) = UnixStream::pair().unwrap();
+        let dir = std::env::temp_dir().join(format!("moe-hold-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, mut b) = stream_pair(&dir);
         a.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
         let _still_open = a.try_clone().unwrap(); // like handle's reader: dropping the state's copy alone doesn't close it
         let mut st = State { journal: Journal::new(10), client: Some((1, a)), generation: 1, exit: None, delivered: false, last_activity: Instant::now() };
         b.set_read_timeout(Some(Duration::from_secs(2))).unwrap(); // macOS refuses it once the pair is shut down
         assert!(!st.send(&"x".repeat(16 << 20)), "nobody reads: the write times out");
         assert!(b.read_to_end(&mut Vec::new()).is_ok(), "the peer sees EOF");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Killing an agent that already exited must not signal its (possibly reused) process group.
     #[test]
     fn kill_agent_skips_an_exited_agent() {
-        // Not the other test's length: both pgrep/pkill by it while running in parallel.
-        let secs = 6001 + std::process::id() % 3000;
-        let dir = std::env::temp_dir();
-        let mut c = start_child("/bin/sh", &["-c".into(), format!("sleep {secs} & exit 0")], &dir, true).unwrap();
-        while c.try_wait().unwrap().is_none() {
-            std::thread::sleep(Duration::from_millis(10));
+        #[cfg(unix)]
+        {
+            // Not the other test's length: both pgrep/pkill by it while running in parallel.
+            let secs = 6001 + std::process::id() % 3000;
+            let dir = std::env::temp_dir();
+            let (prog, args) = shell_inline(&format!("sleep {secs} & exit 0"));
+            let mut c = start_child(prog, &args, &dir, true).unwrap();
+            let group = ProcessGroup::attach(&c);
+            while c.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            kill_agent(&Mutex::new(c), &group);
+            let alive = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
+            let survived = alive();
+            let _ = std::process::Command::new("pkill").args(["-f", &format!("sleep {secs}")]).status();
+            assert!(survived, "the group of an exited agent was signalled");
         }
-        kill_agent(&Mutex::new(c));
-        let alive = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
-        let survived = alive();
-        let _ = std::process::Command::new("pkill").args(["-f", &format!("sleep {secs}")]).status();
-        assert!(survived, "the group of an exited agent was signalled");
+        #[cfg(windows)]
+        {
+            let dir = std::env::temp_dir().join(format!("moe-hold-exited-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("bg.pid");
+            let script = format!(
+                "$p = Start-Process -WindowStyle Hidden -PassThru powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60'; [IO.File]::WriteAllText('{}', $p.Id); exit 0",
+                pid_file.display()
+            );
+            let (prog, args) = shell_inline(&script);
+            let mut c = start_child(prog, &args, &dir, true).unwrap();
+            let group = ProcessGroup::attach(&c);
+            while c.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            kill_agent(&Mutex::new(c), &group);
+            let survived = pid_alive(pid);
+            drop(group);
+            kill_pid(pid);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(survived, "the group of an exited agent was signalled");
+        }
     }
 
     /// Moe kills the agent and drops the client before the exit arrives (`/clear`): the holder
@@ -492,8 +584,11 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let sock = dir.join("h.sock");
         let server = {
             let (sock, dir) = (sock.clone(), dir.clone());
-            let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}'; read l"#;
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent.into()], Duration::from_secs(600)).unwrap())
+            #[cfg(unix)]
+            let (prog, args) = shell_inline(r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}'; read l"#);
+            #[cfg(windows)]
+            let (prog, args) = shell_inline(r#"[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}'); $null = [Console]::In.ReadLine()"#);
+            std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(600)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(20));
@@ -520,33 +615,63 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("h.sock");
-        // A sleep length unique to this run, so a leftover from another run is not mistaken for ours.
-        let secs = 1000 + std::process::id() % 5000;
-        let server = {
-            let (sock, dir) = (sock.clone(), dir.clone());
-            // `trap '' TERM`: the grandchild ignores SIGTERM, as under a runner that does.
-            let agent = format!(r#"trap '' TERM; echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'; sleep {secs} & read l"#);
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent], Duration::from_secs(600)).unwrap())
-        };
-        while !alive_at(&sock) {
-            std::thread::sleep(Duration::from_millis(20));
+        #[cfg(unix)]
+        {
+            // A sleep length unique to this run, so a leftover from another run is not mistaken for ours.
+            let secs = 1000 + std::process::id() % 5000;
+            let server = {
+                let (sock, dir) = (sock.clone(), dir.clone());
+                // `trap '' TERM`: the grandchild ignores SIGTERM, as under a runner that does.
+                let (prog, args) = shell_inline(&format!(r#"trap '' TERM; echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'; sleep {secs} & read l"#));
+                std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(600)).unwrap())
+            };
+            while !alive_at(&sock) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (c, mut rx) = Client::attach(&sock, 0).unwrap();
+            assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 1));
+            let grandchild = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
+            let t = Instant::now();
+            while !grandchild() {
+                assert!(t.elapsed() < Duration::from_secs(20), "the agent's grandchild never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            c.terminate();
+            drop(c);
+            let t = Instant::now();
+            while grandchild() || !server.is_finished() {
+                assert!(t.elapsed() < Duration::from_secs(20), "grandchild or holder survived the kill");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!sock.exists());
         }
-        let (c, mut rx) = Client::attach(&sock, 0).unwrap();
-        assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 1));
-        let grandchild = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
-        let t = Instant::now();
-        while !grandchild() {
-            assert!(t.elapsed() < Duration::from_secs(20), "the agent's grandchild never started");
-            std::thread::sleep(Duration::from_millis(20));
+        #[cfg(windows)]
+        {
+            let pid_file = dir.join("grand.pid");
+            let server = {
+                let (sock, dir, pid_file) = (sock.clone(), dir.clone(), pid_file.clone());
+                let (prog, args) = shell_inline(&format!(
+                    r#"$p = Start-Process -WindowStyle Hidden -PassThru powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60'; [IO.File]::WriteAllText('{}', $p.Id); [Console]::Out.WriteLine('{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'); $null = [Console]::In.ReadLine()"#,
+                    pid_file.display()
+                ));
+                std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(600)).unwrap())
+            };
+            while !alive_at(&sock) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (c, mut rx) = Client::attach(&sock, 0).unwrap();
+            assert!(matches!(next(&mut rx), Event::Update(v) if v["n"] == 1));
+            let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            assert!(pid_alive(pid), "the agent's grandchild should be running");
+            c.terminate();
+            drop(c);
+            let t = Instant::now();
+            while pid_alive(pid) || !server.is_finished() {
+                assert!(t.elapsed() < Duration::from_secs(20), "grandchild or holder survived the kill");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!sock.exists());
         }
-        c.terminate();
-        drop(c);
-        let t = Instant::now();
-        while grandchild() || !server.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(20), "grandchild or holder survived the kill");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -556,23 +681,49 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let dir = std::env::temp_dir().join(format!("moe-hold-crash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // Not the other tests' lengths: they pgrep/pkill by theirs while running in parallel.
-        let secs = 9001 + std::process::id() % 2000;
-        let agent = format!("sleep {secs} >/dev/null 2>&1 </dev/null & sleep 0.3; exit 3");
-        let server = {
-            let dir = dir.clone();
-            std::thread::spawn(move || serve_at(&dir.join("h.sock"), &dir, "/bin/sh", &["-c".into(), agent], Duration::from_secs(1)).unwrap())
-        };
-        let child = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
-        let t = Instant::now();
-        while !server.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(10), "holder never finished");
-            std::thread::sleep(Duration::from_millis(20));
+        #[cfg(unix)]
+        {
+            // Not the other tests' lengths: they pgrep/pkill by theirs while running in parallel.
+            let secs = 9001 + std::process::id() % 2000;
+            let (prog, args) = shell_inline(&format!("sleep {secs} >/dev/null 2>&1 </dev/null & sleep 0.3; exit 3"));
+            let server = {
+                let dir = dir.clone();
+                std::thread::spawn(move || serve_at(&dir.join("h.sock"), &dir, prog, &args, Duration::from_secs(1)).unwrap())
+            };
+            let child = || std::process::Command::new("pgrep").args(["-f", &format!("sleep {secs}")]).output().unwrap().status.success();
+            let t = Instant::now();
+            while !server.is_finished() {
+                assert!(t.elapsed() < Duration::from_secs(10), "holder never finished");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let t = Instant::now();
+            while child() {
+                assert!(t.elapsed() < Duration::from_secs(20), "the crashed agent's child survived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        let t = Instant::now();
-        while child() {
-            assert!(t.elapsed() < Duration::from_secs(20), "the crashed agent's child survived");
-            std::thread::sleep(Duration::from_millis(20));
+        #[cfg(windows)]
+        {
+            let pid_file = dir.join("crash.pid");
+            let (prog, args) = shell_inline(&format!(
+                "$p = Start-Process -WindowStyle Hidden -PassThru powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60'; [IO.File]::WriteAllText('{}', $p.Id); Start-Sleep -Milliseconds 300; exit 3",
+                pid_file.display()
+            ));
+            let server = {
+                let dir = dir.clone();
+                std::thread::spawn(move || serve_at(&dir.join("h.sock"), &dir, prog, &args, Duration::from_secs(1)).unwrap())
+            };
+            let t = Instant::now();
+            while !server.is_finished() {
+                assert!(t.elapsed() < Duration::from_secs(15), "holder never finished");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            let t = Instant::now();
+            while pid_alive(pid) {
+                assert!(t.elapsed() < Duration::from_secs(20), "the crashed agent's child survived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -586,7 +737,11 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let sock = dir.join("h.sock");
         let server = {
             let (sock, dir) = (sock.clone(), dir.clone());
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), "read l".into()], Duration::from_secs(600)).unwrap())
+            #[cfg(unix)]
+            let (prog, args) = shell_inline("read l");
+            #[cfg(windows)]
+            let (prog, args) = shell_inline("$null = [Console]::In.ReadLine()");
+            std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(600)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(5));
@@ -607,11 +762,12 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
         let dir = std::env::temp_dir().join(format!("moe-hold-away-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (script, away, ended) = (dir.join("agent.sh"), dir.join("away"), dir.join("ended"));
-        // The prompt comes in, the agent works, Moe goes away, then the turn ends.
-        std::fs::write(
-            &script,
-            format!(
+        let (away, ended) = (dir.join("away"), dir.join("ended"));
+        #[cfg(unix)]
+        let (prog, args) = shell_file(
+            &dir,
+            "agent",
+            &format!(
                 r#"read l
 echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}'
 while [ ! -e '{away}' ]; do sleep 0.02; done
@@ -622,12 +778,27 @@ read l"#,
                 away = away.display(),
                 ended = ended.display()
             ),
-        )
-        .unwrap();
+        );
+        #[cfg(windows)]
+        let (prog, args) = shell_file(
+            &dir,
+            "agent",
+            &format!(
+                r#"$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{{"jsonrpc":"2.0","method":"session/update","params":{{"n":1}}}}')
+while (-not (Test-Path '{away}')) {{ Start-Sleep -Milliseconds 20 }}
+[Console]::Out.WriteLine('{{"jsonrpc":"2.0","method":"session/update","params":{{"n":2}}}}')
+[Console]::Out.WriteLine('{{"jsonrpc":"2.0","id":99,"result":{{"stopReason":"end_turn"}}}}')
+[IO.File]::WriteAllText('{ended}', '')
+$null = [Console]::In.ReadLine()"#,
+                away = away.display(),
+                ended = ended.display()
+            ),
+        );
         let sock = dir.join("h.sock");
         let server = {
-            let (sock, dir, script) = (sock.clone(), dir.clone(), script.display().to_string());
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &[script], Duration::from_secs(5)).unwrap())
+            let (sock, dir) = (sock.clone(), dir.clone());
+            std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(5)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(20));
@@ -665,7 +836,8 @@ read l"#,
         // First holder's agent exits immediately with no client attached, leaving the socket in GRACE.
         let old = {
             let (sock, dir) = (sock.clone(), dir.clone());
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), "exit 0".into()], Duration::from_secs(600)).unwrap())
+            let (prog, args) = shell_inline("exit 0");
+            std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(600)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(10));
@@ -679,8 +851,11 @@ read l"#,
 
         let fresh = {
             let (sock, dir) = (sock.clone(), dir.clone());
-            let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":7}}'; read l"#;
-            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), agent.into()], Duration::from_secs(600)).unwrap())
+            #[cfg(unix)]
+            let (prog, args) = shell_inline(r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"n":7}}'; read l"#);
+            #[cfg(windows)]
+            let (prog, args) = shell_inline(r#"[Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"n":7}}'); $null = [Console]::In.ReadLine()"#);
+            std::thread::spawn(move || serve_at(&sock, &dir, prog, &args, Duration::from_secs(600)).unwrap())
         };
         while !alive_at(&sock) {
             std::thread::sleep(Duration::from_millis(10));
