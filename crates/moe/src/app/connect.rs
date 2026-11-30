@@ -144,12 +144,17 @@ impl Moe {
             Ok((c, id, result)) => {
                 tracing::info!(sid, acp = %id, "session open");
                 let (models, current) = parse_models(&result);
+                let agent = s.agent;
                 if !models.is_empty() {
-                    s.models = models;
+                    s.models.clone_from(&models);
                 }
                 if s.model.is_none() {
                     s.model = current;
                 }
+                if !crate::session::is_placeholder_models(&models) {
+                    self.discovered_models.insert(agent, models);
+                }
+                let Some(s) = self.session_mut(sid) else { return };
                 s.client = Some(c);
                 s.acp_id = Some(id.clone());
                 // Antigravity's own session id is its resume token.

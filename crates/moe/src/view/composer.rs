@@ -29,9 +29,10 @@ impl Moe {
         let (agent, models, model, effort, locked) = match self.cur() {
             Some(s) => {
                 let locked = s.client.is_some() || s.acp_id.is_some() || s.running || s.t.usage.turns > 0;
-                (s.agent, s.models.clone(), s.model.clone(), s.effort.clone(), locked)
+                let models = if crate::session::is_placeholder_models(&s.models) { self.models_for(s.agent) } else { s.models.clone() };
+                (s.agent, models, s.model.clone(), s.effort.clone(), locked)
             }
-            None => (self.agent, crate::session::default_models(self.agent), self.new_model.clone(), self.new_effort.clone(), false),
+            None => (self.agent, self.models_for(self.agent), self.new_model.clone(), self.new_effort.clone(), false),
         };
         let current = model.as_ref().and_then(|id| models.iter().find(|m| &m.id == id)).or(models.first()).cloned();
         // Claude shows "Opus 5.5 Alto": engine icon + model + effort; engine switcher inside the menu.
@@ -79,7 +80,7 @@ impl Moe {
                     }));
                 }
             }
-            menu
+            menu.max_h(z(420.)).scrollable(true)
         })
     }
 
@@ -538,7 +539,7 @@ impl Moe {
                     e.update(cx, |me, cx| me.set_perm_mode(m3, cx));
                 }));
             }
-            menu
+            menu.max_h(z(420.)).scrollable(true)
         })
     }
 }

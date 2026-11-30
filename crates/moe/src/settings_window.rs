@@ -389,16 +389,15 @@ impl Render for SettingsWindow {
 
         let (ag_get, ag_set) = (self.main.clone(), self.main.clone());
         let (oa_set, om_set, wa_set, wm_set) = (self.main.clone(), self.main.clone(), self.main.clone(), self.main.clone());
-        let models_of = |a: AgentKind| {
-            m.sessions
-                .iter()
-                .find(|s| s.agent == a && !s.models.is_empty())
-                .map_or_else(|| crate::session::default_models(a), |s| s.models.clone())
-        };
         let eff_orch_agent = crate::orchestra::global_pick("orch_agent")
             .and_then(|c| AgentKind::from_code(&c))
             .unwrap_or(m.agent);
         let eff_worker_agent = crate::orchestra::global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c));
+        let worker_same_agent = crate::session::allow_orch_choice_for_worker_model(eff_orch_agent, eff_worker_agent);
+        let first_by_agent: std::collections::HashMap<AgentKind, String> = AgentKind::ALL
+            .into_iter()
+            .filter_map(|a| m.models_for(a).into_iter().next().map(|md| (a, md.id)))
+            .collect();
         let engine_opts: Vec<(SharedString, SharedString)> = AgentKind::ALL
             .iter()
             .map(|a| (SharedString::from(a.code()), SharedString::from(a.name())))
@@ -408,11 +407,18 @@ impl Render for SettingsWindow {
         let mut worker_role_opts = vec![(SharedString::from(""), SharedString::from(i.t("orch-workers-auto")))];
         worker_role_opts.extend(engine_opts.clone());
         let mut orch_model_opts = vec![(SharedString::from(""), SharedString::from(i.t("model-default")))];
-        orch_model_opts.extend(models_of(eff_orch_agent).into_iter().map(|md| (SharedString::from(md.id), SharedString::from(md.name))));
-        let mut worker_model_opts = vec![(SharedString::from(""), SharedString::from(i.t("model-default")))];
-        if let Some(wa) = eff_worker_agent {
-            worker_model_opts.extend(models_of(wa).into_iter().map(|md| (SharedString::from(md.id), SharedString::from(md.name))));
+        orch_model_opts.extend(m.models_for(eff_orch_agent).into_iter().map(|md| (SharedString::from(md.id), SharedString::from(md.name))));
+        let mut worker_model_opts = Vec::new();
+        if worker_same_agent {
+            worker_model_opts.push((SharedString::from(""), SharedString::from(i.t("model-default"))));
         }
+        if let Some(wa) = eff_worker_agent {
+            worker_model_opts.extend(m.models_for(wa).into_iter().map(|md| (SharedString::from(md.id), SharedString::from(md.name))));
+        }
+        let fallback_worker_model = eff_worker_agent
+            .filter(|_| !worker_same_agent)
+            .and_then(|wa| first_by_agent.get(&wa).cloned())
+            .unwrap_or_default();
 
         let mut roles_group = SettingGroup::new()
             .title(i.t("set-role-engines"))
@@ -461,8 +467,13 @@ impl Render for SettingsWindow {
                     worker_role_opts,
                     move |_| SharedString::from(crate::orchestra::global_pick("worker_agent").unwrap_or_default()),
                     move |v, cx| {
-                        crate::orchestra::set_global_pick("worker_agent", if v.is_empty() { None } else { Some(&v) });
-                        crate::orchestra::set_global_pick("worker_model", None);
+                        let picked = (!v.is_empty()).then_some(v.as_ref());
+                        let def_m = picked
+                            .and_then(AgentKind::from_code)
+                            .filter(|a| *a != eff_orch_agent)
+                            .and_then(|a| first_by_agent.get(&a).cloned());
+                        crate::orchestra::set_global_pick("worker_agent", picked);
+                        crate::orchestra::set_global_pick("worker_model", def_m.as_deref());
                         wa_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
@@ -472,7 +483,10 @@ impl Render for SettingsWindow {
                 format!("{} · {}", i.t("orch-workers"), i.t("pick-model")),
                 SettingField::dropdown(
                     worker_model_opts,
-                    move |_| SharedString::from(crate::orchestra::global_pick("worker_model").unwrap_or_default()),
+                    move |_| {
+                        let cur = crate::orchestra::global_pick("worker_model").unwrap_or_default();
+                        SharedString::from(if cur.is_empty() && !worker_same_agent { fallback_worker_model.clone() } else { cur })
+                    },
                     move |v, cx| {
                         crate::orchestra::set_global_pick("worker_model", if v.is_empty() { None } else { Some(&v) });
                         wm_set.update(cx, super::app::Moe::board_changed);

@@ -135,6 +135,7 @@ impl Moe {
 
     pub fn set_agent(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
         self.agent = agent;
+        let models = self.models_for(agent);
         // Also switch an unstarted current session so picking an engine before turn 1 works live.
         if let Some(id) = self.current
             && let Some(s) = self.session_mut(id)
@@ -144,7 +145,7 @@ impl Moe {
             && s.t.usage.turns == 0
         {
             s.agent = agent;
-            s.models = crate::session::default_models(agent);
+            s.models = models;
             s.model = None;
             s.effort = None;
             self.save(id);

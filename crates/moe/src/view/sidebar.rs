@@ -344,15 +344,18 @@ impl Moe {
                             let prefs = self.board_prefs(&proj);
                             let limit = prefs.wip_max;
                             let tr = (i.t("orch-wip"), i.t("orch-open"), i.t(if coord.is_some() { "orch-stop" } else { "orch-start" }), i.t("m-board"), i.t("orch-base"));
-                            let tr2 = (i.t("orch-agent"), i.t("orch-workers"), i.t("model-default"), i.t("orch-agent-next"));
+                            let tr2 = (i.t("orch-agent"), i.t("orch-workers"), i.t("orch-workers-auto"), i.t("orch-agent-next"));
                             let orch_agent = prefs.orch_agent.as_deref().and_then(AgentKind::from_code).unwrap_or(self.agent);
                             let orch_model = prefs.orch_model.clone();
                             let worker_agent = prefs.worker_agent.as_deref().and_then(AgentKind::from_code);
-                            let worker_model = prefs.worker_model.clone();
-                            // Models: what a live session of that agent reported, else the built-in list.
-                            let models_of = |a: AgentKind| self.sessions.iter().find(|s| s.agent == a && !s.models.is_empty()).map_or_else(|| crate::session::default_models(a), |s| s.models.clone());
-                            let orch_models = models_of(orch_agent);
-                            let worker_models = worker_agent.map(models_of).unwrap_or_default();
+                            let worker_same_agent = crate::session::allow_orch_choice_for_worker_model(orch_agent, worker_agent);
+                            let orch_models = self.models_for(orch_agent);
+                            let worker_models = worker_agent.map(|a| self.models_for(a)).unwrap_or_default();
+                            let worker_model = prefs.worker_model.clone().or_else(|| (!worker_same_agent).then(|| worker_models.first().map(|m| m.id.clone())).flatten());
+                            let first_by_agent: std::collections::HashMap<AgentKind, String> = AgentKind::ALL
+                                .into_iter()
+                                .filter_map(|a| self.models_for(a).into_iter().next().map(|m| (a, m.id)))
+                                .collect();
                             let base = prefs.base.clone();
                             let running = coord.is_some();
                             move |menu, window, cx| {
@@ -404,7 +407,7 @@ impl Moe {
                                     m.separator().item(PopupMenuItem::new(tr7.clone()).disabled(true))
                                 });
                                 // Workers: agent (or the orchestrator's choice) and that agent's model.
-                                let (e8, p8, def8, models8, wm8) = (entity.clone(), proj.clone(), tr2.2.clone(), worker_models.clone(), worker_model.clone());
+                                let (e8, p8, def8, models8, wm8, fba8) = (entity.clone(), proj.clone(), tr2.2.clone(), worker_models.clone(), worker_model.clone(), first_by_agent.clone());
                                 let wsub = PopupMenu::build(window, cx, move |mut m, _, _| {
                                     let (e, p) = (e8.clone(), p8.clone());
                                     m = m.item(PopupMenuItem::new(def8.clone()).checked(worker_agent.is_none()).on_click(move |_, _, cx| {
@@ -414,9 +417,10 @@ impl Moe {
                                     }));
                                     for a in AgentKind::ALL {
                                         let (e, p) = (e8.clone(), p8.clone());
+                                        let def_m = (a != orch_agent).then(|| fba8.get(&a).cloned()).flatten();
                                         m = m.item(PopupMenuItem::new(a.name()).checked(worker_agent == Some(a)).on_click(move |_, _, cx| {
                                             crate::orchestra::set_project_pick(&p, "worker_agent", Some(a.code()));
-                                            crate::orchestra::set_project_pick(&p, "worker_model", None);
+                                            crate::orchestra::set_project_pick(&p, "worker_model", def_m.as_deref());
                                             e.update(cx, crate::app::Moe::board_changed);
                                         }));
                                     }
@@ -426,7 +430,8 @@ impl Moe {
                                             let (e, p, id) = (e8.clone(), p8.clone(), md.id.clone());
                                             let on = wm8.as_deref() == Some(md.id.as_str());
                                             m = m.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
-                                                crate::orchestra::set_project_pick(&p, "worker_model", if on { None } else { Some(&id) });
+                                                let next = if on && worker_same_agent { None } else { Some(id.as_str()) };
+                                                crate::orchestra::set_project_pick(&p, "worker_model", next);
                                                 e.update(cx, crate::app::Moe::board_changed);
                                             }));
                                         }

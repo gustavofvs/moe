@@ -164,15 +164,9 @@ impl Moe {
         let orch_cta_label = if coord.is_some() { i.t("orch-open") } else { i.t("orch-start") };
 
         // ---- Per-project Engine & Model pickers (Orchestrator + Workers) ----------------
-        let models_of = |a: AgentKind| {
-            self.sessions
-                .iter()
-                .find(|s| s.agent == a && !s.models.is_empty())
-                .map_or_else(|| crate::session::default_models(a), |s| s.models.clone())
-        };
         let orch_agent = prefs.orch_agent.as_deref().and_then(AgentKind::from_code).unwrap_or(self.agent);
         let orch_model = prefs.orch_model.clone();
-        let orch_models = models_of(orch_agent);
+        let orch_models = self.models_for(orch_agent);
         let orch_model_name = orch_model
             .as_deref()
             .and_then(|id| orch_models.iter().find(|m| m.id == id))
@@ -183,8 +177,9 @@ impl Moe {
         };
 
         let worker_agent = prefs.worker_agent.as_deref().and_then(AgentKind::from_code);
-        let worker_model = prefs.worker_model.clone();
-        let worker_models = worker_agent.map(models_of).unwrap_or_default();
+        let worker_same_agent = crate::session::allow_orch_choice_for_worker_model(orch_agent, worker_agent);
+        let worker_models = worker_agent.map(|a| self.models_for(a)).unwrap_or_default();
+        let worker_model = prefs.worker_model.clone().or_else(|| (!worker_same_agent).then(|| worker_models.first().map(|m| m.id.clone())).flatten());
         let worker_model_name = worker_model
             .as_deref()
             .and_then(|id| worker_models.iter().find(|m| m.id == id))
@@ -192,8 +187,12 @@ impl Moe {
         let worker_engine_label = match (worker_agent, &worker_model_name) {
             (Some(a), Some(m)) => format!("{}: {} · {m}", i.t("orch-workers"), a.name()),
             (Some(a), None) => format!("{}: {}", i.t("orch-workers"), a.name()),
-            (None, _) => format!("{}: {}", i.t("orch-workers"), i.t("model-default")),
+            (None, _) => format!("{}: {}", i.t("orch-workers"), i.t("orch-workers-auto")),
         };
+        let first_model_by_agent: std::collections::HashMap<AgentKind, String> = AgentKind::ALL
+            .into_iter()
+            .filter_map(|a| self.models_for(a).into_iter().next().map(|m| (a, m.id)))
+            .collect();
 
         let entity = cx.entity();
         let proj_o = project.to_path_buf();
@@ -269,7 +268,7 @@ impl Moe {
                             }))
                             .item(PopupMenuItem::new(tr_n.clone()).disabled(true));
                     }
-                    menu
+                    menu.max_h(z(420.)).scrollable(true)
                 }
             });
 
@@ -286,7 +285,7 @@ impl Moe {
                     .child(crate::view::icon(ph!("caret-down"), 11., p.subtle)),
             )
             .dropdown_menu({
-                let (e, proj, models, cur_m, tr_w, tr_au, tr_m, tr_d, tr_wl) = (
+                let (e, proj, models, cur_m, tr_w, tr_au, tr_m, tr_d, tr_wl, first_by_agent) = (
                     entity.clone(),
                     proj_w,
                     worker_models.clone(),
@@ -296,6 +295,7 @@ impl Moe {
                     tr_model.clone(),
                     tr_def.clone(),
                     tr_wip.clone(),
+                    first_model_by_agent,
                 );
                 move |mut menu, _, _| {
                     menu = menu.min_w(z(230.)).label(tr_w.clone());
@@ -307,24 +307,28 @@ impl Moe {
                     }));
                     for a in AgentKind::ALL {
                         let (e, proj) = (e.clone(), proj.clone());
+                        let def_m = (a != orch_agent).then(|| first_by_agent.get(&a).cloned()).flatten();
                         menu = menu.item(PopupMenuItem::new(a.name()).checked(worker_agent == Some(a)).on_click(move |_, _, cx| {
                             crate::orchestra::set_project_pick(&proj, "worker_agent", Some(a.code()));
-                            crate::orchestra::set_project_pick(&proj, "worker_model", None);
+                            crate::orchestra::set_project_pick(&proj, "worker_model", def_m.as_deref());
                             e.update(cx, super::app::Moe::board_changed);
                         }));
                     }
                     if !models.is_empty() {
                         menu = menu.separator().label(tr_m.clone());
-                        let (e0, p0) = (e.clone(), proj.clone());
-                        menu = menu.item(PopupMenuItem::new(tr_d.clone()).checked(cur_m.is_none()).on_click(move |_, _, cx| {
-                            crate::orchestra::set_project_pick(&p0, "worker_model", None);
-                            e0.update(cx, super::app::Moe::board_changed);
-                        }));
+                        if worker_same_agent {
+                            let (e0, p0) = (e.clone(), proj.clone());
+                            menu = menu.item(PopupMenuItem::new(tr_d.clone()).checked(cur_m.is_none()).on_click(move |_, _, cx| {
+                                crate::orchestra::set_project_pick(&p0, "worker_model", None);
+                                e0.update(cx, super::app::Moe::board_changed);
+                            }));
+                        }
                         for md in &models {
                             let (e, proj, id) = (e.clone(), proj.clone(), md.id.clone());
                             let on = cur_m.as_deref() == Some(md.id.as_str());
                             menu = menu.item(PopupMenuItem::new(md.name.clone()).checked(on).on_click(move |_, _, cx| {
-                                crate::orchestra::set_project_pick(&proj, "worker_model", if on { None } else { Some(&id) });
+                                let next = if on && worker_same_agent { None } else { Some(id.as_str()) };
+                                crate::orchestra::set_project_pick(&proj, "worker_model", next);
                                 e.update(cx, super::app::Moe::board_changed);
                             }));
                         }

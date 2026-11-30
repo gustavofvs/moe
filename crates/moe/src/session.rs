@@ -155,6 +155,72 @@ pub fn default_models(agent: AgentKind) -> Vec<ModelOpt> {
     }
 }
 
+/// True when `models` is empty or just the single `"default"` placeholder from `default_models`.
+pub fn is_placeholder_models(models: &[ModelOpt]) -> bool {
+    models.is_empty() || (models.len() == 1 && models[0].id == "default")
+}
+
+/// "Orchestrator's choice" for a worker's model is only valid when the worker runs the same agent as the orchestrator.
+pub fn allow_orch_choice_for_worker_model(orch_agent: AgentKind, worker_agent: Option<AgentKind>) -> bool {
+    worker_agent == Some(orch_agent)
+}
+
+/// Parses Codex's `~/.codex/models_cache.json` (or a `model/list` payload) into `ModelOpt`s.
+pub fn parse_codex_models_cache(v: &Value) -> Vec<ModelOpt> {
+    let list = v["models"].as_array().or(v["data"].as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter(|m| m["hidden"] != true && m["visibility"].as_str() != Some("hide"))
+        .filter_map(|m| {
+            let id = m["slug"].as_str().or(m["model"].as_str()).or(m["id"].as_str())?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let name = m["display_name"].as_str().or(m["displayName"].as_str()).unwrap_or(&id).to_string();
+            let efforts: Vec<String> = m["supported_reasoning_levels"]
+                .as_array()
+                .or(m["supportedReasoningEfforts"].as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e["effort"].as_str().or(e["reasoningEffort"].as_str()).or(e.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ModelOpt { id, name, efforts })
+        })
+        .collect()
+}
+
+/// Reads Codex's local model cache (`~/.codex/models_cache.json`), if present.
+pub fn codex_cached_models() -> Vec<ModelOpt> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return vec![] };
+    let Ok(bytes) = std::fs::read(home.join(".codex/models_cache.json")) else { return vec![] };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return vec![] };
+    parse_codex_models_cache(&v)
+}
+
+/// Parses `agy models` stdout (`<id>\t<display name>` per line).
+pub fn parse_agy_models_output(stdout: &str) -> Vec<ModelOpt> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            let (id, name) = (id.trim(), name.trim());
+            (!id.is_empty() && !name.is_empty()).then(|| ModelOpt { id: id.to_string(), name: name.to_string(), efforts: vec![] })
+        })
+        .collect()
+}
+
+/// Queries `agy models` to discover the user's available Antigravity models.
+pub fn discover_agy_models() -> Vec<ModelOpt> {
+    let Some(bin) = moe_acp::which("agy") else { return vec![] };
+    let Ok(out) = std::process::Command::new(bin).arg("models").output() else { return vec![] };
+    if !out.status.success() {
+        return vec![];
+    }
+    parse_agy_models_output(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// ACP-like `models` from a session/new result.
 pub fn parse_models(v: &Value) -> (Vec<ModelOpt>, Option<String>) {
     let list = v["models"]["availableModels"].as_array().cloned().unwrap_or_default();
@@ -376,5 +442,36 @@ mod tests {
         );
         s.idle_compacting = true;
         assert_eq!(s.idle_compact_state(true, None, now), IdleCompactState::Running);
+    }
+
+    #[test]
+    fn parses_codex_cache_and_agy_models_and_guards_orch_choice() {
+        let codex = serde_json::json!({
+            "models": [
+                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]},
+                {"slug": "gpt-hidden", "display_name": "Hidden", "visibility": "hide"},
+                {"id": "gpt-legacy", "displayName": "Legacy", "hidden": true}
+            ]
+        });
+        let cm = parse_codex_models_cache(&codex);
+        assert_eq!(cm.len(), 1);
+        assert_eq!(cm[0].id, "gpt-6.2-sol");
+        assert_eq!(cm[0].name, "GPT-6.2-Sol");
+        assert_eq!(cm[0].efforts, vec!["low", "high"]);
+
+        let agy = parse_agy_models_output("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n");
+        assert_eq!(agy.len(), 2);
+        assert_eq!(agy[0].id, "gemini-4-neon-high");
+        assert_eq!(agy[0].name, "Gemini 4 Neon (High)");
+
+        assert!(is_placeholder_models(&default_models(AgentKind::Codex)));
+        assert!(is_placeholder_models(&default_models(AgentKind::Agy)));
+        assert!(!is_placeholder_models(&default_models(AgentKind::Claude)));
+        assert!(!is_placeholder_models(&cm));
+
+        assert!(allow_orch_choice_for_worker_model(AgentKind::Claude, Some(AgentKind::Claude)));
+        assert!(!allow_orch_choice_for_worker_model(AgentKind::Claude, Some(AgentKind::Codex)));
+        assert!(!allow_orch_choice_for_worker_model(AgentKind::Claude, Some(AgentKind::Agy)));
+        assert!(!allow_orch_choice_for_worker_model(AgentKind::Claude, None));
     }
 }

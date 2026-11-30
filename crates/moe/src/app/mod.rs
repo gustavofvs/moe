@@ -90,6 +90,8 @@ pub struct Moe {
     /// Model/effort picked before the next session exists.
     pub new_model: Option<String>,
     pub new_effort: Option<String>,
+    /// Models discovered per agent (from local caches, `agy models`, or live ACP sessions).
+    pub discovered_models: HashMap<AgentKind, Vec<crate::session::ModelOpt>>,
     /// Startup screen until plugins are ready.
     pub booting: bool,
     pub boot_started: Instant,
@@ -261,6 +263,7 @@ impl Moe {
             new_model: None,
             new_perm_mode: s.perm_mode.clone().unwrap_or_else(|| "default".into()),
             new_effort: None,
+            discovered_models: HashMap::new(),
             booting: true,
             boot_started: Instant::now(),
             nav: vec![],
@@ -388,8 +391,54 @@ impl Moe {
             }
         })
         .detach();
+        // Discover real model lists for Codex (local cache) and Antigravity (`agy models`) off the UI thread.
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut map = HashMap::new();
+                    let codex = crate::session::codex_cached_models();
+                    if !codex.is_empty() {
+                        map.insert(AgentKind::Codex, codex);
+                    }
+                    let agy = crate::session::discover_agy_models();
+                    if !agy.is_empty() {
+                        map.insert(AgentKind::Agy, agy);
+                    }
+                    map
+                })
+                .await;
+            if !found.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    for (agent, models) in found {
+                        this.discovered_models.entry(agent).or_insert_with(|| models.clone());
+                        for s in &mut this.sessions {
+                            if s.agent == agent && crate::session::is_placeholder_models(&s.models) {
+                                s.models.clone_from(&models);
+                            }
+                        }
+                    }
+                    this.board_version += 1;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         let composer = me.composer.clone();
         cx.defer_in(window, move |_, window, cx| composer.update(cx, |s, cx| s.focus(window, cx)));
         me
+    }
+
+    /// Best known model list for `agent`: live/discovered models first, built-in fallback last.
+    pub fn models_for(&self, agent: AgentKind) -> Vec<crate::session::ModelOpt> {
+        if let Some(m) = self.discovered_models.get(&agent)
+            && !crate::session::is_placeholder_models(m)
+        {
+            return m.clone();
+        }
+        if let Some(s) = self.sessions.iter().find(|s| s.agent == agent && !crate::session::is_placeholder_models(&s.models)) {
+            return s.models.clone();
+        }
+        crate::session::default_models(agent)
     }
 }

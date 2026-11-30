@@ -122,9 +122,20 @@ impl Codex {
         tracing::info!(%thread, "codex thread ready");
         acp_for_resume.resume_token(&sid_for_resume, &thread);
         *me.thread.lock().unwrap() = thread;
-        match me.call("model/list", json!({})) {
-            Ok(v) => *me.models.lock().unwrap() = models_from_list(&v),
-            Err(e) => tracing::warn!(error = %e, "codex model/list failed; model picker shows Default only"),
+        let listed = match me.call("model/list", json!({})) {
+            Ok(v) => models_from_list(&v),
+            Err(e) => {
+                tracing::warn!(error = %e, "codex model/list failed; falling back to local models_cache.json");
+                Value::Null
+            }
+        };
+        let resolved = if listed["availableModels"].as_array().is_some_and(|a| !a.is_empty()) {
+            listed
+        } else {
+            models_from_local_cache().unwrap_or(listed)
+        };
+        if !resolved.is_null() {
+            *me.models.lock().unwrap() = resolved;
         }
         ask_skills(&me, acp_for_resume, sid_for_resume, false);
         Ok(me)
@@ -315,23 +326,49 @@ fn thread_config(mcp: &[(String, String, Vec<String>, Vec<(String, String)>)]) -
     json!({"mcp_servers": servers, "features": {"hooks": false}})
 }
 
-/// model/list → `{currentModelId, availableModels: [{modelId, name, efforts}]}`.
+/// model/list (or `~/.codex/models_cache.json`) → `{currentModelId, availableModels: [{modelId, name, efforts}]}`.
 fn models_from_list(v: &Value) -> Value {
     let list = v["data"].as_array().or(v["models"].as_array()).cloned().unwrap_or_default();
     let mut current = "default".to_string();
     let models: Vec<Value> = list
         .iter()
-        .filter(|m| m["hidden"] != true)
-        .map(|m| {
-            let id = m["model"].as_str().or(m["id"].as_str()).unwrap_or_default().to_string();
-            if m["isDefault"] == true {
+        .filter(|m| m["hidden"] != true && m["visibility"].as_str() != Some("hide"))
+        .filter_map(|m| {
+            let id = m["model"].as_str().or(m["slug"].as_str()).or(m["id"].as_str())?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            if m["isDefault"] == true || m["is_default"] == true {
                 current.clone_from(&id);
             }
-            let efforts: Vec<Value> = m["supportedReasoningEfforts"].as_array().map(|a| a.iter().filter_map(|e| e["reasoningEffort"].as_str().or(e.as_str())).map(|s| json!(s)).collect()).unwrap_or_default();
-            json!({"modelId": id, "name": m["displayName"].as_str().unwrap_or(&id), "efforts": efforts})
+            let efforts: Vec<Value> = m["supportedReasoningEfforts"]
+                .as_array()
+                .or(m["supported_reasoning_levels"].as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e["reasoningEffort"].as_str().or(e["effort"].as_str()).or(e.as_str()))
+                        .map(|s| json!(s))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let name = m["displayName"].as_str().or(m["display_name"].as_str()).unwrap_or(&id);
+            Some(json!({"modelId": id, "name": name, "efforts": efforts}))
         })
         .collect();
+    if current == "default"
+        && let Some(first) = models.first().and_then(|m| m["modelId"].as_str())
+    {
+        current = first.to_string();
+    }
     json!({"currentModelId": current, "availableModels": models})
+}
+
+fn models_from_local_cache() -> Option<Value> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let bytes = std::fs::read(home.join(".codex/models_cache.json")).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let m = models_from_list(&v);
+    m["availableModels"].as_array().is_some_and(|a| !a.is_empty()).then_some(m)
 }
 
 /// `/bin/zsh -lc 'cargo test'` → `cargo test`: the shell wrapper is noise in the UI.
