@@ -9,14 +9,21 @@ fn resolve_icon(project: &std::path::Path) -> Option<PathBuf> {
     match moe_core::discover_icon(project)? {
         moe_core::ProjectIcon::File(f) => Some(f),
         moe_core::ProjectIcon::Remote(url) => {
-            let dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Caches/Moe/icons");
+            let dir = moe_db::cache_dir().join("icons");
             let name = format!("{:016x}.png", url.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))));
             let file = dir.join(name);
             if file.is_file() {
                 return Some(file);
             }
             std::fs::create_dir_all(&dir).ok()?;
-            let ok = std::process::Command::new("curl").args(["-fsSL", "--max-time", "10", "-o"]).arg(&file).arg(&url).status().is_ok_and(|s| s.success());
+            #[cfg(unix)]
+            let curl = "curl";
+            #[cfg(windows)]
+            let curl = "curl.exe";
+            let mut cmd = std::process::Command::new(curl);
+            cmd.args(["-fsSL", "--max-time", "10", "-o"]).arg(&file).arg(&url);
+            crate::platform::configure_background_command(&mut cmd);
+            let ok = cmd.status().is_ok_and(|s| s.success());
             if !ok {
                 tracing::debug!(%url, "project avatar not downloaded");
                 let _ = std::fs::remove_file(&file);
@@ -131,14 +138,10 @@ impl Moe {
         .detach();
     }
 
-    /// Opens the session folder in Finder, Terminal or an editor.
+    /// Opens the session folder in the OS file manager, Terminal or an editor.
     pub fn open_in(&self, app: Option<&str>) {
         let Some(s) = self.cur() else { return };
-        let mut c = std::process::Command::new("open");
-        if let Some(a) = app {
-            c.args(["-a", a]);
-        }
-        if let Err(e) = c.arg(&s.cwd).spawn() {
+        if let Err(e) = crate::platform::open_in_app(&s.cwd, app) {
             tracing::warn!(?app, error = %e, "open in failed");
         }
     }

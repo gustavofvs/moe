@@ -15,6 +15,7 @@ mod moe_cards;
 mod notify;
 mod orchestra;
 mod panels;
+mod platform;
 mod tiles;
 mod toast;
 mod tray;
@@ -42,7 +43,7 @@ use app::{OpenSettings, RestartMoe, Hide, HideOthers, ShowAll, Quit, NewSession,
 
 fn init_tracing(to_stderr: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_env("MOE_LOG").unwrap_or_else(|_| "info,gpui=warn,gpui_component=warn".into());
-    let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Moe");
+    let dir = moe_db::logs_dir();
     let file = std::fs::create_dir_all(&dir).and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(dir.join("moe.log"))).ok();
     let reg = tracing_subscriber::registry().with(filter).with(tracing_error::ErrorLayer::default());
     let file_layer = file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f)));
@@ -107,40 +108,22 @@ pub fn menus(i: &I18n) -> Vec<Menu> {
 
 /// Saves every session: a session is otherwise saved only when a turn ends, so quitting would lose the rest.
 pub fn save_sessions(cx: &mut App) {
-    #[cfg(target_os = "macos")]
     if let Some(m) = cx.try_global::<tray::CurrentMoe>().and_then(|g| g.0.upgrade()) {
         m.read(cx).save_all();
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = cx;
 }
 
-/// Relaunches Moe (after it rebuilt itself): a detached shell reopens the bundle once
+/// Relaunches Moe (after it rebuilt itself): a detached launcher reopens the app once
 /// this process is gone. Agents survive because each runs under its own `moe hold`.
 pub fn restart(cx: &mut App) {
     let exe = std::env::current_exe().unwrap_or_default();
-    // …/Moe.app/Contents/MacOS/moe → …/Moe.app; outside a bundle, run the binary again.
-    let bundle = exe.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app")).map(std::path::Path::to_path_buf);
-    let cmd = match &bundle {
-        Some(b) => format!("sleep 1; /usr/bin/open -n {}", shell_quote(&b.display().to_string())),
-        None => format!("sleep 1; {} >/dev/null 2>&1 &", shell_quote(&exe.display().to_string())),
-    };
-    tracing::info!(%cmd, "restarting Moe");
-    let spawned = {
-        use std::os::unix::process::CommandExt as _;
-        std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
-    };
-    match spawned {
-        Ok(_) => {
+    match platform::relaunch(&exe) {
+        Ok(()) => {
             save_sessions(cx);
             cx.quit();
         }
         Err(e) => tracing::error!(error = %e, "restart failed; Moe keeps running"),
     }
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn load_fonts(cx: &mut App) {
@@ -166,6 +149,7 @@ fn open_main_window(cx: &mut App) {
                 window_min_size: Some(size(px(860.), px(560.))),
                 window_background: WindowBackgroundAppearance::Opaque,
                 // Center traffic lights vertically on the 48pt workspace bar (z(BAR_H) = 40*1.2 = 48pt → center 23.5pt, button_h/2 ≈ 7pt → y = 16.5pt).
+                #[cfg(target_os = "macos")]
                 titlebar: Some(gpui::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui::point(px(16.), px(16.5))) }),
                 ..TitleBar::window_options()
             },
@@ -174,7 +158,6 @@ fn open_main_window(cx: &mut App) {
                 // gpui-component sizes are in rems: scale them with Claude's zoom.
                 window.set_rem_size(px(16. * theme::ZOOM));
                 let view = cx.new(|cx| Moe::new(window, cx));
-                #[cfg(target_os = "macos")]
                 cx.set_global(tray::CurrentMoe(view.downgrade()));
                 cx.new(|cx| Root::new(view, window, cx))
             },
@@ -236,6 +219,7 @@ fn main() -> Result<()> {
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
         load_fonts(cx);
+        #[cfg(target_os = "macos")]
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewSession, None),
             KeyBinding::new("cmd-.", Stop, None),
@@ -261,10 +245,37 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("alt-cmd-h", HideOthers, None),
         ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            KeyBinding::new("ctrl-n", NewSession, None),
+            KeyBinding::new("ctrl-.", Stop, None),
+            KeyBinding::new("escape", Stop, Some("Composer > Input")),
+            KeyBinding::new("escape", ClearSelection, Some("Moe && !Input")),
+            KeyBinding::new("ctrl-alt-s", ToggleSidebar, None),
+            KeyBinding::new("ctrl-shift-l", ToggleLang, None),
+            KeyBinding::new("ctrl-o", OpenFolder, None),
+            KeyBinding::new("ctrl-shift-a", AttachImage, None),
+            KeyBinding::new("ctrl-shift-c", CopyLast, None),
+            KeyBinding::new("ctrl-l", FocusComposer, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("ctrl-alt-i", ToggleInspector, None),
+            KeyBinding::new("ctrl-[", GoBack, None),
+            KeyBinding::new("ctrl-b", OpenBoard, None),
+            KeyBinding::new("ctrl-j", ShowTerminal, None),
+            KeyBinding::new("ctrl-shift-b", ShowBrowser, None),
+            KeyBinding::new("ctrl-;", ShowSide, None),
+            KeyBinding::new("ctrl-shift-d", ShowChanges, None),
+            KeyBinding::new("ctrl-m", Minimize, None),
+            KeyBinding::new("ctrl-]", GoForward, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
         // The question card's keys, as in Claude Desktop; never while typing in its "Other" field.
         let ask = Some("AskCard && !Input");
         cx.bind_keys(["1", "2", "3", "4", "5", "6", "7", "8", "9"].into_iter().enumerate().map(|(n, k)| KeyBinding::new(k, AskPick(n), ask)));
+        #[cfg(target_os = "macos")]
         cx.bind_keys([KeyBinding::new("up", AskUp, ask), KeyBinding::new("down", AskDown, ask), KeyBinding::new("enter", AskEnter, ask), KeyBinding::new("cmd-enter", AskSubmit, ask)]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("up", AskUp, ask), KeyBinding::new("down", AskDown, ask), KeyBinding::new("enter", AskEnter, ask), KeyBinding::new("ctrl-enter", AskSubmit, ask)]);
         let lang = settings::Settings::load().lang.as_deref().and_then(moe_i18n::Lang::from_code).unwrap_or_else(moe_i18n::Lang::detect);
         cx.set_menus(menus(&I18n::new(lang)));
         cx.on_action(|_: &Quit, cx| {
@@ -276,13 +287,13 @@ fn main() -> Result<()> {
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         cx.on_action(|_: &RestartMoe, cx| restart(cx));
         cx.on_action(|_: &OpenLogs, _| {
-            let logs = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Library/Logs/Moe/moe.log");
-            let _ = std::process::Command::new("open").arg(logs).spawn();
+            let logs = moe_db::logs_dir().join("moe.log");
+            let _ = platform::open_path(logs.as_os_str());
         });
         cx.on_action(|_: &OpenPluginsDir, _| {
             let dir = moe_plugins::plugins_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::process::Command::new("open").arg(dir).spawn();
+            let _ = platform::open_path(dir.as_os_str());
         });
 
         open_main_window(cx);

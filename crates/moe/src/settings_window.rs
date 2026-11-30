@@ -299,7 +299,7 @@ impl Render for SettingsWindow {
                                     let text = if count > 1 {
                                         format!("{label} · {count}")
                                     } else if count == 1 {
-                                        let short = targets[0].rsplit('/').next().unwrap_or(&targets[0]);
+                                        let short = targets[0].rsplit(['/', '\\']).next().unwrap_or(&targets[0]);
                                         format!("{label}: {short}")
                                     } else {
                                         label
@@ -360,7 +360,7 @@ impl Render for SettingsWindow {
                 .flex_wrap()
                 .child(Button::new("open-plugins").small().outline().icon(Icon::empty().path(ph!("folder-simple"))).label(open_t.clone()).on_click(move |_, _, _| {
                     let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("open").arg(&dir).spawn();
+                    let _ = crate::platform::open_path(dir.as_os_str());
                 }))
                 .child(
                     h_flex()

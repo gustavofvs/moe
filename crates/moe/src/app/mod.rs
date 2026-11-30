@@ -109,8 +109,8 @@ pub struct Moe {
     pub ask_focus: FocusHandle,
     /// Session whose new question card takes focus on the next render, if the composer is empty.
     pub ask_autofocus: Option<u64>,
-    /// `caffeinate` keeping the Mac awake while sessions run.
-    pub keep_awake: Option<std::process::Child>,
+    /// Keeps the computer awake while sessions run (`caffeinate` on macOS, execution state on Windows).
+    pub keep_awake: Option<crate::platform::KeepAwake>,
     pub show_archived: bool,
     /// git changes per folder: (added, removed, files).
     pub git_changes: HashMap<PathBuf, (u64, u64, usize)>,
@@ -240,7 +240,7 @@ impl Moe {
         let side_placeholder = i18n.t("side-placeholder");
         let ask_placeholder = i18n.t("ask-other-placeholder");
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, &s.plugin_approved, lang.code());
-        let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
+        let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(moe_db::home_dir);
         let mut me = Moe {
             i18n,
             sessions: vec![],

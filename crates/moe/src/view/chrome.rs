@@ -11,15 +11,10 @@ use crate::ph;
 use crate::theme::{Pal, z};
 use super::*;
 
-/// Cached list of installed external editors (avoids 4 `stat()` syscalls per render frame).
+/// Cached list of installed external editors (avoids per-frame filesystem lookups).
 fn installed_editors() -> &'static [&'static str] {
     static EDITORS: OnceLock<Vec<&'static str>> = OnceLock::new();
-    EDITORS.get_or_init(|| {
-        ["Zed", "Visual Studio Code", "Cursor", "Xcode"]
-            .into_iter()
-            .filter(|a| std::path::Path::new(&format!("/Applications/{a}.app")).exists())
-            .collect()
-    })
+    EDITORS.get_or_init(crate::platform::installed_editors)
 }
 
 /// Claude Desktop-sized ghost icon button (32px control, 20px md icon).
@@ -205,11 +200,15 @@ impl Moe {
                 .collect()
         };
         let cur_sid = self.current;
-        TitleBar::new().h(z(BAR_H)).pl(z(82.)).bg(p.chrome).border_b_1().border_color(p.line).child(
+        #[cfg(target_os = "macos")]
+        let left_pad = 82.;
+        #[cfg(not(target_os = "macos"))]
+        let left_pad = 12.;
+        TitleBar::new().h(z(BAR_H)).pl(z(left_pad)).bg(p.chrome).border_b_1().border_color(p.line).child(
             h_flex().size_full()
                 .child(
                     h_flex().flex_none().h_full().gap(z(2.)).pr(z(8.))
-                        .when(open, |d| d.w(z(SIDEBAR_W - 82.)).border_r_1().border_color(p.line))
+                        .when(open, |d| d.w(z(SIDEBAR_W - left_pad)).border_r_1().border_color(p.line))
                         .child(tool("toggle-sidebar", ph!("sidebar-simple"), open, true, format!("{} (⌃⌘S)", i.t("sidebar"))).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
                         .child(tool("tb-back", ph!("caret-left"), false, back, format!("{} (⌘[)", i.t("m-back"))).when(back, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(true, cx)))))
                         .child(tool("tb-fwd", ph!("caret-right"), false, fwd, format!("{} (⌘])", i.t("m-forward"))).when(fwd, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(false, cx))))),

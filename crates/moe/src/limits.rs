@@ -171,18 +171,16 @@ pub fn now_secs() -> i64 {
 }
 
 fn read_claude_oauth() -> Option<(String, Option<String>)> {
-    // 1. macOS Keychain entry written by Claude Code CLI.
+    #[cfg(target_os = "macos")]
     let raw = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .or_else(|| {
-            // 2. Fallback: ~/.claude/.credentials.json
-            let home = std::env::var_os("HOME")?;
-            std::fs::read_to_string(std::path::PathBuf::from(home).join(".claude/.credentials.json")).ok()
-        })?;
+        .or_else(|| std::fs::read_to_string(moe_db::home_dir().join(".claude/.credentials.json")).ok())?;
+    #[cfg(not(target_os = "macos"))]
+    let raw = std::fs::read_to_string(moe_db::home_dir().join(".claude/.credentials.json")).ok()?;
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
     let oauth = &v["claudeAiOauth"];
     let token = oauth["accessToken"].as_str()?.trim();
@@ -204,13 +202,17 @@ fn read_claude_oauth() -> Option<(String, Option<String>)> {
 /// Passes the bearer token via curl stdin (`--config -`) so it never appears in process args.
 pub fn fetch_claude_limits() -> Option<PlanLimits> {
     let (token, sub) = read_claude_oauth()?;
-    let mut child = Command::new("/usr/bin/curl")
-        .args(["--silent", "--show-error", "--fail", "--max-time", "8", "--config", "-", "https://api.anthropic.com/api/oauth/usage"])
+    #[cfg(unix)]
+    let curl = "/usr/bin/curl";
+    #[cfg(windows)]
+    let curl = "curl.exe";
+    let mut cmd = Command::new(curl);
+    cmd.args(["--silent", "--show-error", "--fail", "--max-time", "8", "--config", "-", "https://api.anthropic.com/api/oauth/usage"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::configure_background_command(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "header = \"Authorization: Bearer {token}\"");
         let _ = writeln!(stdin, "header = \"anthropic-beta: oauth-2025-04-20\"");

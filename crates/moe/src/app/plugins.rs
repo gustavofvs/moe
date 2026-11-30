@@ -86,7 +86,7 @@ impl Moe {
                 }
                 moe_plugins::Command::Copy(t) => cx.write_to_clipboard(ClipboardItem::new_string(t)),
                 moe_plugins::Command::Open(p) => {
-                    if let Err(e) = std::process::Command::new("open").arg(&p).spawn() {
+                    if let Err(e) = crate::platform::open_path(std::ffi::OsStr::new(&p)) {
                         tracing::warn!(path = %p, error = %e, "open failed");
                     }
                 }

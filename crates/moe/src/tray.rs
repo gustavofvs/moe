@@ -2,11 +2,18 @@
 //! dot, menu) and `orphan_holders` are pure and tested; `native` draws an `NSStatusItem`.
 //! gpui has no status-item API, so the `AppKit` side is objc2, created and used on the main thread.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::path::Path;
 
+use gpui::{Global, WeakEntity};
 use moe_i18n::{I18n, Lang};
 
 use crate::app::Moe;
+
+/// The running Moe view (a new one per window): set by main.rs whenever it opens the window.
+pub struct CurrentMoe(pub WeakEntity<Moe>);
+impl Global for CurrentMoe {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionRow {
@@ -160,7 +167,7 @@ impl Moe {
 }
 
 #[cfg(target_os = "macos")]
-pub use native::{CurrentMoe, install};
+pub use native::install;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -168,7 +175,7 @@ mod native {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use gpui::{App, AsyncApp, Global, WeakEntity};
+    use gpui::{App, AsyncApp};
     use moe_i18n::{I18n, Lang};
     use objc2::AnyThread as _;
     use objc2::rc::Retained;
@@ -177,12 +184,8 @@ mod native {
     use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
     use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 
-    use super::{Act, Entry, Model, Snapshot, act_at, orphan_holders, sock_keys};
+    use super::{Act, CurrentMoe, Entry, Model, Snapshot, act_at, orphan_holders, sock_keys};
     use crate::app::Moe;
-
-    /// The running Moe view (a new one per window): set by main.rs whenever it opens the window.
-    pub struct CurrentMoe(pub WeakEntity<Moe>);
-    impl Global for CurrentMoe {}
 
     /// Menu clicks (item tags), drained by the poll loop on the main thread.
     static CLICKS: Mutex<Vec<isize>> = Mutex::new(Vec::new());

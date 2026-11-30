@@ -80,7 +80,7 @@ fn link_sibling_deps(project: &Path, worktree: &Path) {
             let raw = token.strip_prefix("file:").unwrap_or(token);
             if let Some(rest) = raw.strip_prefix(&needle)
                 && !rest.starts_with("../")
-                && let Some(sib) = rest.split('/').next()
+                && let Some(sib) = rest.split(['/', '\\']).next()
                 && !sib.is_empty()
                 && sib != "."
                 && sib != ".."
@@ -95,7 +95,7 @@ fn link_sibling_deps(project: &Path, worktree: &Path) {
         let src = proj_parent.join(&sib);
         let dst = wt_parent.join(&sib);
         if src.is_dir() && !dst.exists() && dst.symlink_metadata().is_err() {
-            match std::os::unix::fs::symlink(&src, &dst) {
+            match crate::platform::link_dir(&src, &dst) {
                 Ok(()) => tracing::info!(sibling = %sib, src = %src.display(), dst = %dst.display(), "linked sibling dependency for worker worktree"),
                 Err(e) => tracing::warn!(sibling = %sib, error = %e, "could not symlink sibling dependency"),
             }
@@ -131,39 +131,18 @@ pub fn worktree_scripts(dir: &Path) -> Option<WorktreeScripts> {
     }
 }
 
-/// `/bin/sh -c <script>` in the worktree, with the MOE_* variables.
+/// Shell command in the worktree, with the `MOE_*` variables.
 fn script_command(script: &str, project: &Path, dir: &Path, branch: &str, card: i64) -> std::process::Command {
-    let mut c = std::process::Command::new("/bin/sh");
-    c.arg("-c").arg(script).current_dir(dir).env("MOE_PROJECT", project).env("MOE_WORKTREE", dir).env("MOE_BRANCH", branch).env("MOE_CARD", card.to_string());
+    let mut c = crate::platform::shell_command(script, false);
+    c.current_dir(dir).env("MOE_PROJECT", project).env("MOE_WORKTREE", dir).env("MOE_BRANCH", branch).env("MOE_CARD", card.to_string());
     c
 }
 
 /// Spawns `command` in its own process group, drains stdout/stderr, and kills the whole group at
 /// `timeout` (grandchildren such as cargo or cp would otherwise keep the pipes open forever).
 /// Err says why it did not finish; Ok is (exit status, stdout, stderr). Blocking.
-pub(super) fn run_process(mut command: std::process::Command, label: &str, timeout: std::time::Duration) -> Result<(std::process::ExitStatus, String, String), String> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    let mut child = command.process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{label} did not start: {e}"))?;
-    // Drained on threads so a chatty script can't fill the pipe and stall.
-    let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || r.map(|mut r| { let mut b = String::new(); let _ = r.read_to_string(&mut b); b }).unwrap_or_default());
-    let (out, err) = (drain(child.stdout.take().map(|r| Box::new(r) as _)), drain(child.stderr.take().map(|r| Box::new(r) as _)));
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Ok(s),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("{label} timed out after {}s", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(e) => break Err(format!("{label}: {e}")),
-        }
-    };
-    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    status.map(|s| (s, out, err))
+pub(super) fn run_process(command: std::process::Command, label: &str, timeout: std::time::Duration) -> Result<(std::process::ExitStatus, String, String), String> {
+    crate::platform::run_in_process_group(command, label, timeout)
 }
 
 /// Runs one script and logs its output; Err says why it failed (non-zero exit, timeout). Blocking.
@@ -212,8 +191,16 @@ mod tests {
     #[test]
     fn script_command_runs_in_the_worktree_with_moe_env() {
         let c = script_command("echo hi", Path::new("/p"), Path::new("/w"), "moe/card-3", 3);
-        assert_eq!(c.get_program(), "/bin/sh");
-        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-c", "echo hi"]);
+        #[cfg(unix)]
+        {
+            assert_eq!(c.get_program(), "/bin/sh");
+            assert_eq!(c.get_args().collect::<Vec<_>>(), ["-c", "echo hi"]);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(c.get_program(), "cmd.exe");
+            assert_eq!(c.get_args().collect::<Vec<_>>(), ["/C", "echo hi"]);
+        }
         assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
         let env: std::collections::HashMap<_, _> = c.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_string_lossy().into_owned())).collect();
         assert_eq!((env["MOE_PROJECT"].as_str(), env["MOE_WORKTREE"].as_str(), env["MOE_BRANCH"].as_str(), env["MOE_CARD"].as_str()), ("/p", "/w", "moe/card-3", "3"));
@@ -224,7 +211,11 @@ mod tests {
         let d = std::env::temp_dir().join(format!("moe-wt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".moe")).unwrap();
-        std::fs::write(d.join(".moe/worktree.toml"), "setup = 'echo \"$MOE_CARD $MOE_BRANCH\" > setup.marker'\narchive = 'touch archive.marker'").unwrap();
+        #[cfg(unix)]
+        let ok_toml = "setup = 'echo \"$MOE_CARD $MOE_BRANCH\" > setup.marker'\narchive = 'touch archive.marker'";
+        #[cfg(windows)]
+        let ok_toml = "setup = 'echo %MOE_CARD% %MOE_BRANCH%> setup.marker'\narchive = 'type nul > archive.marker'";
+        std::fs::write(d.join(".moe/worktree.toml"), ok_toml).unwrap();
         assert_eq!(setup_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7, true), None);
         assert_eq!(std::fs::read_to_string(d.join("setup.marker")).unwrap().trim(), "7 moe/card-7");
         std::fs::remove_file(d.join("setup.marker")).unwrap();
@@ -232,9 +223,17 @@ mod tests {
         assert!(!d.join("setup.marker").exists(), "a reused worktree does not run setup again");
         archive_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7);
         assert!(d.join("archive.marker").exists());
-        std::fs::write(d.join(".moe/worktree.toml"), "setup = 'echo boom >&2; exit 3'").unwrap();
+        #[cfg(unix)]
+        let fail_toml = "setup = 'echo boom >&2; exit 3'";
+        #[cfg(windows)]
+        let fail_toml = "setup = 'echo boom 1>&2 & exit /b 3'";
+        std::fs::write(d.join(".moe/worktree.toml"), fail_toml).unwrap();
         assert!(setup_worktree(Path::new("/x"), &d, "b", 1, true).unwrap().contains("boom"));
-        std::fs::write(d.join(".moe/worktree.toml"), "setup = 'sleep 5'\ntimeout = 1").unwrap();
+        #[cfg(unix)]
+        let slow_toml = "setup = 'sleep 5'\ntimeout = 1";
+        #[cfg(windows)]
+        let slow_toml = "setup = 'ping -n 6 127.0.0.1 >NUL'\ntimeout = 1";
+        std::fs::write(d.join(".moe/worktree.toml"), slow_toml).unwrap();
         let t = std::time::Instant::now();
         assert!(setup_worktree(Path::new("/x"), &d, "b", 1, true).unwrap().contains("timed out"));
         assert!(t.elapsed().as_secs() < 3, "the grandchild sleep must die with the script");
@@ -276,8 +275,8 @@ mod tests {
 
         link_sibling_deps(&proj, &wt);
 
-        assert_eq!(std::fs::read_link(wt.parent().unwrap().join("lib.core")).unwrap(), sib1);
-        assert_eq!(std::fs::read_link(wt.parent().unwrap().join("shared-ui")).unwrap(), sib2);
+        assert_eq!(std::fs::canonicalize(wt.parent().unwrap().join("lib.core")).unwrap(), std::fs::canonicalize(&sib1).unwrap());
+        assert_eq!(std::fs::canonicalize(wt.parent().unwrap().join("shared-ui")).unwrap(), std::fs::canonicalize(&sib2).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -109,8 +109,11 @@ pub fn idle_compaction_enabled() -> bool {
     if env_off("DISABLE_COMPACT") || env_off("DISABLE_AUTO_COMPACT") {
         return false;
     }
-    let Some(home) = std::env::var_os("HOME") else { return true };
-    let Ok(text) = std::fs::read_to_string(std::path::Path::new(&home).join(".claude/settings.json")) else {
+    let home = moe_db::home_dir();
+    if home.as_os_str().is_empty() {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(home.join(".claude/settings.json")) else {
         return true;
     };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return true };
@@ -193,7 +196,10 @@ pub fn parse_codex_models_cache(v: &Value) -> Vec<ModelOpt> {
 
 /// Reads Codex's local model cache (`~/.codex/models_cache.json`), if present.
 pub fn codex_cached_models() -> Vec<ModelOpt> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return vec![] };
+    let home = moe_db::home_dir();
+    if home.as_os_str().is_empty() {
+        return vec![];
+    }
     let Ok(bytes) = std::fs::read(home.join(".codex/models_cache.json")) else { return vec![] };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return vec![] };
     parse_codex_models_cache(&v)

@@ -4,6 +4,8 @@
 //! `UNUserNotificationCenter` and the Dock tile. Polled like the tray, so no hook at each place a
 //! turn ends or a card moves.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use moe_core::Item;

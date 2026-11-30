@@ -5,6 +5,8 @@
 # reusing every compiled dependency (ADR 0008, ADR 0013).
 set -eu
 
+[ "$(uname -s)" = "Darwin" ] || exit 0
+[ -x /bin/cp ] || exit 0
 [ -n "${MOE_PROJECT:-}" ] || exit 0
 [ -f "Cargo.toml" ] || exit 0
 [ -d "$MOE_PROJECT/target" ] || exit 0

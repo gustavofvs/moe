@@ -85,7 +85,7 @@ pub struct Rules {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    moe_db::home_dir()
 }
 
 impl Rules {
@@ -273,8 +273,18 @@ mod tests {
     #[test]
     fn lists_global_then_per_project() {
         let f = rule_files(Path::new("/h"), &[PathBuf::from("/w/app"), PathBuf::from("/w/lib")]);
-        let paths: Vec<_> = f.iter().map(|f| f.path.to_str().unwrap()).collect();
-        assert_eq!(paths, ["/h/.claude/CLAUDE.md", "/h/.codex/AGENTS.md", "/w/app/CLAUDE.md", "/w/app/AGENTS.md", "/w/lib/CLAUDE.md", "/w/lib/AGENTS.md"]);
+        let paths: Vec<_> = f.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/h").join(".claude/CLAUDE.md"),
+                Path::new("/h").join(".codex/AGENTS.md"),
+                Path::new("/w/app").join("CLAUDE.md"),
+                Path::new("/w/app").join("AGENTS.md"),
+                Path::new("/w/lib").join("CLAUDE.md"),
+                Path::new("/w/lib").join("AGENTS.md"),
+            ]
+        );
         assert_eq!((f[0].scope.clone(), f[2].scope.clone()), (None, Some("app".into())));
     }
 
