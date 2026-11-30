@@ -50,6 +50,7 @@ pub struct Panels {
     pub web: Option<Rc<moe_web::Web>>,
     pub web_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub web_url: gpui::Entity<InputState>,
+    pub web_picking: bool,
     /// Main session → its side conversation.
     pub side: HashMap<u64, u64>,
     pub side_input: gpui::Entity<TextareaState>,
@@ -98,6 +99,7 @@ impl Panels {
             web: None,
             web_bounds: Rc::new(Cell::new(Bounds::default())),
             web_url: cx.new(|cx| InputState::new(window, cx).placeholder("localhost:3000")),
+            web_picking: false,
             side: HashMap::new(),
             side_input: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder(placeholder)),
             changes: None,

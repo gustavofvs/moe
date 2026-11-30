@@ -617,3 +617,7 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+web-pick = Selecionar elemento para o composer
+web-pick-stop = Cancelar seletor de elemento
+web-picked = Elemento adicionado ao composer
