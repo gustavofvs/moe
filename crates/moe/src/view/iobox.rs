@@ -282,6 +282,54 @@ pub(super) fn open_tool_dialog(window: &mut Window, cx: &mut App, title: String,
     });
 }
 
+/// Modal dialog showing text/code/diff with Copy and optional action button (e.g. Symbol Map or Diff).
+pub(crate) fn open_preview_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: String,
+    text: String,
+    lang: &'static str,
+    copy_label: String,
+    action: Option<(String, std::sync::Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>)>,
+) {
+    open_dialog(window, cx, title, 860., move |_, cx| {
+        let p = Pal::of(cx);
+        let t_copy = text.clone();
+        let copy_lbl = copy_label.clone();
+        let act = action.clone();
+        v_flex()
+            .gap(z(10.))
+            .child(scroll_box("preview-dlg-scroll".into(), 480., code(ElementId::Name("preview-dlg-code".into()), &text, lang)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(z(8.))
+                    .child(
+                        Button::new("preview-dlg-copy")
+                            .outline()
+                            .small()
+                            .icon(Icon::empty().path(ph!("copy-simple")))
+                            .label(copy_lbl)
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(t_copy.clone()))),
+                    )
+                    .when_some(act, |d, (label, f)| {
+                        d.child(
+                            Button::new("preview-dlg-act")
+                                .small()
+                                .label(label)
+                                .on_click(move |_, window, cx| {
+                                    f(window, cx);
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                    })
+                    .child(div().text_color(p.subtle)),
+            )
+            .into_any_element()
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

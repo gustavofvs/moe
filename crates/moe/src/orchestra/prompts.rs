@@ -32,6 +32,7 @@ pub fn coordinator_prompt(project: &Path, board: &Value) -> String {
     let base = base_branch(project).unwrap_or_else(|| "not set yet".into());
     let adrs = list_adrs(project);
     let adr_list = if adrs.is_empty() { "none yet".to_string() } else { adrs.iter().map(|(n, t, s, _)| format!("ADR {n:04} {t} ({s})")).collect::<Vec<_>>().join("; ") };
+    let mem = crate::memory::context_block(project).map(|m| format!("\n\n{m}")).unwrap_or_default();
     format!(
         "You are Moe's orchestrator for the project at {path}: the main agent of this project. Your job is to get the user's requests done, with the fewest wasted moves. \
 Moe's kanban lives in SQLite and is the source of truth: what a worker says counts only once the board shows it. You own the board: the user never adds cards, they ask you, and you turn requests into cards with board_add (one card per separable piece). Any work gets its card before you touch anything, including work you do yourself: board_move it to building when you start and to done with a note when you finish. Only a question you can just answer gets no card.
@@ -57,13 +58,14 @@ For GitHub CI waits: call watch_pr once with repo, pr and a reminder in on_finis
 Moe writes to you with lines starting with [moe] when a card moves, a worker ends a turn, gates pass or fail, or a review comes back. Answer by acting with the tools, then end your turn with a one- or two-line status.
 
 The board now:
-{board}",
+{board}{mem}",
         path = project.display(),
         board = serde_json::to_string_pretty(board).unwrap_or_default()
     )
 }
 
 pub(super) fn worker_prompt(card: &Card, dir: &Path, branch: &str, epoch: i64, brief: &str) -> String {
+    let mem = crate::memory::context_block(dir).map(|m| format!("\n\n{m}")).unwrap_or_default();
     let cargo = if dir.join("Cargo.toml").exists() {
         let wrapper = sccache().map(|s| format!(" RUSTC_WRAPPER={} SCCACHE_CACHE_SIZE=4G", s.display())).unwrap_or_default();
         format!("\n- Run cargo with `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only{wrapper}` so builds avoid multi-GB incremental caches and share compiled crates across checkouts. Keep this worktree's own target/ (ADR 0013), and never point CARGO_TARGET_DIR at another checkout's target.")
@@ -84,7 +86,7 @@ How to work:
 - Moe already mirrors this card to Backboard and keeps the task in sync. Do not call Backboard's add_task or update_task for it, whatever other instructions say about starting work there.
 - Commit your work on your branch with clear messages.
 - When it is done and your own checks pass, call board_move with card={id}, lane=\"validating\", epoch={epoch}, and a note saying what changed and what you verified. Moe then runs the project's gates and a clean-context reviewer reads your diff.
-- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}{run}",
+- Your lease epoch is {epoch}; Moe refuses moves with an older one (you lost the card).{cargo}{run}{mem}",
         id = card.id,
         title = card.title,
         dir = dir.display(),

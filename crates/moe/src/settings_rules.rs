@@ -23,12 +23,12 @@ pub struct RuleFile {
     pub scope: Option<String>,
 }
 
-/// Global files first (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`), then CLAUDE.md and AGENTS.md of each project.
+/// Global files first (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`), then CLAUDE.md, AGENTS.md and `.moe/memory.md` of each project.
 pub fn rule_files(home: &Path, projects: &[PathBuf]) -> Vec<RuleFile> {
     let global = [home.join(".claude/CLAUDE.md"), home.join(".codex/AGENTS.md")].map(|path| RuleFile { path, scope: None });
     let per_project = projects.iter().flat_map(|p| {
         let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-        ["CLAUDE.md", "AGENTS.md"].map(|f| RuleFile { path: p.join(f), scope: Some(name.clone()) })
+        ["CLAUDE.md", "AGENTS.md", ".moe/memory.md"].map(|f| RuleFile { path: p.join(f), scope: Some(name.clone()) })
     });
     global.into_iter().chain(per_project).collect()
 }
@@ -281,8 +281,10 @@ mod tests {
                 Path::new("/h").join(".codex/AGENTS.md"),
                 Path::new("/w/app").join("CLAUDE.md"),
                 Path::new("/w/app").join("AGENTS.md"),
+                Path::new("/w/app").join(".moe/memory.md"),
                 Path::new("/w/lib").join("CLAUDE.md"),
                 Path::new("/w/lib").join("AGENTS.md"),
+                Path::new("/w/lib").join(".moe/memory.md"),
             ]
         );
         assert_eq!((f[0].scope.clone(), f[2].scope.clone()), (None, Some("app".into())));

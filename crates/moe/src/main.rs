@@ -10,6 +10,7 @@ mod app;
 mod assets;
 mod board_view;
 mod limits;
+mod memory;
 mod mention;
 mod moe_cards;
 mod notify;

@@ -128,11 +128,29 @@ impl Moe {
             self.queue_message(id, text, images, defer, cx);
             return;
         }
-        // Moe's own command: a fresh conversation (the agent is stopped; nothing is sent).
+        // Moe's own commands (not sent to the agent).
         if text == "/clear" {
             if let Some(id) = self.current {
                 self.clear_session(id, cx);
             }
+            return;
+        }
+        if text == "/remember" || text.starts_with("/remember ") {
+            let dir = self.mention_dir();
+            let rule = text.strip_prefix("/remember").unwrap_or_default().trim();
+            if rule.is_empty() {
+                self.notify_simple("remember", self.i18n.t("mem-usage"), None, moe_plugins::wit_ui::Color::Amber, cx);
+            } else {
+                match crate::memory::append_rule(&dir, rule) {
+                    Ok(true) => self.notify_simple("remember", self.i18n.t("mem-saved"), Some(rule.to_string()), moe_plugins::wit_ui::Color::Green, cx),
+                    Ok(false) => self.notify_simple("remember", self.i18n.t("mem-exists"), Some(rule.to_string()), moe_plugins::wit_ui::Color::Muted, cx),
+                    Err(e) => self.notify_simple("remember", e.to_string(), None, moe_plugins::wit_ui::Color::Red, cx),
+                }
+            }
+            return;
+        }
+        if text == "/map" {
+            self.open_symbol_map(window, cx);
             return;
         }
         let images = std::mem::take(&mut self.attachments);
@@ -142,6 +160,77 @@ impl Moe {
         };
         self.jump_to_latest(cx);
         self.send_user(sid, text, images, cx);
+    }
+
+    pub(crate) fn notify_simple(&mut self, id: &str, title: String, body: Option<String>, color: moe_plugins::wit_ui::Color, cx: &mut Context<Self>) {
+        self.notify(
+            id,
+            moe_plugins::wit_ui::Notification {
+                title,
+                body,
+                color,
+                progress: moe_plugins::wit_ui::Progress::None,
+                sticky: false,
+                buttons: vec![],
+            },
+        );
+        cx.notify();
+    }
+
+    /// Generates and displays the lightweight symbol map of the active folder.
+    pub fn open_symbol_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.mention_dir();
+        let wh = window.window_handle();
+        let entity = cx.entity();
+        let (title, copy_lbl, insert_lbl, empty_msg) = (
+            self.i18n.t("map-title"),
+            self.i18n.t("set-copy-cmd"),
+            self.i18n.t("map-insert"),
+            self.i18n.t("map-empty"),
+        );
+        cx.spawn(async move |this, cx| {
+            let map = cx
+                .background_executor()
+                .spawn(async move {
+                    let files = crate::mention::list(&dir);
+                    moe_core::repomap::build_map(&dir, &files, 8_000)
+                })
+                .await;
+            if map.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    this.notify_simple("map-empty", empty_msg, None, moe_plugins::wit_ui::Color::Muted, cx);
+                });
+                return;
+            }
+            let _ = wh.update(cx, |_, window, cx| {
+                let inserted = format!("[Symbol Map]\n{map}");
+                let e = entity.clone();
+                crate::view::open_preview_dialog(
+                    window,
+                    cx,
+                    title,
+                    map,
+                    "",
+                    copy_lbl,
+                    Some((
+                        insert_lbl,
+                        std::sync::Arc::new(move |window, cx| {
+                            let val = inserted.clone();
+                            e.update(cx, |this, cx| {
+                                this.composer.update(cx, |st, cx| {
+                                    let cur = st.value().to_string();
+                                    let next = if cur.trim().is_empty() { val.clone() } else { format!("{cur}\n\n{val}") };
+                                    st.set_value(next, window, cx);
+                                    st.focus(window, cx);
+                                });
+                                cx.notify();
+                            });
+                        }),
+                    )),
+                );
+            });
+        })
+        .detach();
     }
 
     /// A message from the user (or another session): resets the orchestrator's round count
@@ -162,9 +251,11 @@ impl Moe {
 
 ---
 {text}", fork_preamble(s)) } else { text.clone() };
-        let sent = match s.preamble.take() {
-            Some(pre) => format!("{pre}\n\n---\n\n{sent}"),
-            None => sent,
+        let mem = (s.role == "chat" && s.t.items.is_empty() && s.preamble.is_none()).then(|| crate::memory::context_block(&s.cwd)).flatten();
+        let sent = match (s.preamble.take(), mem) {
+            (Some(pre), _) => format!("{pre}\n\n---\n\n{sent}"),
+            (None, Some(m)) => format!("{m}\n\n---\n\n{sent}"),
+            (None, None) => sent,
         };
         if !sent.is_empty() {
             blocks.insert(0, json!({"type": "text", "text": sent}));

@@ -617,3 +617,12 @@ changes-comment-mode = Comment mode
 changes-committed = Committed.
 changes-pushed = Pushed.
 changes-pr-opened = Opened PR/MR in browser.
+
+cmd-remember = Save a permanent project rule to .moe/memory.md
+cmd-map = Show the project symbol map
+mem-usage = Usage: /remember <rule>
+mem-saved = Saved to .moe/memory.md
+mem-exists = Rule is already in .moe/memory.md
+map-title = Project symbol map
+map-insert = Insert into composer
+map-empty = No symbols found in this folder

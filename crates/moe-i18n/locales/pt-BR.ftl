@@ -617,3 +617,12 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+cmd-remember = Salvar regra permanente do projeto em .moe/memory.md
+cmd-map = Mostrar o mapa de símbolos do projeto
+mem-usage = Uso: /remember <regra>
+mem-saved = Salvo em .moe/memory.md
+mem-exists = Essa regra já existe em .moe/memory.md
+map-title = Mapa de símbolos do projeto
+map-insert = Inserir no composer
+map-empty = Nenhum símbolo encontrado nesta pasta
