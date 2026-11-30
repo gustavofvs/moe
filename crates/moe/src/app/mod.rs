@@ -1,0 +1,369 @@
+//! Moe's state and behaviour: sessions, sending prompts, folding agent events, the
+//! orchestrator's follow-ups, Backboard sync and the sessions MCP.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt as _;
+use gpui::{AppContext as _, Context, Entity, FocusHandle, ListState, Subscription, Window, actions};
+use gpui_component::input::{InputEvent, TextareaState};
+use gpui_component::WindowExt as _;
+use moe_acp::AgentKind;
+use moe_core::{Img, Level};
+use moe_i18n::{I18n, Lang};
+
+use crate::session::Session;
+use crate::settings::Settings;
+
+mod cache;
+mod connect;
+mod mcp;
+mod plugins;
+mod projects;
+mod queue;
+mod send;
+mod sessions;
+mod settings;
+
+use send::auto_answer;
+
+pub use plugins::*;
+pub use projects::*;
+pub use sessions::*;
+
+actions!(moe, [NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, Quit, Hide, HideOthers, ShowAll, FocusComposer, GoBack, GoForward, RenameSession, ForkSession, ArchiveSession, DeleteSession, Minimize, Zoom, OpenLogs, OpenPluginsDir, OpenBoard, RestartMoe, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, AskUp, AskDown, AskEnter, AskSubmit, ClearSelection]);
+
+/// Picks option N (0-based) of the question card on screen; N = option count is "Other".
+#[derive(Clone, gpui::Action, PartialEq, Eq)]
+#[action(namespace = moe, no_json)]
+pub struct AskPick(pub usize);
+
+/// How much of the work the chat shows (Claude's "transcript view").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptView {
+    Normal,
+    /// Thinking stays open.
+    Thinking,
+    /// Thinking and every step group stay open.
+    Verbose,
+}
+
+/// A git worktree of a project: its folder and branch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+pub struct Moe {
+    pub i18n: I18n,
+    pub sessions: Vec<Session>,
+    pub current: Option<u64>,
+    next_id: u64,
+    pub composer: Entity<TextareaState>,
+    pub attachments: Vec<Img>,
+    pub agent: AgentKind,
+    pub cwd: PathBuf,
+    pub level: Level,
+    pub sidebar_open: bool,
+    pub sidebar_anim: u64,
+    /// Project folders, like Claude Desktop's projects; sessions group under them by cwd.
+    pub projects: Vec<PathBuf>,
+    pub collapsed: HashSet<PathBuf>,
+    /// Worktrees found per project (`git worktree list`), main checkout excluded.
+    pub worktrees: HashMap<PathBuf, Vec<Worktree>>,
+    /// Projects whose discovered worktrees are expanded.
+    pub show_worktrees: HashSet<PathBuf>,
+    pub inspector_open: bool,
+    pub inspector_anim: u64,
+    /// Show thinking expanded (Claude's "thinking" transcript view), not just while streaming.
+    pub thinking_expanded: bool,
+    /// Claude's --thinking-display: summarized, highlights or omitted.
+    pub thinking_display: String,
+    /// Permission mode for the next new session.
+    pub new_perm_mode: String,
+    /// Model/effort picked before the next session exists.
+    pub new_model: Option<String>,
+    pub new_effort: Option<String>,
+    /// Startup screen until plugins are ready.
+    pub booting: bool,
+    pub boot_started: Instant,
+    /// Back/forward through visited sessions.
+    nav: Vec<u64>,
+    nav_pos: usize,
+    pub view_mode: TranscriptView,
+    /// Session whose title is being edited, and its input.
+    pub renaming: Option<u64>,
+    pub rename_input: Entity<gpui_component::input::InputState>,
+    /// `AskUserQuestion`'s "Other" field (one question card waits at a time); its text lives per question in the item.
+    pub ask_other: Entity<gpui_component::input::InputState>,
+    /// The question card's focus, for its keys (1-9, ↑/↓, Enter, ⌘Enter).
+    pub ask_focus: FocusHandle,
+    /// Session whose new question card takes focus on the next render, if the composer is empty.
+    pub ask_autofocus: Option<u64>,
+    /// `caffeinate` keeping the Mac awake while sessions run.
+    pub keep_awake: Option<std::process::Child>,
+    pub show_archived: bool,
+    /// git changes per folder: (added, removed, files).
+    pub git_changes: HashMap<PathBuf, (u64, u64, usize)>,
+    /// Virtualized transcript: one list row per item / tool run, plus a footer row.
+    pub list: ListState,
+    /// What the list was last reset for (session, thinking expanded, view mode).
+    pub list_key: Option<(u64, bool, TranscriptView)>,
+    /// The chat follows new output (mirrors the list's tail-follow). Scrolling up drops it (so a
+    /// running turn never pulls the user back down); reaching the bottom again, sending or
+    /// switching session brings it back.
+    pub follow: bool,
+    /// Expanded cards: (session id, item index).
+    pub open: HashSet<(u64, usize)>,
+    pub plugins: moe_plugins::Host,
+    pub plugin_overrides: BTreeMap<String, bool>,
+    plugin_approved: BTreeMap<String, Vec<String>>,
+    plugin_version: u64,
+    pub(crate) toasts: crate::toast::Toasts,
+    textures: HashMap<usize, Arc<gpui::Image>>,
+    segments_cache: HashMap<(u64, usize), (usize, Arc<Vec<moe_core::Segment>>)>,
+    composer_empty: bool,
+    notify_scheduled: bool,
+    pub selected_sessions: HashSet<u64>,
+    pub last_selected_session: Option<u64>,
+    ticking: bool,
+    pub focus: FocusHandle,
+    _subs: Vec<Subscription>,
+    /// The project whose kanban board fills the main area (orchestrator mode).
+    pub board: Option<PathBuf>,
+    pub board_version: u64,
+    /// Cached board cards by id (refreshed on startup and board changes) for `#<id>` hover previews.
+    pub cards_by_id: Arc<HashMap<i64, moe_db::Card>>,
+    /// Claude plan rate limits (5h session, 7d weekly) from `/api/oauth/usage` and `rate_limit_event`.
+    pub claude_limits: Option<crate::limits::PlanLimits>,
+    limits_fetched: Option<Instant>,
+    limits_in_flight: bool,
+    /// [moe] notes waiting for a busy coordinator, per coordinator session.
+    pub coord_queue: HashMap<u64, Vec<String>>,
+    /// A card is being merged (merges are serial).
+    pub integrating: bool,
+    /// The composer starts with "/": the command list is showing.
+    pub slash_open: bool,
+    /// The highlighted row of that list.
+    pub slash_sel: usize,
+    /// The composer placeholder now applied (the suggestion or the default hint).
+    pub placeholder: String,
+    /// Each session's tile layout (chat + panes), and the side column's last size.
+    pub layouts: HashMap<u64, crate::tiles::Layout>,
+    pub pane_flex: f32,
+    pub panels: crate::panels::Panels,
+    /// Each project's icon file (discovered like Orca, remote ones cached on disk).
+    pub project_icons: HashMap<PathBuf, Option<PathBuf>>,
+    /// The user's display names and icons for projects (Editar projeto).
+    pub project_names: BTreeMap<String, String>,
+    pub custom_icons: BTreeMap<String, String>,
+    /// Cached from `~/.claude/settings.json` (`idleCompaction` / `autoCompactEnabled`, defaults true).
+    pub idle_compaction_enabled: bool,
+}
+
+/// What a sessions-MCP call wants from the UI thread.
+pub struct McpCall {
+    pub req: moe_mcp::Request,
+    pub reply: moe_mcp::Reply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QueueAction {
+    Edit,
+    TakeBack,
+    SendNow,
+    Remove,
+}
+
+pub(super) fn load_cards_map() -> HashMap<i64, moe_db::Card> {
+    crate::store::with("cards cache", |db| db.cards(None))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c))
+        .collect()
+}
+
+impl Moe {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let s = Settings::load();
+        let lang = s.lang.as_deref().and_then(Lang::from_code).unwrap_or_else(Lang::detect);
+        let i18n = I18n::new(lang);
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(i18n.t("composer-placeholder")));
+        let subs = vec![
+            cx.subscribe_in(&composer, window, |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { shift: false, secondary } => this.submit_message(window, *secondary, cx),
+                // The "/" command list follows what is typed; avoid full-window repaints on every keystroke.
+                InputEvent::Change => {
+                    let val = input.read(cx).value();
+                    let empty = val.trim().is_empty();
+                    let slash = crate::slash::trigger(&val).is_some();
+                    let empty_changed = empty != this.composer_empty;
+                    this.composer_empty = empty;
+                    let slash_changed = slash || this.slash_open;
+                    if slash_changed {
+                        this.slash_open = slash;
+                        this.slash_sel = 0;
+                    }
+                    if empty_changed || slash_changed {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }),
+        ];
+        let side_placeholder = i18n.t("side-placeholder");
+        let ask_placeholder = i18n.t("ask-other-placeholder");
+        let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, &s.plugin_approved, lang.code());
+        let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default());
+        let mut me = Moe {
+            i18n,
+            sessions: vec![],
+            current: None,
+            next_id: 1,
+            composer,
+            attachments: vec![],
+            agent: s.agent.as_deref().and_then(AgentKind::from_code).unwrap_or(AgentKind::Claude),
+            cwd,
+            level: s.level.as_deref().and_then(|l| Level::ALL.into_iter().find(|x| x.code() == l)).unwrap_or_default(),
+            sidebar_open: s.sidebar.unwrap_or(true),
+            sidebar_anim: 0,
+            projects: s.projects.clone(),
+            collapsed: HashSet::new(),
+            worktrees: HashMap::new(),
+            show_worktrees: HashSet::new(),
+            inspector_open: s.inspector.unwrap_or(true),
+            inspector_anim: 0,
+            thinking_expanded: s.thinking.unwrap_or(false),
+            thinking_display: s.thinking_display.clone().unwrap_or_else(|| "summarized".into()),
+            new_model: None,
+            new_perm_mode: s.perm_mode.clone().unwrap_or_else(|| "default".into()),
+            new_effort: None,
+            booting: true,
+            boot_started: Instant::now(),
+            nav: vec![],
+            nav_pos: 0,
+            view_mode: TranscriptView::Normal,
+            renaming: None,
+            rename_input: cx.new(|cx| gpui_component::input::InputState::new(window, cx)),
+            ask_other: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(ask_placeholder)),
+            ask_focus: cx.focus_handle(),
+            ask_autofocus: None,
+            keep_awake: None,
+            show_archived: false,
+            git_changes: HashMap::new(),
+            list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(600.)),
+            list_key: None,
+            follow: true,
+            open: HashSet::new(),
+            plugins,
+            plugin_overrides: s.plugins.clone(),
+            plugin_approved: s.plugin_approved.clone(),
+            plugin_version: 0,
+            toasts: crate::toast::Toasts::default(),
+            textures: HashMap::new(),
+            segments_cache: HashMap::new(),
+            composer_empty: true,
+            notify_scheduled: false,
+            selected_sessions: HashSet::new(),
+            last_selected_session: None,
+            ticking: false,
+            focus: cx.focus_handle(),
+            _subs: subs,
+            board: None,
+            board_version: 0,
+            cards_by_id: Arc::new(load_cards_map()),
+            claude_limits: None,
+            limits_fetched: None,
+            limits_in_flight: false,
+            coord_queue: HashMap::new(),
+            integrating: false,
+            slash_open: false,
+            slash_sel: 0,
+            placeholder: String::new(),
+            layouts: HashMap::new(),
+            pane_flex: crate::store::with("pane flex", |db| db.setting("pane_flex")).flatten().and_then(|v| v.parse().ok()).unwrap_or(0.8),
+            panels: crate::panels::Panels::new(window, cx, side_placeholder),
+            project_icons: HashMap::new(),
+            project_names: s.names.clone(),
+            custom_icons: s.icons.clone(),
+            idle_compaction_enabled: crate::session::idle_compaction_enabled(),
+        };
+        me.add_project(me.cwd.clone(), cx);
+        // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
+        let mut n = me.next_id;
+        let saved = crate::store::load_all(|| {
+            n += 1;
+            n - 1
+        });
+        me.next_id = n;
+        // Already in the user's drag order, newest first among the rest.
+        me.sessions = saved;
+        // Agents that kept running under their holders while Moe was closed.
+        for id in me.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
+            me.reattach(id, cx);
+        }
+        let subs2 = cx.subscribe_in(&me.rename_input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.finish_rename(cx),
+            InputEvent::Blur => this.finish_rename(cx),
+            _ => {}
+        });
+        me._subs.push(subs2);
+        let subs3 = cx.subscribe_in(&me.ask_other, window, |this, input, ev: &InputEvent, window, cx| {
+            let Some((sid, idx)) = this.pending_ask() else { return };
+            match ev {
+                InputEvent::PressEnter { .. } => this.ask(sid, idx, window, cx, moe_core::Permission::next),
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.ask(sid, idx, window, cx, |p| {
+                        p.set_other(p.page, &text);
+                        false
+                    });
+                }
+                _ => {}
+            }
+        });
+        me._subs.push(subs3);
+        for p in me.projects.clone() {
+            me.discover_worktrees(p, cx);
+        }
+        me.start_mcp_listener(cx);
+        // Plugins run on their own thread: pick up what they asked for and repaint when they drew.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if this.update(cx, Moe::pump_plugins).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Side chat and browser address bar: Enter sends / loads.
+        let (side_in, web_in) = (me.panels.side_input.clone(), me.panels.web_url.clone());
+        me._subs.push(cx.subscribe_in(&side_in, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                this.side_send(window, cx);
+            }
+        }));
+        me._subs.push(cx.subscribe_in(&web_in, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.web_go(cx);
+            }
+        }));
+        // Orchestrator rails: renew active workers' leases, expire silent ones.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                if this.update(cx, Moe::leases_tick).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let composer = me.composer.clone();
+        cx.defer_in(window, move |_, window, cx| composer.update(cx, |s, cx| s.focus(window, cx)));
+        me
+    }
+}
