@@ -29,6 +29,8 @@ pub enum DbError {
     Fenced { card: i64, given: i64, current: i64 },
     #[error("{lane} is not a kanban lane")]
     BadLane { lane: String },
+    #[error("card #{card} cannot depend on #{depends_on}: {reason}")]
+    BadDep { card: i64, depends_on: i64, reason: &'static str },
 }
 
 pub type Result<T, E = DbError> = std::result::Result<T, E>;
@@ -153,6 +155,12 @@ CREATE TABLE IF NOT EXISTS card_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER NOT NULL, at INTEGER NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS card_events_card ON card_events(card_id);
+CREATE TABLE IF NOT EXISTS card_deps(
+  card_id INTEGER NOT NULL,
+  depends_on INTEGER NOT NULL,
+  PRIMARY KEY (card_id, depends_on)
+);
+CREATE INDEX IF NOT EXISTS card_deps_dep ON card_deps(depends_on);
 CREATE TABLE IF NOT EXISTS bench_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, suite_run TEXT NOT NULL, at INTEGER NOT NULL, task TEXT NOT NULL, agent TEXT NOT NULL,
   passed INTEGER NOT NULL, secs REAL NOT NULL, tokens INTEGER NOT NULL, cost REAL, turns INTEGER NOT NULL,
@@ -444,6 +452,68 @@ impl Db {
     pub fn wip(&self, project: &str) -> Result<i64> {
         Ok(i64::try_from(self.cards(Some(project))?.iter().filter(|c| c.in_wip()).count()).unwrap_or(i64::MAX))
     }
+
+    // ---- card dependencies (ADR 0019) ----------------------------------------
+
+    /// Direct dependencies of `card_id`, sorted ascending.
+    pub fn card_deps(&self, card_id: i64) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT depends_on FROM card_deps WHERE card_id = ?1 ORDER BY depends_on ASC")?;
+        let rows = st.query_map([card_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cards that directly depend on `card_id`, sorted ascending.
+    pub fn card_dependents(&self, card_id: i64) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT card_id FROM card_deps WHERE depends_on = ?1 ORDER BY card_id ASC")?;
+        let rows = st.query_map([card_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Dependencies of `card_id` whose lane is not `"done"`: `(dep_id, lane)`.
+    pub fn open_blockers(&self, card_id: i64) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.id, c.lane FROM card_deps d JOIN cards c ON c.id = d.depends_on
+             WHERE d.card_id = ?1 AND c.lane != 'done' ORDER BY c.id ASC",
+        )?;
+        let rows = st.query_map([card_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replaces the dependencies of `card_id`, rejecting self-dependencies and cycles.
+    pub fn set_card_deps(&mut self, card_id: i64, deps: &[i64]) -> Result<()> {
+        let mut unique: Vec<i64> = deps.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for &dep in &unique {
+            if dep == card_id {
+                return Err(DbError::BadDep { card: card_id, depends_on: dep, reason: "a card cannot depend on itself" });
+            }
+            if self.card(dep).is_err() {
+                return Err(DbError::NoCard(dep));
+            }
+            // BFS from `dep` through existing edges to ensure `card_id` is not reachable.
+            let mut visited = std::collections::HashSet::new();
+            let mut queue = std::collections::VecDeque::from([dep]);
+            while let Some(cur) = queue.pop_front() {
+                if !visited.insert(cur) {
+                    continue;
+                }
+                for next in self.card_deps(cur)? {
+                    if next == card_id {
+                        return Err(DbError::BadDep { card: card_id, depends_on: dep, reason: "would create a dependency cycle" });
+                    }
+                    queue.push_back(next);
+                }
+            }
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [card_id])?;
+        for &dep in &unique {
+            tx.execute("INSERT INTO card_deps(card_id, depends_on) VALUES(?1, ?2)", params![card_id, dep])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// One benchmark run of one task by one agent setup.
@@ -609,5 +679,22 @@ mod tests {
         c.title = "b".into();
         assert_eq!(db.upsert_external(&c).unwrap(), id);
         assert_eq!(db.card(id).unwrap().title, "b");
+    }
+
+    #[test]
+    fn card_dependencies_block_until_done_and_reject_cycles() {
+        let mut db = Db::memory().unwrap();
+        let a = db.add_card(&NewCard { project: "p".into(), title: "a".into(), ..Default::default() }).unwrap();
+        let b = db.add_card(&NewCard { project: "p".into(), title: "b".into(), ..Default::default() }).unwrap();
+        let c = db.add_card(&NewCard { project: "p".into(), title: "c".into(), ..Default::default() }).unwrap();
+        assert!(db.set_card_deps(a, &[a]).is_err(), "self-dependency rejected");
+        db.set_card_deps(b, &[a]).unwrap();
+        db.set_card_deps(c, &[b]).unwrap();
+        assert!(db.set_card_deps(a, &[c]).is_err(), "cycle a->c->b->a rejected");
+        assert_eq!(db.card_deps(b).unwrap(), vec![a]);
+        assert_eq!(db.card_dependents(a).unwrap(), vec![b]);
+        assert_eq!(db.open_blockers(b).unwrap(), vec![(a, "inbox".into())]);
+        db.move_card(a, "done", None, None).unwrap();
+        assert!(db.open_blockers(b).unwrap().is_empty(), "done dependency unblocks");
     }
 }

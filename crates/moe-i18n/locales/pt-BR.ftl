@@ -313,6 +313,7 @@ badge-review = Revisão
 badge-integrating = Integrando
 badge-failed = Voltou pra construção
 card-urgent = Urgente
+card-waits-for = Espera { $deps }
 card-attempt = tentativa { $n }
 card-move = Mover para
 card-click-open = Clique para abrir

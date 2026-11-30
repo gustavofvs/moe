@@ -742,6 +742,21 @@ impl Moe {
                     .child(i.t("card-urgent")),
             );
         }
+        let blockers = crate::store::with("open blockers", |db| db.open_blockers(id)).unwrap_or_default();
+        if !blockers.is_empty() && c.lane != "done" {
+            let refs = blockers.iter().map(|(bid, _)| format!("#{bid}")).collect::<Vec<_>>().join(", ");
+            top_meta = top_meta.child(
+                div()
+                    .px(z(6.))
+                    .py(z(1.))
+                    .rounded_full()
+                    .bg(p.amber.opacity(if p.dark { 0.16 } else { 0.12 }))
+                    .text_size(z(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.amber)
+                    .child(i.ta("card-waits-for", &[("deps", refs.into())])),
+            );
+        }
         top_meta = top_meta.child(div().flex_1());
         if c.attempts > 1 {
             top_meta = top_meta.child(
