@@ -3463,7 +3463,9 @@ impl Moe {
                     .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
                         let sel = this.slash_sel;
                         this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
+                        this.suggest_accept(window, cx); // no-op unless empty with no popup
                     }))
+                    .capture_action(cx.listener(|this, _: &input::MoveRight, window, cx| this.suggest_accept(window, cx)))
                     .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                         if this.paste_image(cx) {
                             cx.stop_propagation();
@@ -4428,6 +4430,7 @@ fn diff_view(df: &Diff, path: String, p: &Pal) -> impl IntoElement {
 impl Render for Moe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Pal::of(cx);
+        self.sync_placeholder(window, cx);
         // A new question card takes the keyboard, unless the user is mid-message (Claude yields to a draft too).
         if self.ask_autofocus.is_some() && self.ask_autofocus == self.current {
             self.ask_autofocus = None;

@@ -136,6 +136,8 @@ pub struct Moe {
     pub slash_open: bool,
     /// The highlighted row of that list.
     pub slash_sel: usize,
+    /// The composer placeholder now applied (the suggestion or the default hint).
+    pub placeholder: String,
     /// Each session's tile layout (chat + panes), and the side column's last size.
     pub layouts: HashMap<u64, crate::tiles::Layout>,
     pub pane_flex: f32,
@@ -258,6 +260,7 @@ impl Moe {
             integrating: false,
             slash_open: false,
             slash_sel: 0,
+            placeholder: String::new(),
             layouts: HashMap::new(),
             pane_flex: crate::store::with("pane flex", |db| db.setting("pane_flex")).flatten().and_then(|v| v.parse().ok()).unwrap_or(0.8),
             panels: crate::panels::Panels::new(window, cx, side_placeholder),
@@ -1013,11 +1016,9 @@ impl Moe {
         self.set_lang(self.i18n.lang.toggle(), window, cx);
     }
 
-    pub fn set_lang(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_lang(&mut self, lang: Lang, _window: &mut Window, cx: &mut Context<Self>) {
         self.i18n = I18n::new(lang);
         self.plugins.set_lang(lang.code());
-        let ph = self.i18n.t("composer-placeholder");
-        self.composer.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
         cx.set_menus(crate::menus(&self.i18n));
         self.save_settings();
         cx.notify();

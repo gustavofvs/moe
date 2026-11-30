@@ -510,3 +510,5 @@ tray-detached = { $n ->
    *[other] { $n } agents running in the background
 }
 tray-quit-app = Quit Moe only (agents keep running)
+
+suggest-example = Explain this project's architecture

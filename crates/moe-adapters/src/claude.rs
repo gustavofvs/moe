@@ -143,6 +143,9 @@ impl Claude {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            // Claude Code predicts the next user prompt after each turn (a `prompt_suggestion` message).
+            "--prompt-suggestions",
+            "true",
             "--permission-prompt-tool",
             "stdio",
             // Lets a later set_permission_mode bypassPermissions through (Claude Desktop passes it too).
@@ -549,6 +552,11 @@ impl Translate {
                 self.last_ctx_used = 0;
                 tracing::info!(trigger = %m["trigger"], pre = %m["pre_tokens"], post = %m["post_tokens"], "claude compacted the conversation");
                 self.up(json!({"sessionUpdate": "compaction", "status": "completed", "preTokens": m["pre_tokens"], "postTokens": m["post_tokens"]}));
+            }
+            "prompt_suggestion" => {
+                if let Some(s) = v["suggestion"].as_str() {
+                    self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"suggestion": s}}}));
+                }
             }
             "rate_limit_event" if v["rate_limit_info"].is_object() => {
                 self.up(json!({"sessionUpdate": "session_info_update", "_meta": {"moe": {"rateLimit": v["rate_limit_info"]}}}));

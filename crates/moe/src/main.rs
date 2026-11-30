@@ -17,6 +17,7 @@ mod toast;
 mod tray;
 mod session;
 mod slash;
+mod suggest;
 mod settings;
 mod settings_window;
 mod spinner;
