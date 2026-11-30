@@ -159,6 +159,7 @@ impl Moe {
         };
 
         let proj_for_btn = project.to_path_buf();
+        let proj_for_arena = project.to_path_buf();
         let proj_for_strip = project.to_path_buf();
         let proj_for_empty = project.to_path_buf();
         let orch_cta_label = if coord.is_some() { i.t("orch-open") } else { i.t("orch-start") };
@@ -401,6 +402,29 @@ impl Moe {
                     .child(orch_picker)
                     .child(div().w(px(1.)).h(z(16.)).bg(p.line))
                     .child(workers_picker),
+            )
+            .child(
+                h_flex()
+                    .id("board-arena-btn")
+                    .flex_none()
+                    .h(z(30.))
+                    .px(z(10.))
+                    .gap(z(6.))
+                    .items_center()
+                    .rounded(z(8.))
+                    .cursor_pointer()
+                    .bg(p.chrome)
+                    .border_1()
+                    .border_color(p.line)
+                    .text_size(z(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .hover(move |st| st.bg(p.hover).border_color(p.acc.opacity(0.5)))
+                    .child(crate::view::icon(ph!("columns"), crate::view::IC_SM, p.acc))
+                    .child(i.t("arena-btn"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_arena_launcher(proj_for_arena.clone(), None, None, window, cx);
+                    })),
             )
             .child(
                 h_flex()
@@ -855,6 +879,13 @@ impl Moe {
 
         let lanes_tr: Vec<(&'static str, String)> = LANES.iter().map(|l| (*l, i.t(&format!("lane-{l}")))).collect();
         let move_to = i.t("card-move");
+        let run_arena_lbl = i.t("arena-run-card");
+        let arena_proj = PathBuf::from(&c.project);
+        let arena_prompt = if c.spec.trim().is_empty() {
+            c.title.clone()
+        } else {
+            format!("{}\n\n{}", c.title, c.spec)
+        };
         let entity = cx.entity();
         v_flex()
             .id(eid("card", id))
@@ -910,7 +941,11 @@ impl Moe {
                         });
                     }));
                 }
-                menu
+                let (e_ar, p_ar, pr_ar) = (entity.clone(), arena_proj.clone(), arena_prompt.clone());
+                menu.separator().item(PopupMenuItem::new(run_arena_lbl.clone()).on_click(move |_, window, cx| {
+                    let (p2, pr2) = (p_ar.clone(), pr_ar.clone());
+                    e_ar.update(cx, |m, cx| m.open_arena_launcher(p2, Some(pr2), Some(id), window, cx));
+                }))
             })
     }
 }

@@ -135,6 +135,13 @@ impl Moe {
             }
             return;
         }
+        if text == "/arena" || text.starts_with("/arena ") {
+            let dir = self.mention_dir();
+            let prompt = text.strip_prefix("/arena").unwrap_or_default().trim();
+            let initial = (!prompt.is_empty()).then(|| prompt.to_string());
+            self.open_arena_launcher(dir, initial, None, window, cx);
+            return;
+        }
         let images = std::mem::take(&mut self.attachments);
         let sid = match self.current {
             Some(id) => id,

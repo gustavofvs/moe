@@ -16,6 +16,7 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v
 use crate::app::{Moe, NewSession, Stop, ToggleSidebar, ToggleInspector, ToggleLang, OpenFolder, AttachImage, CopyLast, OpenSettings, GoBack, ShowTerminal, ShowBrowser, ShowSide, ShowChanges, ToggleSideArea, OpenBoard, Minimize, Zoom, GoForward, FocusComposer, ClearSelection, FindInChat, FindNext, FindPrev, CloseFind};
 use crate::theme::{Pal, z};
 
+mod arena;
 mod artifacts;
 mod ask;
 mod bands;
@@ -27,6 +28,7 @@ mod chrome;
 mod composer;
 mod inspector;
 mod iobox;
+pub(crate) use iobox::{open_dialog, open_preview_dialog};
 mod items;
 mod markdown;
 mod popovers;

@@ -17,6 +17,7 @@ use crate::app::Moe;
 use crate::store;
 
 mod adr;
+mod arena;
 mod cards;
 mod coordinator;
 mod gates;
@@ -29,6 +30,7 @@ pub use cards::tool_allowed;
 use integrate::integrate_branch;
 
 pub use adr::*;
+pub use arena::*;
 pub use gates::*;
 pub use prompts::*;
 pub use worktree::*;

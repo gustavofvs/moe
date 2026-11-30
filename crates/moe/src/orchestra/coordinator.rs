@@ -153,6 +153,7 @@ impl Moe {
                 self.stop_finished_agents(Some(c.id), cx);
                 self.board_changed(cx);
             }
+            "arena" => self.arena_turn_end(sid, cx),
             _ => {}
         }
     }

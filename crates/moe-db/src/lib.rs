@@ -183,6 +183,39 @@ pub struct CardEvent {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArenaRun {
+    pub id: i64,
+    pub project: String,
+    pub prompt: String,
+    pub base_branch: String,
+    pub card_id: Option<i64>,
+    pub status: String,
+    pub winner_entry_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArenaEntry {
+    pub id: i64,
+    pub run_id: i64,
+    pub label: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub session_key: String,
+    pub branch: String,
+    pub worktree: String,
+    pub status: String,
+    pub gate_passed: Option<bool>,
+    pub gate_output: Option<String>,
+    pub tokens: i64,
+    pub cost: Option<f64>,
+    pub elapsed_secs: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions(
   key TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
@@ -215,6 +248,18 @@ CREATE TABLE IF NOT EXISTS bench_runs(
   passed INTEGER NOT NULL, secs REAL NOT NULL, tokens INTEGER NOT NULL, cost REAL, turns INTEGER NOT NULL,
   moe_commit TEXT, note TEXT);
 CREATE INDEX IF NOT EXISTS bench_task ON bench_runs(task, agent, at);
+CREATE TABLE IF NOT EXISTS arena_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, prompt TEXT NOT NULL, base_branch TEXT NOT NULL,
+  card_id INTEGER, status TEXT NOT NULL DEFAULT 'running', winner_entry_id INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS arena_runs_project ON arena_runs(project, created_at);
+CREATE TABLE IF NOT EXISTS arena_entries(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, label TEXT NOT NULL, agent TEXT NOT NULL, model TEXT,
+  session_key TEXT NOT NULL, branch TEXT NOT NULL, worktree TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+  gate_passed INTEGER, gate_output TEXT, tokens INTEGER NOT NULL DEFAULT 0, cost REAL, elapsed_secs INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS arena_entries_run ON arena_entries(run_id);
+CREATE INDEX IF NOT EXISTS arena_entries_session ON arena_entries(session_key);
 ";
 
 const CARD_COLS: &str = "id, project, title, spec, lane, urgent, session_key, branch, worktree, lease_epoch, lease_until, heartbeat_at, attempts, budget_tokens, spent_tokens, external_id, note, created_at, updated_at";
@@ -563,6 +608,157 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+
+    // ---- arena ----------------------------------------------------------------
+
+    pub fn create_arena_run(&self, project: &str, prompt: &str, base_branch: &str, card_id: Option<i64>) -> Result<i64> {
+        let t = now();
+        self.conn.execute(
+            "INSERT INTO arena_runs(project, prompt, base_branch, card_id, status, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, 'running', ?5, ?5)",
+            params![project, prompt, base_branch, card_id, t],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_arena_entry(
+        &self,
+        run_id: i64,
+        label: &str,
+        agent: &str,
+        model: Option<&str>,
+        session_key: &str,
+        branch: &str,
+        worktree: &str,
+    ) -> Result<i64> {
+        let t = now();
+        self.conn.execute(
+            "INSERT INTO arena_entries(run_id, label, agent, model, session_key, branch, worktree, status, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?8)",
+            params![run_id, label, agent, model, session_key, branch, worktree, t],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn arena_runs(&self, project: &str) -> Result<Vec<ArenaRun>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, project, prompt, base_branch, card_id, status, winner_entry_id, created_at, updated_at
+             FROM arena_runs WHERE project = ?1 ORDER BY created_at DESC, id DESC LIMIT 20",
+        )?;
+        let rows = st.query_map([project], |r| {
+            Ok(ArenaRun {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                prompt: r.get(2)?,
+                base_branch: r.get(3)?,
+                card_id: r.get(4)?,
+                status: r.get(5)?,
+                winner_entry_id: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn arena_run(&self, run_id: i64) -> Result<Option<ArenaRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, project, prompt, base_branch, card_id, status, winner_entry_id, created_at, updated_at
+                 FROM arena_runs WHERE id = ?1",
+                [run_id],
+                |r| {
+                    Ok(ArenaRun {
+                        id: r.get(0)?,
+                        project: r.get(1)?,
+                        prompt: r.get(2)?,
+                        base_branch: r.get(3)?,
+                        card_id: r.get(4)?,
+                        status: r.get(5)?,
+                        winner_entry_id: r.get(6)?,
+                        created_at: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn arena_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArenaEntry> {
+        Ok(ArenaEntry {
+            id: r.get(0)?,
+            run_id: r.get(1)?,
+            label: r.get(2)?,
+            agent: r.get(3)?,
+            model: r.get(4)?,
+            session_key: r.get(5)?,
+            branch: r.get(6)?,
+            worktree: r.get(7)?,
+            status: r.get(8)?,
+            gate_passed: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+            gate_output: r.get(10)?,
+            tokens: r.get(11)?,
+            cost: r.get(12)?,
+            elapsed_secs: r.get(13)?,
+            created_at: r.get(14)?,
+            updated_at: r.get(15)?,
+        })
+    }
+
+    pub fn arena_entries(&self, run_id: i64) -> Result<Vec<ArenaEntry>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, run_id, label, agent, model, session_key, branch, worktree, status,
+                    gate_passed, gate_output, tokens, cost, elapsed_secs, created_at, updated_at
+             FROM arena_entries WHERE run_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = st.query_map([run_id], Self::arena_entry_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn arena_entry_by_session(&self, session_key: &str) -> Result<Option<ArenaEntry>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, run_id, label, agent, model, session_key, branch, worktree, status,
+                        gate_passed, gate_output, tokens, cost, elapsed_secs, created_at, updated_at
+                 FROM arena_entries WHERE session_key = ?1",
+                [session_key],
+                Self::arena_entry_row,
+            )
+            .optional()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_arena_entry(
+        &self,
+        id: i64,
+        status: &str,
+        gate_passed: Option<bool>,
+        gate_output: Option<&str>,
+        tokens: i64,
+        cost: Option<f64>,
+        elapsed_secs: i64,
+    ) -> Result<()> {
+        let gp = gate_passed.map(i64::from);
+        self.conn.execute(
+            "UPDATE arena_entries SET status = ?2, gate_passed = COALESCE(?3, gate_passed),
+               gate_output = COALESCE(?4, gate_output), tokens = ?5, cost = COALESCE(?6, cost),
+               elapsed_secs = ?7, updated_at = ?8
+             WHERE id = ?1",
+            params![id, status, gp, gate_output, tokens, cost, elapsed_secs, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_arena_run(&self, run_id: i64, winner_entry_id: Option<i64>, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE arena_runs SET winner_entry_id = COALESCE(?2, winner_entry_id), status = ?3, updated_at = ?4 WHERE id = ?1",
+            params![run_id, winner_entry_id, status, now()],
+        )?;
+        Ok(())
+    }
 }
 
 /// One benchmark run of one task by one agent setup.
@@ -759,5 +955,29 @@ mod tests {
         assert_eq!(db.open_blockers(b).unwrap(), vec![(a, "inbox".into())]);
         db.move_card(a, "done", None, None).unwrap();
         assert!(db.open_blockers(b).unwrap().is_empty(), "done dependency unblocks");
+    }
+
+    #[test]
+    fn arena_runs_and_entries_round_trip() {
+        let db = Db::memory().unwrap();
+        let run_id = db.create_arena_run("/proj", "Refactor auth", "main", Some(7)).unwrap();
+        let e1 = db.add_arena_entry(run_id, "Claude", "claude", None, "sk1", "moe/arena-1-1", "/wt/1").unwrap();
+        let e2 = db.add_arena_entry(run_id, "Codex", "codex", Some("gpt-5"), "sk2", "moe/arena-1-2", "/wt/2").unwrap();
+
+        db.update_arena_entry(e1, "done", Some(true), Some("ok"), 1200, Some(0.03), 18).unwrap();
+        db.update_arena_entry(e2, "failed", Some(false), Some("compile error"), 800, None, 12).unwrap();
+        db.finish_arena_run(run_id, Some(e1), "completed").unwrap();
+
+        let runs = db.arena_runs("/proj").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].winner_entry_id, Some(e1));
+        assert_eq!(runs[0].card_id, Some(7));
+
+        let entries = db.arena_entries(run_id).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].gate_passed, Some(true));
+        assert_eq!(entries[1].gate_passed, Some(false));
+        assert_eq!(db.arena_entry_by_session("sk2").unwrap().map(|e| e.id), Some(e2));
     }
 }

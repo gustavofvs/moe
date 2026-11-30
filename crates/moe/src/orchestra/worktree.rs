@@ -2,11 +2,16 @@ use std::path::{Path, PathBuf};
 
 use super::short;
 
-/// Where a card's worker gets its own checkout, outside the repo.
-pub(super) fn worktree_dir(project: &Path, card: i64) -> PathBuf {
+/// Where a named worktree (`card-<id>` or `arena-<run>-<i>`) gets its own checkout outside the repo.
+pub(super) fn named_worktree_dir(project: &Path, slug: &str) -> PathBuf {
     let name = project.file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
     let h = project.display().to_string().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-    moe_db::data_dir().join("worktrees").join(format!("{name}-{h:08x}")).join(format!("card-{card}"))
+    moe_db::data_dir().join("worktrees").join(format!("{name}-{h:08x}")).join(slug)
+}
+
+/// Where a card's worker gets its own checkout, outside the repo.
+pub(super) fn worktree_dir(project: &Path, card: i64) -> PathBuf {
+    named_worktree_dir(project, &format!("card-{card}"))
 }
 
 /// A folder inside Moe's worker worktrees root: it belongs to its origin project, so it is never
@@ -16,7 +21,9 @@ pub fn is_worker_worktree(p: &Path) -> bool {
 }
 
 pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
+    let mut cmd = std::process::Command::new("git");
+    crate::platform::configure_background_command(&mut cmd);
+    let out = cmd.arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -24,27 +31,34 @@ pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// A worktree on `moe/card-<id>` for the card (reused on a retry); the bool says it was just created.
-pub(super) fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, String, bool), String> {
-    let dir = worktree_dir(project, card);
-    let branch = format!("moe/card-{card}");
+/// Creates or reuses a worktree at `named_worktree_dir(project, slug)` on `branch` from `base`.
+/// The bool indicates whether it was freshly created.
+pub(super) fn ensure_named_worktree(project: &Path, slug: &str, branch: &str, base: &str) -> Result<(PathBuf, String, bool), String> {
+    let dir = named_worktree_dir(project, slug);
     if dir.join(".git").exists() {
         link_sibling_deps(project, &dir);
-        return Ok((dir, branch, false));
+        return Ok((dir, branch.to_string(), false));
     }
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let d = dir.display().to_string();
-    let made = if git(project, &["rev-parse", "--verify", "--quiet", &branch]).is_ok() {
-        git(project, &["worktree", "add", &d, &branch])
+    let made = if git(project, &["rev-parse", "--verify", "--quiet", branch]).is_ok() {
+        git(project, &["worktree", "add", &d, branch])
     } else {
-        git(project, &["worktree", "add", "-b", &branch, &d, base])
+        git(project, &["worktree", "add", "-b", branch, &d, base])
     };
     made?;
     link_sibling_deps(project, &dir);
-    tracing::info!(card, dir = %dir.display(), %branch, "worker worktree created");
-    Ok((dir, branch, true))
+    tracing::info!(%slug, dir = %dir.display(), branch, "worktree created");
+    Ok((dir, branch.to_string(), true))
+}
+
+/// A worktree on `moe/card-<id>` for the card (reused on a retry); the bool says it was just created.
+pub(super) fn ensure_worktree(project: &Path, card: i64, base: &str) -> Result<(PathBuf, String, bool), String> {
+    let slug = format!("card-{card}");
+    let branch = format!("moe/card-{card}");
+    ensure_named_worktree(project, &slug, &branch, base)
 }
 
 /// A saved worker can outlive its checkout after integration. Recreate that exact checkout on reconnect.
@@ -188,6 +202,19 @@ pub fn archive_worktree(project: &Path, dir: &Path, branch: &str, card: i64) {
     {
         tracing::warn!(card, error = %e, "worktree archive failed; removing the worktree anyway");
     }
+}
+
+/// Archives, forcefully removes a temporary worktree checkout, and deletes its branch.
+pub(super) fn remove_worktree_and_branch(project: &Path, dir: &Path, branch: &str) {
+    if dir.exists() {
+        archive_worktree(project, dir, branch, 0);
+        let d = dir.display().to_string();
+        if git(project, &["worktree", "remove", "--force", &d]).is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    let _ = git(project, &["worktree", "prune"]);
+    let _ = git(project, &["branch", "-D", branch]);
 }
 
 #[cfg(test)]
