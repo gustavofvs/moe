@@ -112,6 +112,7 @@ impl Codex {
             Ok(v) => *me.models.lock().unwrap() = models_from_list(&v),
             Err(e) => tracing::warn!(error = %e, "codex model/list failed; model picker shows Default only"),
         }
+        ask_skills(&me, acp_for_resume, sid_for_resume, false);
         Ok(me)
     }
 
@@ -211,6 +212,36 @@ struct Translate {
     outputs: HashMap<String, String>,
     /// Agent messages that arrived as deltas (their completed item must not repeat the text).
     streamed: HashSet<String>,
+}
+
+/// Asks for the skills (the "/" list) and sends them as the agent's commands; again on `skills/changed`.
+fn ask_skills(me: &Codex, acp: Acp, sid: String, reload: bool) {
+    me.request(
+        "skills/list",
+        json!({"forceReload": reload}),
+        Box::new(move |r| match r {
+            Ok(v) => acp.update(&sid, json!({"sessionUpdate": "available_commands_update", "availableCommands": skills_commands(&v)})),
+            Err(e) => tracing::warn!(error = %e, "codex skills/list failed; no skills in the / list"),
+        }),
+    );
+}
+
+/// `skills/list` reply → ACP commands: the enabled skills with a short description, each name once.
+fn skills_commands(v: &Value) -> Value {
+    let mut seen = HashSet::new();
+    let cmds: Vec<Value> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["skills"].as_array().into_iter().flatten())
+        .filter(|s| s["enabled"] != false)
+        .filter_map(|s| {
+            let name = s["name"].as_str()?;
+            let d = s["interface"]["shortDescription"].as_str().or(s["shortDescription"].as_str()).or(s["description"].as_str()).unwrap_or_default();
+            seen.insert(name.to_string()).then(|| json!({"name": name, "description": d}))
+        })
+        .collect();
+    Value::Array(cmds)
 }
 
 /// Per-thread config for thread/start and thread/resume.
@@ -316,6 +347,7 @@ impl Translate {
 
     fn notification(&mut self, me: &Arc<Codex>, method: &str, p: &Value) {
         match method {
+            "skills/changed" => ask_skills(me, self.acp.clone(), self.sid.clone(), true),
             "turn/started" => *me.turn.lock().unwrap() = p["turn"]["id"].as_str().map(str::to_string),
             "hook/started" | "hook/completed" => tracing::debug!(method, id = %p["run"]["id"], status = %p["run"]["status"], "codex hook"),
             "item/agentMessage/delta" => {
@@ -448,6 +480,18 @@ impl Translate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_list_becomes_commands() {
+        let v = json!({"data": [
+            {"cwd": "/a", "skills": [
+                {"name": "pdf", "description": "long", "shortDescription": "old", "interface": {"shortDescription": "Make PDFs"}, "enabled": true},
+                {"name": "off", "description": "x", "enabled": false},
+                {"name": "plain", "description": "Plain one", "enabled": true}], "errors": []},
+            {"cwd": "/b", "skills": [{"name": "pdf", "description": "dup", "enabled": true}], "errors": []}]});
+        assert_eq!(skills_commands(&v), json!([{"name": "pdf", "description": "Make PDFs"}, {"name": "plain", "description": "Plain one"}]));
+        assert_eq!(skills_commands(&json!({})), json!([]));
+    }
 
     #[test]
     fn steer_targets_the_active_turn() {

@@ -73,6 +73,11 @@ fn ask_commands(w: &Mutex<ChildStdin>) {
     write_line(w, &json!({"type": "control_request", "request_id": format!("moe-cmds-{}", next_id()), "request": {"subtype": "initialize"}}));
 }
 
+/// The ACP update for the `initialize` control_response (None when it failed).
+fn commands_update(r: &Value) -> Option<Value> {
+    (r["subtype"] == "success").then(|| json!({"sessionUpdate": "available_commands_update", "availableCommands": r["response"]["commands"]}))
+}
+
 /// A random v4-shaped uuid, for the steer's echo (no uuid crate for one id).
 fn uuid4() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -695,10 +700,9 @@ impl Translate {
                     return;
                 }
                 if rid.starts_with("moe-cmds-") {
-                    if r["subtype"] == "success" {
-                        let cmds = r["response"]["commands"].clone();
-                        tracing::info!(commands = cmds.as_array().map_or(0, Vec::len), "claude commands with descriptions");
-                        self.up(json!({"sessionUpdate": "available_commands_update", "availableCommands": cmds}));
+                    if let Some(u) = commands_update(r) {
+                        tracing::info!(commands = u["availableCommands"].as_array().map_or(0, Vec::len), "claude commands with descriptions");
+                        self.up(u);
                     }
                     return;
                 }
@@ -816,6 +820,15 @@ fn plugin_message(v: &Value) -> Option<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_reply_becomes_available_commands() {
+        let ok = json!({"subtype": "success", "request_id": "moe-cmds-1", "response": {"commands": [{"name": "review", "description": "Review a PR", "argumentHint": "[pr]"}]}});
+        let u = commands_update(&ok).unwrap();
+        assert_eq!(u["sessionUpdate"], "available_commands_update");
+        assert_eq!(u["availableCommands"][0], json!({"name": "review", "description": "Review a PR", "argumentHint": "[pr]"}));
+        assert!(commands_update(&json!({"subtype": "error", "error": "x"})).is_none());
+    }
 
     #[test]
     fn ask_user_question_carries_answers() {
