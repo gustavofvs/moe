@@ -1,0 +1,2 @@
+# Worker worktrees keep the default cargo target clone (ADR 0011); the gates match CI.
+gates = "cargo build --workspace --quiet && cargo test --workspace --quiet && cargo clippy --workspace --all-targets --quiet -- -D warnings"

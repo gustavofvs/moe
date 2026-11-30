@@ -193,6 +193,8 @@ pub struct WorktreeScripts {
     pub run: Option<String>,
     /// Runs before the worktree is removed.
     pub archive: Option<String>,
+    /// The project's gates, replacing the command guessed from its build files.
+    pub gates: Option<String>,
     /// Seconds each script may take (default 600).
     pub timeout: Option<u64>,
 }
@@ -337,6 +339,9 @@ fn is_unit_of(entry: &str, names: &[String]) -> bool {
 
 /// The project's own checks, guessed from what it is built with.
 pub fn gates_cmd(dir: &Path) -> Option<String> {
+    if let Some(g) = worktree_scripts(dir).and_then(|s| s.gates) {
+        return Some(g);
+    }
     if dir.join("Cargo.toml").exists() {
         return Some("cargo build --workspace --quiet && cargo test --workspace --quiet".into());
     }
@@ -1161,6 +1166,18 @@ mod tests {
         assert_eq!((s.setup.as_deref(), s.run, s.timeout), (Some("cp -cRp \"$MOE_PROJECT/target\" ."), None, Some(5)));
         assert_eq!(toml::from_str::<WorktreeScripts>("").unwrap(), WorktreeScripts::default());
         assert!(toml::from_str::<WorktreeScripts>("setpu = 'x'").is_err());
+    }
+
+    #[test]
+    fn project_gates_override_the_guess() {
+        let d = std::env::temp_dir().join(format!("moe-gates-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".moe")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "").unwrap();
+        assert!(gates_cmd(&d).unwrap().starts_with("cargo build"), "the guess without a gates key");
+        std::fs::write(d.join(".moe/worktree.toml"), "gates = 'make check'").unwrap();
+        assert_eq!(gates_cmd(&d).as_deref(), Some("make check"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
