@@ -2382,9 +2382,8 @@ pub fn stop_agent(s: &Session) {
     match &s.client {
         Some(c) => c.terminate(),
         None if moe_acp::hold::alive(&s.key) => {
-            if let Ok((c, _)) = Client::attach(&moe_acp::hold::sock_path(&s.key), u64::MAX) {
-                c.terminate();
-            }
+            let key = s.key.clone();
+            std::thread::spawn(move || moe_acp::hold::kill(&key));
         }
         None => {}
     }

@@ -48,6 +48,22 @@ pub fn alive(key: &str) -> bool {
     alive_at(&sock_path(key))
 }
 
+/// Stops the agent behind a holder Moe has no client for. Blocks up to 3 s: the connection stays
+/// open until the holder is gone, since a kill sent into a connection the holder hasn't accepted
+/// yet is dropped by macOS when the client closes right away.
+pub fn kill(key: &str) {
+    kill_at(&sock_path(key));
+}
+
+fn kill_at(sock: &Path) {
+    let Ok((c, _rx)) = crate::Client::attach(sock, u64::MAX) else { return };
+    c.terminate();
+    let t = Instant::now();
+    while alive_at(sock) && t.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn check_key(key: &str) -> Result<()> {
     if key.is_empty() || key.contains(['/', '\0']) {
         return Err(AcpError::Hold(format!("bad key {key:?}")));
@@ -464,6 +480,29 @@ echo '{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}'"#,
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kill` right after the holder comes up, with no output to wait for: the agent still dies.
+    #[test]
+    fn kill_without_a_client_ends_the_holder() {
+        let dir = std::env::temp_dir().join(format!("moe-hold-kill2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let server = {
+            let (sock, dir) = (sock.clone(), dir.clone());
+            std::thread::spawn(move || serve_at(&sock, &dir, "/bin/sh", &["-c".into(), "read l".into()], Duration::from_secs(600)).unwrap())
+        };
+        while !alive_at(&sock) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        kill_at(&sock);
+        let t = Instant::now();
+        while !server.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(5), "holder still up after kill");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

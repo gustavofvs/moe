@@ -315,9 +315,8 @@ mod native {
                     m.read(cx).sessions.iter().for_each(crate::app::stop_agent);
                 }
                 for k in orphan_holders(&loaded, sock_keys(&moe_acp::hold::run_dir())) {
-                    if let Ok((c, _)) = moe_acp::Client::attach(&moe_acp::hold::sock_path(&k), u64::MAX) {
-                        c.terminate();
-                    }
+                    let key = k.clone();
+                    std::thread::spawn(move || moe_acp::hold::kill(&key));
                     all.push(k);
                 }
                 all
