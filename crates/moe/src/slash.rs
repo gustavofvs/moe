@@ -17,6 +17,16 @@ pub fn trigger(text: &str) -> Option<&str> {
     (!q.contains('/')).then_some(q)
 }
 
+/// Which popup the composer's last word opens: '/' (commands) or '@' (project files), with its query.
+/// An `@` mid-word (an email) opens nothing; the query of '@' may hold '/' (it is a path).
+pub fn popup(text: &str) -> Option<(char, &str)> {
+    if let Some(q) = trigger(text) {
+        return Some(('/', q));
+    }
+    let word = text.rsplit(char::is_whitespace).next()?;
+    word.strip_prefix('@').map(|q| ('@', q))
+}
+
 /// Commands matching `q`: names that start with it first, then names that contain it, then
 /// names holding its letters in order (fuzzy).
 pub fn filter<'a>(cmds: &'a [Cmd], q: &str) -> Vec<&'a Cmd> {
@@ -37,10 +47,10 @@ pub fn filter<'a>(cmds: &'a [Cmd], q: &str) -> Vec<&'a Cmd> {
     hits.into_iter().map(|(_, c)| c).take(MAX).collect()
 }
 
-/// The composer text after choosing `name`: its "/word" becomes "/name " (the cursor lands after the space).
-pub fn complete(text: &str, name: &str) -> String {
+/// The composer text after choosing `name`: its "/word" (or "@word" for `mark` '@') becomes "/name " (the cursor lands after the space).
+pub fn complete(text: &str, mark: char, name: &str) -> String {
     let start = text.rfind(char::is_whitespace).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
-    format!("{}/{name} ", &text[..start])
+    format!("{}{mark}{name} ", &text[..start])
 }
 
 /// Moe's own commands first, then the agent's without the ones Moe already has.
@@ -61,7 +71,11 @@ impl Moe {
             return vec![];
         }
         let text = self.composer.read(cx).value().to_string();
-        let Some(q) = trigger(&text) else { return vec![] };
+        let Some((mark, q)) = popup(&text) else { return vec![] };
+        if mark == '@' {
+            let Some((_, files)) = self.mention_cache.get(&self.mention_dir()) else { return vec![] };
+            return crate::mention::filter(files, q).into_iter().map(|p| Cmd { name: p.clone(), ..Cmd::default() }).collect();
+        }
         // /clear only works as the whole message, so it is offered only when the "/" starts the composer.
         let own = if text.starts_with('/') { vec![Cmd { name: "clear".into(), description: self.i18n.t("cmd-clear"), hint: String::new() }] } else { vec![] };
         let all = with_builtin(own, self.cur().map_or(&[][..], |s| &s.t.commands));
@@ -90,7 +104,8 @@ impl Moe {
     pub fn slash_pick(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.slash_items(cx).into_iter().nth(idx) else { return };
         let text = self.composer.read(cx).value().to_string();
-        let value = complete(&text, &c.name);
+        let mark = popup(&text).map_or('/', |(m, _)| m);
+        let value = complete(&text, mark, &c.name);
         self.slash_open = false;
         self.composer.update(cx, |s, cx| {
             s.set_value(value, window, cx);
@@ -123,6 +138,22 @@ mod tests {
     }
 
     #[test]
+    fn popup_picks_slash_or_at_and_ignores_emails() {
+        assert_eq!(popup("/rev"), Some(('/', "rev")));
+        assert_eq!(popup("@"), Some(('@', "")));
+        assert_eq!(popup("look at @src/ma"), Some(('@', "src/ma")));
+        assert_eq!(popup("a\n@x"), Some(('@', "x")));
+        assert_eq!(popup("a@b.com"), None);
+        assert_eq!(popup("mail a@"), None);
+        assert_eq!(popup("@src/a now"), None);
+    }
+
+    #[test]
+    fn complete_mention() {
+        assert_eq!(complete("see @sr", '@', "src/main.rs"), "see @src/main.rs ");
+    }
+
+    #[test]
     fn filter_ranks_prefix_then_contains_then_fuzzy() {
         let cmds = [cmd("code-review"), cmd("review"), cmd("compact"), cmd("clear")];
         let names = |q| filter(&cmds, q).iter().map(|c| c.name.clone()).collect::<Vec<_>>();
@@ -135,9 +166,9 @@ mod tests {
 
     #[test]
     fn complete_replaces_only_the_last_word() {
-        assert_eq!(complete("/re", "review"), "/review ");
-        assert_eq!(complete("fix /re", "review"), "fix /review ");
-        assert_eq!(complete("a\n/", "x"), "a\n/x ");
+        assert_eq!(complete("/re", '/', "review"), "/review ");
+        assert_eq!(complete("fix /re", '/', "review"), "fix /review ");
+        assert_eq!(complete("a\n/", '/', "x"), "a\n/x ");
     }
 
     #[test]

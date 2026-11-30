@@ -154,6 +154,9 @@ pub struct Moe {
     pub slash_open: bool,
     /// The highlighted row of that list.
     pub slash_sel: usize,
+    /// Files of a folder for the "@" list, and when they were read (mention.rs); folders being read now.
+    pub mention_cache: HashMap<PathBuf, (std::time::Instant, Arc<Vec<String>>)>,
+    pub mention_loading: std::collections::HashSet<PathBuf>,
     /// The composer placeholder now applied (the suggestion or the default hint).
     pub placeholder: String,
     /// Each session's tile layout (chat + panes), and the side column's last size.
@@ -204,7 +207,11 @@ impl Moe {
                 InputEvent::Change => {
                     let val = input.read(cx).value();
                     let empty = val.trim().is_empty();
-                    let slash = crate::slash::trigger(&val).is_some();
+                    let popup = crate::slash::popup(&val).map(|(m, _)| m);
+                    let slash = popup.is_some();
+                    if popup == Some('@') && !this.slash_open {
+                        this.mention_refresh(cx);
+                    }
                     let empty_changed = empty != this.composer_empty;
                     this.composer_empty = empty;
                     let slash_changed = slash || this.slash_open;
@@ -289,6 +296,8 @@ impl Moe {
             integrating: false,
             slash_open: false,
             slash_sel: 0,
+            mention_cache: HashMap::new(),
+            mention_loading: std::collections::HashSet::new(),
             placeholder: String::new(),
             layouts: HashMap::new(),
             pane_flex: crate::store::with("pane flex", |db| db.setting("pane_flex")).flatten().and_then(|v| v.parse().ok()).unwrap_or(0.8),

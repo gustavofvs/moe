@@ -209,6 +209,7 @@ impl Moe {
         }
         let typed = self.composer.read(cx).value().to_string();
         // "/" lists the agent's commands and skills (slash.rs); Up/Down/Enter/Tab/Esc are caught below.
+        let mark = crate::slash::popup(&typed).map_or('/', |(m, _)| m);
         let slash_list = Some(self.slash_items(cx)).filter(|c| !c.is_empty()).map(|cmds| {
             let sel = self.slash_sel.min(cmds.len() - 1);
             let mut list = v_flex()
@@ -236,7 +237,7 @@ impl Moe {
                         .cursor_pointer()
                         .when(n == sel, |d| d.bg(p.hover))
                         .hover(move |st| st.bg(p.hover))
-                        .child(div().flex_none().text_size(z(14.)).text_color(p.text).child(format!("/{}", c.name)))
+                        .child(div().flex_none().text_size(z(14.)).text_color(p.text).child(format!("{mark}{}", c.name)))
                         .child(div().min_w_0().truncate().text_size(z(13.)).text_color(p.subtle).child(desc))
                         .on_click(cx.listener(move |this, _, window, cx| this.slash_pick(n, window, cx))),
                 );
