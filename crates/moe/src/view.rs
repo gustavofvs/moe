@@ -4630,8 +4630,14 @@ pub(crate) fn transcript_rows(items: &[Item]) -> Vec<(usize, usize)> {
     let mut i = 0;
     while i < items.len() {
         let start = i;
+        // A Moe card is its own row; it also ends the group of other tools before it.
+        let plain = |it: &Item| matches!(it, Item::Tool(t) if !crate::moe_cards::is_card(t.server.as_deref(), t.name.as_deref()));
         if matches!(items[i], Item::Tool(_)) {
-            while i < items.len() && matches!(items[i], Item::Tool(_)) {
+            if plain(&items[i]) {
+                while i < items.len() && plain(&items[i]) {
+                    i += 1;
+                }
+            } else {
                 i += 1;
             }
             rows.push((start, i));
@@ -4667,6 +4673,25 @@ mod list_tests {
     fn tool_runs_group_and_turn_end_has_no_row() {
         let items = vec![Item::Chapter { title: "a".into() }, tool(), tool(), Item::Chapter { title: "b".into() }, tool(), Item::TurnEnd { secs: 1, stop: String::new() }];
         assert_eq!(transcript_rows(&items), vec![(0, 1), (1, 3), (3, 4), (4, 5)]);
+    }
+
+    fn named(server: &str, name: &str) -> Item {
+        let Item::Tool(mut t) = tool() else { unreachable!() };
+        t.server = Some(server.into());
+        t.name = Some(name.into());
+        Item::Tool(t)
+    }
+
+    #[test]
+    fn moe_cards_are_their_own_rows_and_split_groups() {
+        let bash = || named("shell", "bash");
+        let items = vec![bash(), bash(), named("moe", "board_add"), bash(), bash()];
+        assert_eq!(transcript_rows(&items), vec![(0, 2), (2, 3), (3, 5)]);
+        let items = vec![named("moe", "board_add"), named("moe", "board_move")];
+        assert_eq!(transcript_rows(&items), vec![(0, 1), (1, 2)]);
+        // Unmapped moe tools and other servers' tools keep grouping.
+        let items = vec![named("moe", "nope"), named("other", "board_add"), named("moe", "board_add")];
+        assert_eq!(transcript_rows(&items), vec![(0, 2), (2, 3)]);
     }
 
     #[test]
