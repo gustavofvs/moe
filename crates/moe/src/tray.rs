@@ -441,6 +441,7 @@ mod windows_tray {
             }
             Act::QuitApp => cx.update(|cx| {
                 crate::save_sessions(cx);
+                crate::platform::shutdown_tray();
                 cx.quit();
             }),
             Act::QuitAll => quit_all(snap, cx).await,
@@ -483,6 +484,7 @@ mod windows_tray {
         tracing::info!("quitting Moe and all agents from the Windows tray");
         let () = cx.update(|cx| {
             crate::save_sessions(cx);
+            crate::platform::shutdown_tray();
             cx.quit();
         });
     }

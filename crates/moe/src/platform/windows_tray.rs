@@ -12,21 +12,23 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_MODIFY, NIN_BALLOONUSERCLICK,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, IDOK, LoadIconW, MB_ICONWARNING, MB_OKCANCEL,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, RegisterClassW,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, IDOK, LoadIconW,
+    MB_ICONWARNING, MB_OKCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const TRAY_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
 const WM_TRAY_SHOW_BALLOON: u32 = WM_APP + 3;
+const WM_TRAY_SHUTDOWN: u32 = WM_APP + 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuItem {
@@ -55,6 +57,10 @@ fn copy_utf16_buf<const N: usize>(dest: &mut [u16; N], text: &str) {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Starts the background Win32 tray thread once.
 pub fn start() {
     STARTED.get_or_init(|| {
@@ -62,30 +68,40 @@ pub fn start() {
     });
 }
 
+/// Removes the tray icon and stops the tray message-loop thread synchronously.
+#[allow(unsafe_code)]
+pub fn shutdown() {
+    let hwnd = std::mem::replace(&mut *lock(&TRAY_HWND), 0);
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` was created by the tray thread and remains valid until `WM_TRAY_SHUTDOWN` destroys it.
+    unsafe {
+        let _ = SendMessageW(hwnd as HWND, WM_TRAY_SHUTDOWN, 0, 0);
+    }
+}
+
 /// Updates the tray tooltip and cached popup menu items.
 pub fn update(tooltip: &str, items: Vec<MenuItem>) {
-    *MENU_ITEMS.lock().unwrap() = items;
-    *PENDING_TIP.lock().unwrap() = Some(tooltip.to_string());
+    *lock(&MENU_ITEMS) = items;
+    *lock(&PENDING_TIP) = Some(tooltip.to_string());
     post_tray_message(WM_TRAY_UPDATE_TIP);
 }
 
 /// Drains pending menu item clicks (tags) since the last poll.
 pub fn take_clicks() -> Vec<isize> {
-    std::mem::take(&mut *MENU_CLICKS.lock().unwrap())
+    std::mem::take(&mut *lock(&MENU_CLICKS))
 }
 
 /// Queues a Windows notification balloon/toast attached to the tray icon.
 pub fn show_balloon(title: &str, body: &str, target_id: &str) {
-    PENDING_BALLOONS
-        .lock()
-        .unwrap()
-        .push_back((title.to_string(), body.to_string(), target_id.to_string()));
+    lock(&PENDING_BALLOONS).push_back((title.to_string(), body.to_string(), target_id.to_string()));
     post_tray_message(WM_TRAY_SHOW_BALLOON);
 }
 
 /// Drains notification target IDs clicked by the user since the last poll.
 pub fn take_notification_clicks() -> Vec<String> {
-    std::mem::take(&mut *BALLOON_CLICKS.lock().unwrap())
+    std::mem::take(&mut *lock(&BALLOON_CLICKS))
 }
 
 /// Displays a modal OK/Cancel confirmation dialog and returns `true` when OK is pressed.
@@ -99,7 +115,7 @@ pub fn confirm_dialog(title: &str, body: &str) -> bool {
 
 #[allow(unsafe_code)]
 fn post_tray_message(msg: u32) {
-    let hwnd = *TRAY_HWND.lock().unwrap();
+    let hwnd = *lock(&TRAY_HWND);
     if hwnd == 0 {
         return;
     }
@@ -137,12 +153,12 @@ fn run_loop() {
         tracing::warn!("CreateWindowExW for Windows tray failed");
         return;
     }
-    *TRAY_HWND.lock().unwrap() = hwnd as usize;
+    *lock(&TRAY_HWND) = hwnd as usize;
     add_tray_icon(hwnd);
-    if PENDING_TIP.lock().unwrap().is_some() {
+    if lock(&PENDING_TIP).is_some() {
         apply_pending_tip(hwnd);
     }
-    if !PENDING_BALLOONS.lock().unwrap().is_empty() {
+    while !lock(&PENDING_BALLOONS).is_empty() {
         apply_pending_balloon(hwnd);
     }
 
@@ -156,7 +172,7 @@ fn run_loop() {
             DispatchMessageW(&raw const msg);
         }
     }
-    *TRAY_HWND.lock().unwrap() = 0;
+    *lock(&TRAY_HWND) = 0;
 }
 
 #[allow(unsafe_code)]
@@ -184,8 +200,17 @@ fn add_tray_icon(hwnd: HWND) {
 }
 
 #[allow(unsafe_code)]
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = base_nid(hwnd);
+    // SAFETY: `nid` identifies the tray icon `(hwnd, TRAY_ID)` registered by `add_tray_icon`.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &raw const nid);
+    }
+}
+
+#[allow(unsafe_code)]
 fn apply_pending_tip(hwnd: HWND) {
-    let Some(tip) = PENDING_TIP.lock().unwrap().take() else { return };
+    let Some(tip) = lock(&PENDING_TIP).take() else { return };
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_TIP;
     copy_utf16_buf(&mut nid.szTip, &tip);
@@ -197,8 +222,8 @@ fn apply_pending_tip(hwnd: HWND) {
 
 #[allow(unsafe_code)]
 fn apply_pending_balloon(hwnd: HWND) {
-    let Some((title, body, target_id)) = PENDING_BALLOONS.lock().unwrap().pop_front() else { return };
-    *LAST_BALLOON_ID.lock().unwrap() = Some(target_id);
+    let Some((title, body, target_id)) = lock(&PENDING_BALLOONS).pop_front() else { return };
+    *lock(&LAST_BALLOON_ID) = Some(target_id);
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
@@ -212,7 +237,7 @@ fn apply_pending_balloon(hwnd: HWND) {
 
 #[allow(unsafe_code)]
 fn show_popup_menu(hwnd: HWND) {
-    let items = MENU_ITEMS.lock().unwrap().clone();
+    let items = lock(&MENU_ITEMS).clone();
     // SAFETY: creates a transient Win32 popup menu destroyed before returning.
     let menu: HMENU = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -253,7 +278,7 @@ fn show_popup_menu(hwnd: HWND) {
         let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
         let _ = DestroyMenu(menu);
         if chosen > 0 {
-            MENU_CLICKS.lock().unwrap().push((chosen - 1) as isize);
+            lock(&MENU_CLICKS).push((chosen - 1) as isize);
         }
     }
 }
@@ -265,8 +290,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             match lparam as u32 {
                 WM_RBUTTONUP | WM_LBUTTONUP => show_popup_menu(hwnd),
                 NIN_BALLOONUSERCLICK => {
-                    if let Some(id) = LAST_BALLOON_ID.lock().unwrap().take() {
-                        BALLOON_CLICKS.lock().unwrap().push(id);
+                    if let Some(id) = lock(&LAST_BALLOON_ID).take() {
+                        lock(&BALLOON_CLICKS).push(id);
                     }
                 }
                 _ => {}
@@ -279,6 +304,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TRAY_SHOW_BALLOON => {
             apply_pending_balloon(hwnd);
+            0
+        }
+        WM_TRAY_SHUTDOWN => {
+            remove_tray_icon(hwnd);
+            // SAFETY: `hwnd` is this thread's tray helper window; destroy it and exit the message loop.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
+            }
             0
         }
         // SAFETY: delegates unhandled window messages to the default Win32 procedure.

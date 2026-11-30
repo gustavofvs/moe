@@ -199,7 +199,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(c.get_program(), "cmd.exe");
-            assert_eq!(c.get_args().collect::<Vec<_>>(), ["/C", "echo hi"]);
+            assert_eq!(c.get_args().collect::<Vec<_>>(), ["/D", "/S", "/C", "\"echo hi\""]);
         }
         assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
         let env: std::collections::HashMap<_, _> = c.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_string_lossy().into_owned())).collect();
@@ -214,10 +214,12 @@ mod tests {
         #[cfg(unix)]
         let ok_toml = "setup = 'echo \"$MOE_CARD $MOE_BRANCH\" > setup.marker'\narchive = 'touch archive.marker'";
         #[cfg(windows)]
-        let ok_toml = "setup = 'echo %MOE_CARD% %MOE_BRANCH%> setup.marker'\narchive = 'type nul > archive.marker'";
+        let ok_toml = "setup = 'echo %MOE_CARD% %MOE_BRANCH%> setup.marker & if \"ok\"==\"ok\" echo quoted> quoted.marker'\narchive = 'type nul > archive.marker'";
         std::fs::write(d.join(".moe/worktree.toml"), ok_toml).unwrap();
         assert_eq!(setup_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7, true), None);
         assert_eq!(std::fs::read_to_string(d.join("setup.marker")).unwrap().trim(), "7 moe/card-7");
+        #[cfg(windows)]
+        assert_eq!(std::fs::read_to_string(d.join("quoted.marker")).unwrap().trim(), "quoted");
         std::fs::remove_file(d.join("setup.marker")).unwrap();
         assert_eq!(setup_worktree(Path::new("/nonexistent"), &d, "moe/card-7", 7, false), None);
         assert!(!d.join("setup.marker").exists(), "a reused worktree does not run setup again");

@@ -84,17 +84,26 @@ pub fn installed_editors() -> Vec<&'static str> {
 }
 
 pub fn relaunch(exe: &Path) -> io::Result<()> {
-    let exe_str = exe.display().to_string().replace('"', "\"\"");
-    let script = format!("ping -n 2 127.0.0.1 >NUL & start \"\" \"{exe_str}\"");
-    tracing::info!(%script, "restarting Moe");
-    Command::new("cmd.exe")
-        .args(["/C", &script])
+    tracing::info!(exe = %exe.display(), "restarting Moe");
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Sleep -Seconds 1; Start-Process -FilePath $env:MOE_RELAUNCH_EXE",
+        ])
+        .env("MOE_RELAUNCH_EXE", exe)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+pub fn shutdown_tray() {
+    super::windows_tray::shutdown();
 }
 
 #[allow(unsafe_code)]
@@ -144,7 +153,8 @@ pub fn link_dir(src: &Path, dst: &Path) -> io::Result<()> {
 
 pub fn shell_command(script: &str, _login: bool) -> Command {
     let mut c = Command::new("cmd.exe");
-    c.args(["/C", script]);
+    c.args(["/D", "/S", "/C"]);
+    c.raw_arg(format!("\"{script}\""));
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }

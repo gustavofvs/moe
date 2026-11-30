@@ -124,8 +124,9 @@ fn sh(dir: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
     };
     #[cfg(windows)]
     let mut command = {
+        use std::os::windows::process::CommandExt as _;
         let mut c = std::process::Command::new("cmd.exe");
-        c.arg("/C").arg(format!("{cmd} 2>&1"));
+        c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{cmd} 2>&1\""));
         moe_acp::configure_background_command(&mut c);
         c
     };

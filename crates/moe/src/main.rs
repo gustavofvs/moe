@@ -120,6 +120,7 @@ pub fn restart(cx: &mut App) {
     match platform::relaunch(&exe) {
         Ok(()) => {
             save_sessions(cx);
+            platform::shutdown_tray();
             cx.quit();
         }
         Err(e) => tracing::error!(error = %e, "restart failed; Moe keeps running"),
@@ -280,6 +281,7 @@ fn main() -> Result<()> {
         cx.set_menus(menus(&I18n::new(lang)));
         cx.on_action(|_: &Quit, cx| {
             save_sessions(cx);
+            platform::shutdown_tray();
             cx.quit();
         });
         cx.on_action(|_: &Hide, cx| cx.hide());
