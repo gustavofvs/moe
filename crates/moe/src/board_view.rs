@@ -579,14 +579,34 @@ impl Moe {
         });
 
         // ---- Full-height Kanban lanes (min_w 224px so titles never truncate) ------------
-        let mut lanes = h_flex().id("lanes").items_stretch().gap(z(10.)).w_full().flex_1().min_h_0().overflow_x_scroll();
+        let lanes_scroll = self.board_lanes_scroll.clone();
+        let mut lanes = h_flex().id("lanes").items_stretch().gap(z(10.)).w_full().flex_1().min_h_0().overflow_x_scroll().track_scroll(&lanes_scroll);
         for lane in LANES {
             let in_lane: Vec<&Card> = cards.iter().filter(|c| c.lane == lane).collect();
             let count = in_lane.len();
             let accent = lane_accent(lane, &p);
             let highlight_count = count > 0 && matches!(lane, "needs_you" | "ready" | "building" | "validating");
 
-            let mut list = v_flex().id(SharedString::from(format!("lane-list-{lane}"))).flex_1().min_h_0().p(z(8.)).gap(z(8.)).overflow_y_scroll();
+            let lane_h_scroll = lanes_scroll.clone();
+            let mut list = v_flex()
+                .id(SharedString::from(format!("lane-list-{lane}")))
+                .flex_1()
+                .min_h_0()
+                .p(z(8.))
+                .gap(z(8.))
+                .overflow_y_scroll()
+                .on_scroll(move |ev, window, cx| {
+                    let d = ev.delta.pixel_delta(window.line_height());
+                    if d.x.abs() > d.y.abs() {
+                        let max_x = lane_h_scroll.max_offset().x;
+                        if max_x > gpui::px(0.) {
+                            let mut off = lane_h_scroll.offset();
+                            off.x = (off.x + d.x).clamp(-max_x, gpui::px(0.));
+                            lane_h_scroll.set_offset(off);
+                            cx.stop_propagation();
+                        }
+                    }
+                });
             if in_lane.is_empty() {
                 list = list.child(
                     v_flex()

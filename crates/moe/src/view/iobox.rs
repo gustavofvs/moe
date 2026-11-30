@@ -79,6 +79,21 @@ pub(super) fn code(id: ElementId, text: &str, lang: &str) -> TextView {
     TextView::markdown(id, fence(text, lang)).style(TextViewStyle::default().code_block(block)).selectable(true)
 }
 
+/// Highlighted, selectable mono text with no inner card/border/language badge — for inline
+/// command inputs that already live inside a card alongside a `$ ` prompt prefix.
+pub(super) fn code_inline(id: ElementId, text: &str, lang: &str) -> TextView {
+    let block = gpui::StyleRefinement::default()
+        .bg(gpui::transparent_black())
+        .border_0()
+        .p_0()
+        .m_0()
+        .rounded_none();
+    TextView::markdown(id, fence(text, lang))
+        .style(TextViewStyle::default().code_block(block))
+        .code_block_actions(|_, _, _| gpui::Empty)
+        .selectable(true)
+}
+
 thread_local! { static HANDLES: RefCell<HashMap<String, ScrollHandle>> = RefCell::default(); }
 
 /// A box scrolling on its own: the wheel is consumed here while the box can still move that way,

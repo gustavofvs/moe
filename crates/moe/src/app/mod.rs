@@ -147,6 +147,7 @@ pub struct Moe {
     /// The project whose kanban board fills the main area (orchestrator mode).
     pub board: Option<PathBuf>,
     pub board_version: u64,
+    pub board_lanes_scroll: gpui::ScrollHandle,
     /// Cached board cards by id (refreshed on startup and board changes) for `#<id>` hover previews.
     pub cards_by_id: Arc<HashMap<i64, moe_db::Card>>,
     /// Per card, rebuilt with the cache: (sent back to building, a reviewer is open). Feeds the sidebar badges.
@@ -300,6 +301,7 @@ impl Moe {
             _subs: subs,
             board: None,
             board_version: 0,
+            board_lanes_scroll: gpui::ScrollHandle::new(),
             cards_by_id: Arc::new(load_cards_map()),
             card_flags: Arc::default(),
             claude_limits: None,

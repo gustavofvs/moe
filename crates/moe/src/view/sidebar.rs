@@ -45,10 +45,14 @@ impl Moe {
     // ---- sidebar: projects → branches → sessions --------------------------
 
     pub(super) fn session_row(&self, s: &Session, indent: f32, visible: &Arc<Vec<u64>>, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        self.session_row_inner(s, indent, None, true, visible, p, cx)
+    }
+
+    fn session_row_inner(&self, s: &Session, indent: f32, title_override: Option<String>, show_badge: bool, visible: &Arc<Vec<u64>>, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.current == Some(s.id);
         let multi_on = self.selected_sessions.contains(&s.id);
         let id = s.id;
-        let title = if s.display_title().is_empty() { self.i18n.t("untitled") } else { s.display_title().to_string() };
+        let title = title_override.unwrap_or_else(|| if s.display_title().is_empty() { self.i18n.t("untitled") } else { s.display_title().to_string() });
         let running = s.running || s.connecting || s.t.awake.is_some();
         let status = if running { p.acc } else if s.failed { p.red } else if s.t.usage.turns > 0 { p.green } else { p.subtle };
         let indicator = div().size(z(5.)).flex_none().rounded_full().bg(status);
@@ -57,7 +61,7 @@ impl Moe {
         } else {
             indicator.into_any_element()
         };
-        let badge = self.card_badge(s, &p);
+        let badge = show_badge.then(|| self.card_badge(s, &p)).flatten();
         let vis = visible.clone();
         let bulk_ids: Option<Vec<u64>> = (multi_on && self.selected_sessions.len() > 1).then(|| self.selected_sessions.iter().copied().collect());
         h_flex()
@@ -133,10 +137,15 @@ impl Moe {
 
     /// The card-state badge of a worker or reviewer row: the board's lane label and colour.
     fn card_badge(&self, s: &Session, p: &Pal) -> Option<AnyElement> {
+        let card_id = leading_card_id(s)?;
+        self.badge_for_card(card_id, &s.role, p)
+    }
+
+    fn badge_for_card(&self, card_id: i64, role: &str, p: &Pal) -> Option<AnyElement> {
         use super::card_badge::{Badge, badge_kind};
-        let card = self.cards_by_id.get(&leading_card_id(s)?)?;
+        let card = self.cards_by_id.get(&card_id)?;
         let (back, reviewing) = self.card_flags.get(&card.id).copied().unwrap_or_default();
-        let kind = badge_kind(&s.role, &card.lane, back, self.integrating == Some(card.id), reviewing)?;
+        let kind = badge_kind(role, &card.lane, back, self.integrating == Some(card.id), reviewing)?;
         let lane = |l: &str| (self.i18n.t(&format!("lane-{l}")), crate::board_view::lane_accent(l, p));
         let (ic, (label, color)) = match kind {
             Badge::Building => (ph!("wrench"), lane("building")),
@@ -464,8 +473,71 @@ impl Moe {
                 if let Some(c) = coord {
                     let cid = c.id;
                     let (shown, hidden) = self.shown_agents(cid);
-                    for w in shown.iter().filter_map(|id| self.sessions.iter().find(|s| s.id == *id)) {
-                        list = list.child(self.session_row(w, 26., &visible, p, cx));
+                    let pairs: Vec<(u64, Option<i64>)> = shown
+                        .iter()
+                        .filter_map(|id| self.sessions.iter().find(|s| s.id == *id).map(|s| (s.id, leading_card_id(s))))
+                        .collect();
+                    for group in group_card_agents(&pairs) {
+                        match group {
+                            AgentGroup::Single(sid) => {
+                                if let Some(w) = self.sessions.iter().find(|s| s.id == sid) {
+                                    list = list.child(self.session_row(w, 26., &visible, p, cx));
+                                }
+                            }
+                            AgentGroup::Card { card_id, mut sessions } => {
+                                sessions.sort_by_key(|sid| {
+                                    let role = self.sessions.iter().find(|s| s.id == *sid).map_or("", |s| s.role.as_str());
+                                    match role {
+                                        "worker" => 0,
+                                        "reviewer" => 1,
+                                        _ => 2,
+                                    }
+                                });
+                                let card_title = self
+                                    .cards_by_id
+                                    .get(&card_id)
+                                    .map(|card| format!("#{card_id} {}", card.title))
+                                    .or_else(|| sessions.first().and_then(|sid| self.sessions.iter().find(|s| s.id == *sid)).map(|s| s.display_title().to_string()))
+                                    .unwrap_or_else(|| format!("#{card_id}"));
+                                let badge = self.badge_for_card(card_id, "worker", &p).or_else(|| self.badge_for_card(card_id, "reviewer", &p));
+                                let first_sid = sessions.first().copied();
+                                list = list.child(
+                                    h_flex()
+                                        .id(eid("card-grp", card_id as u64))
+                                        .w_full()
+                                        .h(z(ROW_H - 2.))
+                                        .pl(z(26.))
+                                        .pr(z(8.))
+                                        .gap(z(6.))
+                                        .rounded(z(6.))
+                                        .cursor_pointer()
+                                        .text_size(z(13.))
+                                        .text_color(p.muted)
+                                        .hover(move |st| st.bg(p.hover).text_color(p.text))
+                                        .child(div().flex_1().min_w_0().truncate().child(card_title))
+                                        .when_some(badge, gpui::ParentElement::child)
+                                        .when_some(self.card_popover_for(card_id), |d, pop| {
+                                            d.tooltip(move |_, cx| cx.new(|_| pop.clone()).into())
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sid) = first_sid {
+                                                this.select(sid, cx);
+                                            }
+                                        })),
+                                );
+                                for sid in sessions {
+                                    if let Some(w) = self.sessions.iter().find(|s| s.id == sid) {
+                                        let role_name = match w.role.as_str() {
+                                            "worker" => self.i18n.t("role-worker"),
+                                            "reviewer" => self.i18n.t("role-reviewer"),
+                                            other if !other.is_empty() => other.to_string(),
+                                            _ => w.display_title().to_string(),
+                                        };
+                                        list = list.child(self.session_row_inner(w, 40., Some(role_name), false, &visible, p, cx));
+                                    }
+                                }
+                            }
+                        }
                     }
                     let open = self.panels.agents_open.contains(&cid);
                     if hidden > 0 || open {
@@ -713,5 +785,59 @@ impl Moe {
             .collect();
         let (rows, hidden) = fold_subs(all, self.panels.agents_open.contains(&cid));
         (rows.into_iter().filter_map(|e| if let SubKey::Session(id) = e.key { Some(id) } else { None }).collect(), hidden)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AgentGroup {
+    Single(u64),
+    Card { card_id: i64, sessions: Vec<u64> },
+}
+
+/// Groups orchestrator child sessions that share a card id (e.g. Worker + Reviewer on `#72`)
+/// into a single task header with role sub-rows; lone sessions stay flat.
+fn group_card_agents(items: &[(u64, Option<i64>)]) -> Vec<AgentGroup> {
+    let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for &(_, cid) in items {
+        if let Some(id) = cid {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    let mut out: Vec<AgentGroup> = Vec::new();
+    let mut seen: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for &(sid, cid) in items {
+        if let Some(id) = cid
+            && counts.get(&id).copied().unwrap_or(0) > 1
+        {
+            if let Some(&idx) = seen.get(&id) {
+                if let AgentGroup::Card { sessions, .. } = &mut out[idx] {
+                    sessions.push(sid);
+                }
+            } else {
+                seen.insert(id, out.len());
+                out.push(AgentGroup::Card { card_id: id, sessions: vec![sid] });
+            }
+        } else {
+            out.push(AgentGroup::Single(sid));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_multiple_sessions_of_same_card_only() {
+        let g = group_card_agents(&[(1, Some(72)), (2, Some(73)), (3, Some(72)), (4, None)]);
+        assert_eq!(
+            g,
+            vec![
+                AgentGroup::Card { card_id: 72, sessions: vec![1, 3] },
+                AgentGroup::Single(2),
+                AgentGroup::Single(4),
+            ]
+        );
     }
 }

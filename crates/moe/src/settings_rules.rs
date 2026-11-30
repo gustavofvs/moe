@@ -167,12 +167,20 @@ pub fn page(w: &mut SettingsWindow, projects: &[PathBuf], i: &I18n, p: Pal, wind
     }
     r.sync(window, cx);
     let this = cx.entity();
+    let home_dir = home();
+    let short_path = |path: &Path| -> String {
+        if let Ok(rel) = path.strip_prefix(&home_dir) {
+            format!("~/{}", rel.display())
+        } else {
+            path.display().to_string()
+        }
+    };
     let options: Vec<(SharedString, SharedString)> = files
         .iter()
         .map(|f| {
             let label = match &f.scope {
                 Some(s) => format!("{s} · {}", f.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())),
-                None => format!("{} · {}", i.t("set-rules-global"), f.path.display()),
+                None => format!("{} · {}", i.t("set-rules-global"), short_path(&f.path)),
             };
             (SharedString::from(f.path.display().to_string()), SharedString::from(label))
         })
@@ -201,9 +209,11 @@ pub fn page(w: &mut SettingsWindow, projects: &[PathBuf], i: &I18n, p: Pal, wind
         let mut col = v_flex().w_full().gap(px(10.));
         col = col.child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .gap(px(8.))
-                .child(div().text_size(px(12.)).text_color(p.muted).child(sel.display().to_string()))
-                .child(div().text_size(px(12.)).text_color(p.subtle).child(status.clone())),
+                .child(div().min_w_0().flex_1().truncate().text_size(px(12.)).text_color(p.muted).child(sel.display().to_string()))
+                .child(div().flex_none().text_size(px(12.)).text_color(p.subtle).child(status.clone())),
         );
         if let Some(ed) = editor.clone() {
             col = col.child(div().w_full().p(px(8.)).rounded(px(8.)).border_1().border_color(p.line).bg(p.card).text_size(px(13.)).child(Textarea::new(&ed).appearance(false)));

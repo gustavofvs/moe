@@ -251,7 +251,7 @@ impl Moe {
                 d.child(h_flex().justify_between().items_center().child(heading("tool-input")).children(in_btn))
                     .child(card().child(h_flex().id(eid("in", k)).items_start().gap(z(8.)).px(z(12.)).py(z(8.))
                         .children(prefix.map(|f| div().flex_none().text_color(p.subtle).child(f)))
-                        .child(div().min_w_0().flex_1().child(iobox::code(eid("in-t", k), &shown, &in_lang)))))
+                        .child(div().min_w_0().flex_1().max_h(z(160.)).overflow_hidden().child(iobox::code_inline(eid("in-t", k), &shown, &in_lang)))))
             })
             .child(h_flex().justify_between().items_center().child(heading("tool-output")).children(out_btn))
             .when(!has_output, |d| d.child(div().text_size(z(13.)).text_color(p.subtle).child(i.t(if live { "tool-waiting" } else { "tool-no-output" }))))

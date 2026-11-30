@@ -297,7 +297,7 @@ impl Render for CardPopover {
                     .line_clamp(2)
                     .child(self.title.clone()),
             )
-            .when_some(self.note.clone(), |d, note| {
+            .when_some(self.note.as_deref().map(|n| truncate_popover_text(n, 160)), |d, note| {
                 d.child(
                     div()
                         .pl(z(8.))
@@ -306,17 +306,19 @@ impl Render for CardPopover {
                         .text_size(z(12.))
                         .line_height(z(16.5))
                         .text_color(p.muted)
-                        .line_clamp(3)
+                        .max_h(z(52.))
+                        .overflow_hidden()
                         .child(note),
                 )
             })
-            .when_some(body_spec, |d, spec| {
+            .when_some(body_spec.as_deref().map(|s| truncate_popover_text(s, 160)), |d, spec| {
                 d.child(
                     div()
                         .text_size(z(12.))
                         .line_height(z(16.5))
                         .text_color(p.subtle)
-                        .line_clamp(3)
+                        .max_h(z(52.))
+                        .overflow_hidden()
                         .child(spec),
                 )
             })
@@ -451,5 +453,33 @@ impl Moe {
             worker,
             click_hint: i.t("card-click-open"),
         })
+    }
+}
+
+/// Truncates a popover note/spec cleanly to at most `max_chars` (and collapses newlines to spaces)
+/// so GPUI never clips a line in half.
+fn truncate_popover_text(text: &str, max_chars: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        head
+    } else {
+        format!("{}…", head.trim_end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popover_text_truncates_cleanly() {
+        assert_eq!(truncate_popover_text("short note", 20), "short note");
+        assert_eq!(truncate_popover_text("line1\n\nline2   line3", 40), "line1 line2 line3");
+        let long = "a".repeat(200);
+        let out = truncate_popover_text(&long, 160);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.chars().count(), 161);
     }
 }
