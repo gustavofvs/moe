@@ -184,6 +184,12 @@ fn resolve_enabled(m: &Manifest, on: Option<bool>, approved: Option<&Vec<String>
     on == Some(true) && approved.is_some_and(|a| sorted(a) == sorted(&m.permissions))
 }
 
+/// A URL starts with a scheme (`https://`); a file path that merely contains "://" is a path,
+/// so it still gets canonicalized and can't escape its grant through a symlink.
+fn is_url(s: &str) -> bool {
+    s.split_once("://").is_some_and(|(scheme, _)| scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))
+}
+
 /// Host-side caps per plugin (bands, panels, views, toasts) and the memory limit.
 const MAX_KEYS: usize = 32;
 const MAX_MEMORY: usize = 512 << 20;
@@ -234,7 +240,7 @@ impl State {
         if path.split('/').any(|c| c == "..") {
             return false;
         }
-        let url = kind == "open" && path.contains("://");
+        let url = kind == "open" && is_url(&path);
         let path = if url { path } else { match canon(&path) { Some(p) => p, None => return false } };
         self.perms.iter().filter_map(|p| p.strip_prefix(kind).and_then(|r| r.strip_prefix(':'))).any(|prefix| {
             let prefix = expand(prefix);
@@ -895,6 +901,12 @@ mod tests {
         let mut more = user.clone();
         more.permissions.push("exec:/bin/rm".into());
         assert!(!resolve_enabled(&more, Some(true), Some(&perms)), "changed permissions need re-approval");
+    }
+
+    #[test]
+    fn only_a_leading_scheme_makes_a_url() {
+        assert!(is_url("https://github.com/a") && is_url("vscode://file/x"));
+        assert!(!is_url("/Applications/Backboard.app/x://y") && !is_url("://x") && !is_url("~/git/a://b"));
     }
 
     #[test]
