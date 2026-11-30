@@ -19,6 +19,7 @@ worked-for = Worked for { $secs }
 steps = { $done }/{ $total } steps
 tool-failed = Failed
 tool-input = Input
+tool-expand = Expand
 tool-output = Output
 tool-no-output = No output
 tool-waiting = Waiting for the result

@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use gpui::{AnyElement, Context, ElementId, FontWeight, IntoElement, div};
 use gpui_component::shimmer::ShimmerText;
-use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{h_flex, v_flex};
 use moe_core::{Diff, Tool, ToolStatus, one_line};
 
@@ -225,24 +224,39 @@ impl Moe {
         let heading = |key: &str| div().text_size(z(14.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(i.t(key));
         let card = || v_flex().w_full().min_w_0().rounded(z(8.)).border_1().border_color(p.border).overflow_hidden().font_family(mono.clone()).text_size(z(13.)).line_height(z(19.));
         let has_output = !out_tail.is_empty() || !t.diffs.is_empty() || !t.images.is_empty();
-        // Claude's result: "Input" (max-h-40) only when there is one, then "Output" (max-h 400 px).
+        let input = iobox::input_text(t);
+        let in_lang = input.as_deref().map(|x| iobox::lang_for(t, x, true)).unwrap_or_default();
+        let out_lang = iobox::lang_for(t, &out_tail, false);
+        // The dialog shows both in full, the output as the transcript keeps it.
+        let sections: Vec<(String, String, String)> = input.iter().map(|x| (i.t("tool-input"), x.clone(), in_lang.clone()))
+            .chain((!t.output.is_empty()).then(|| (i.t("tool-output"), t.output.clone(), iobox::lang_for(t, &t.output, false)))).collect();
+        let (dlg_title, expand_tip) = (one_line(&t.title.replace(&base, "")), i.t("tool-expand"));
+        let expand = (!sections.is_empty()).then(|| {
+            div().id(eid("expand", k)).flex_none().cursor_pointer().child(icon(ph!("arrows-out"), 14., p.subtle))
+                .hover(move |st| st.opacity(0.7))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(expand_tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |_, _, window, cx| iobox::open_tool_dialog(window, cx, dlg_title.clone(), sections.clone(), k)))
+        });
+        // The button sits in the Input heading, or in the Output one when there is no Input.
+        let (in_btn, out_btn) = if input.is_some() { (expand, None) } else { (None, expand) };
+        // Claude's result: "Input" only when there is one (cut to a few lines; the dialog has the rest), then "Output" (max-h 400 px).
         let body = v_flex()
             .w_full()
             .min_w_0()
             .mt(z(6.))
             .gap(z(6.))
-            .when_some(t.command.clone(), |d, c| {
-                d.child(heading("tool-input"))
-                    .child(card().child(h_flex().id(eid("in", k)).max_h(z(160.)).overflow_y_scroll().items_start().gap(z(8.)).px(z(12.)).py(z(8.)).child(div().flex_none().text_color(p.subtle).child(folder)).child(div().min_w_0().child(c))))
+            .when_some(input.clone(), |d, c| {
+                let (shown, _) = iobox::compact(&c, iobox::INPUT_LINES);
+                let prefix = t.command.is_some().then_some(folder);
+                d.child(h_flex().justify_between().items_center().child(heading("tool-input")).children(in_btn))
+                    .child(card().child(h_flex().id(eid("in", k)).items_start().gap(z(8.)).px(z(12.)).py(z(8.))
+                        .children(prefix.map(|f| div().flex_none().text_color(p.subtle).child(f)))
+                        .child(div().min_w_0().flex_1().child(iobox::code(eid("in-t", k), &shown, &in_lang)))))
             })
-            .child(heading("tool-output"))
+            .child(h_flex().justify_between().items_center().child(heading("tool-output")).children(out_btn))
             .when(!has_output, |d| d.child(div().text_size(z(13.)).text_color(p.subtle).child(i.t(if live { "tool-waiting" } else { "tool-no-output" }))))
             .when(!out_tail.is_empty() && t.diffs.is_empty(), |d| {
-                let output = out_tail.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-                let mut block = gpui::StyleRefinement::default().rounded(z(8.)).max_h(z(400.));
-                block.overflow.y = Some(gpui::Overflow::Scroll);
-                d.child(TextView::html(eid("out", k), format!("<pre>{output}</pre>"))
-                    .style(TextViewStyle::default().code_block(block)).selectable(true))
+                d.child(iobox::scroll_box(format!("io-out-{sid}-{}", t.id), 400., iobox::code(eid("out", k), &out_tail, &out_lang)))
             })
             .when(!t.diffs.is_empty() || !t.images.is_empty(), |d| {
                 d.child(card().children(t.diffs.iter().map(|df| diff_view(df, rel(&df.path), &p)))
