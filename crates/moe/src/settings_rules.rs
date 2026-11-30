@@ -62,6 +62,15 @@ pub fn save(path: &Path, text: &str, opened: Option<&str>, force: bool) -> io::R
     Ok(Saved::Done)
 }
 
+/// Editor text and opened content for `path`: a draft keeps the content it was opened from
+/// (so a change made on disk meanwhile is still a conflict on Save); otherwise the disk is read now.
+fn open_file(path: &Path, draft: Option<(String, Option<String>)>) -> io::Result<(String, Option<String>)> {
+    match draft {
+        Some(d) => Ok(d),
+        None => read(path).map(|disk| (disk.clone().unwrap_or_default(), disk)),
+    }
+}
+
 #[derive(Default)]
 pub struct Rules {
     selected: Option<PathBuf>,
@@ -69,7 +78,8 @@ pub struct Rules {
     loaded: Option<(PathBuf, Option<String>)>,
     editor: Option<Entity<TextareaState>>,
     /// Unsaved edits of files switched away from.
-    drafts: HashMap<PathBuf, String>,
+    /// (edited text, disk content it was opened from).
+    drafts: HashMap<PathBuf, (String, Option<String>)>,
     conflict: bool,
     error: Option<String>,
 }
@@ -89,17 +99,17 @@ impl Rules {
         if let Some((prev, disk)) = self.loaded.take() {
             let text = editor.read(cx).value().to_string();
             if Some(text.as_str()) != disk.as_deref().or(Some("")) {
-                self.drafts.insert(prev, text);
+                self.drafts.insert(prev, (text, disk));
             }
         }
-        let disk = read(&sel).unwrap_or_else(|e| {
+        self.error = None;
+        let (text, opened) = open_file(&sel, self.drafts.remove(&sel)).unwrap_or_else(|e| {
             tracing::warn!(path = %sel.display(), error = %e, "rules file unreadable");
             self.error = Some(e.to_string());
-            None
+            (String::new(), None)
         });
-        let text = self.drafts.remove(&sel).or_else(|| disk.clone()).unwrap_or_default();
         editor.update(cx, |s, cx| s.set_value(text, window, cx));
-        self.loaded = Some((sel, disk));
+        self.loaded = Some((sel, opened));
         self.conflict = false;
     }
 
@@ -256,6 +266,20 @@ mod tests {
         let paths: Vec<_> = f.iter().map(|f| f.path.to_str().unwrap()).collect();
         assert_eq!(paths, ["/h/.claude/CLAUDE.md", "/h/.codex/AGENTS.md", "/w/app/CLAUDE.md", "/w/app/AGENTS.md", "/w/lib/CLAUDE.md", "/w/lib/AGENTS.md"]);
         assert_eq!((f[0].scope.clone(), f[2].scope.clone()), (None, Some("app".into())));
+    }
+
+    #[test]
+    fn draft_keeps_original_opened_content() {
+        let d = tmp("draft");
+        let p = d.join("CLAUDE.md");
+        save(&p, "v1", None, false).unwrap();
+        let draft = Some(("edited".to_string(), Some("v1".to_string())));
+        std::fs::write(&p, "outside").unwrap();
+        let (text, opened) = open_file(&p, draft).unwrap();
+        assert_eq!((text.as_str(), opened.as_deref()), ("edited", Some("v1")));
+        assert_eq!(save(&p, &text, opened.as_deref(), false).unwrap(), Saved::Conflict);
+        assert_eq!(open_file(&p, None).unwrap(), ("outside".to_string(), Some("outside".to_string())));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
