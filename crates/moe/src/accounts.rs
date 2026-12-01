@@ -1,12 +1,15 @@
 //! Reads the currently signed-in account metadata for each supported agent CLI
 //! (Claude Code, Codex, Antigravity) from local non-secret fields for display in Settings.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use moe_acp::AgentKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+const AGY_LOG_TAIL_BYTES: u64 = 65_536;
 
 /// An isolated extra account profile for a coding agent (ADR 0018).
 /// Each profile uses its own config directory passed via `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
@@ -203,6 +206,20 @@ fn title_case(s: &str) -> String {
     }
 }
 
+/// Reads at most the final `max_bytes` of `path` so huge CLI logs never stall account lookup.
+fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > max_bytes {
+        let offset = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        file.seek(SeekFrom::End(-offset)).ok()?;
+    }
+    let cap = usize::try_from(len.min(max_bytes)).unwrap_or(65_536);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Detects the currently signed-in account for `agent` from local CLI state files.
 pub fn agent_account(agent: AgentKind) -> Option<AgentAccount> {
     agent_account_in(agent, None)
@@ -252,7 +269,7 @@ pub fn agent_account_in(agent: AgentKind, config_dir: Option<&Path>) -> Option<A
             {
                 return Some(AgentAccount { label: email.to_string(), detail: None });
             }
-            if let Ok(log) = std::fs::read_to_string(home.join(".gemini/antigravity-cli/cli.log"))
+            if let Some(log) = read_tail(&home.join(".gemini/antigravity-cli/cli.log"), AGY_LOG_TAIL_BYTES)
                 && let Some(acc) = parse_agy_log_account(&log)
             {
                 return Some(acc);
@@ -303,6 +320,22 @@ mod tests {
             parse_agy_log_account(log),
             Some(AgentAccount { label: "carol@example.com".into(), detail: Some("Enterprise".into()) })
         );
+
+        let dir = std::env::temp_dir().join(format!("moe-accounts-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("cli.log");
+        let mut content = "x".repeat(120_000);
+        content.push('\n');
+        content.push_str(log);
+        std::fs::write(&big, &content).unwrap();
+        let tail = read_tail(&big, AGY_LOG_TAIL_BYTES).unwrap();
+        assert!(tail.len() <= AGY_LOG_TAIL_BYTES as usize + 4);
+        assert_eq!(
+            parse_agy_log_account(&tail),
+            Some(AgentAccount { label: "carol@example.com".into(), detail: Some("Enterprise".into()) })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

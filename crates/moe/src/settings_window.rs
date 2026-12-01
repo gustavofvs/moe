@@ -1,7 +1,8 @@
 //! The Settings window (⌘,): general (language, orchestrator, thinking), plugins, agents.
 //! Every change goes through the main window's `Moe`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use gpui::{AnyWindowHandle, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, prelude::*, px, svg};
 use gpui_component::ActiveTheme as _;
@@ -13,22 +14,176 @@ use moe_acp::AgentKind;
 use moe_core::Level;
 use moe_i18n::{I18n, Lang};
 
+use crate::accounts::AgentProfile;
 use crate::app::Moe;
 use crate::ph;
 use crate::theme::Pal;
+
+/// Background-probed CLI binary paths, signed-in accounts, and per-profile accounts so `render`
+/// never blocks the UI thread on filesystem / `PATH` walks.
+#[derive(Clone, Debug, Default)]
+struct SettingsProbe {
+    loaded: bool,
+    paths: HashMap<AgentKind, Option<String>>,
+    accounts: HashMap<AgentKind, Option<String>>,
+    profile_accounts: HashMap<String, Option<String>>,
+}
+
+impl SettingsProbe {
+    fn collect(profiles: Vec<AgentProfile>) -> Self {
+        let mut paths = HashMap::new();
+        let mut accounts = HashMap::new();
+        for a in AgentKind::ALL {
+            let bin = match a {
+                AgentKind::Claude => "claude",
+                AgentKind::Codex => "codex",
+                AgentKind::Agy => "agy",
+            };
+            paths.insert(a, moe_acp::which(bin).map(|p| p.display().to_string()));
+            accounts.insert(a, crate::accounts::agent_account(a).map(|acc| acc.display()));
+        }
+        let mut profile_accounts = HashMap::with_capacity(profiles.len());
+        for prof in profiles {
+            let acc = prof
+                .agent_kind()
+                .and_then(|a| crate::accounts::agent_account_in(a, Some(&prof.config_dir)))
+                .map(|acc| acc.display());
+            profile_accounts.insert(prof.id, acc);
+        }
+        Self { loaded: true, paths, accounts, profile_accounts }
+    }
+}
+
+/// Cached SQLite orchestra role picks so `render` and dropdown getters never hit SQLite on every frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RolePicks {
+    orch_agent: Option<String>,
+    orch_model: Option<String>,
+    worker_agent: Option<String>,
+    worker_model: Option<String>,
+}
+
+impl RolePicks {
+    fn load() -> Self {
+        Self {
+            orch_agent: crate::orchestra::global_pick("orch_agent"),
+            orch_model: crate::orchestra::global_pick("orch_model"),
+            worker_agent: crate::orchestra::global_pick("worker_agent"),
+            worker_model: crate::orchestra::global_pick("worker_model"),
+        }
+    }
+}
+
+/// Subset of `Moe` state that actually affects the Settings window. Used to ignore unrelated
+/// main-window notifications (streaming chunks, terminal ticks, etc.).
+#[derive(Clone, PartialEq, Eq)]
+struct SettingsFingerprint {
+    lang: Lang,
+    level: Level,
+    thinking_display: String,
+    thinking_expanded: bool,
+    notifications: bool,
+    agent: AgentKind,
+    projects_len: usize,
+    perm_rules_len: usize,
+    plugins_state: Vec<(String, bool, Option<String>)>,
+    profiles: Vec<(String, String, String)>,
+    models_counts: Vec<(AgentKind, usize)>,
+}
+
+impl SettingsFingerprint {
+    fn capture(m: &Moe) -> Self {
+        Self {
+            lang: m.i18n.lang,
+            level: m.level,
+            thinking_display: m.thinking_display.clone(),
+            thinking_expanded: m.thinking_expanded,
+            notifications: m.notifications,
+            agent: m.agent,
+            projects_len: m.projects.len(),
+            perm_rules_len: m.perm_rules.len(),
+            plugins_state: m.plugins.plugins().into_iter().map(|p| (p.name, p.enabled, p.error)).collect(),
+            profiles: m.agent_profiles.iter().map(|p| (p.id.clone(), p.agent.clone(), p.label.clone())).collect(),
+            models_counts: AgentKind::ALL.into_iter().map(|a| (a, m.models_for(a).len())).collect(),
+        }
+    }
+}
 
 pub struct SettingsWindow {
     main: Entity<Moe>,
     main_window: AnyWindowHandle,
     rules: crate::settings_rules::Rules,
     perms: crate::settings_permissions::Perms,
+    cached_i18n: Option<Arc<I18n>>,
+    probe: SettingsProbe,
+    role_picks: RolePicks,
+    last_fp: Option<SettingsFingerprint>,
     _sub: Subscription,
 }
 
 impl SettingsWindow {
     pub fn new(main: Entity<Moe>, main_window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
-        let _sub = cx.observe(&main, |_, _, cx| cx.notify());
-        Self { main, main_window, rules: crate::settings_rules::Rules::default(), perms: crate::settings_permissions::Perms::default(), _sub }
+        // NOTE: `Moe::open_settings` holds an exclusive mutable lease on `Entity<Moe>`, so never
+        // call `main.read(cx)` synchronously inside `new`.
+        let _sub = cx.observe(&main, |this, main, cx| {
+            let (next_fp, profiles_changed, profiles) = {
+                let m = main.read(cx);
+                let fp = SettingsFingerprint::capture(m);
+                let changed = this.last_fp.as_ref().is_some_and(|prev| prev.profiles != fp.profiles);
+                let profs = if changed { Some(m.agent_profiles.clone()) } else { None };
+                (fp, changed, profs)
+            };
+            if this.last_fp.as_ref() != Some(&next_fp) {
+                this.last_fp = Some(next_fp);
+                if profiles_changed
+                    && let Some(profs) = profiles
+                {
+                    this.spawn_probe(profs, cx);
+                }
+                cx.notify();
+            }
+        });
+        // Run initial CLI/account/SQLite probes off the UI thread on the next tick so the
+        // Settings window opens instantaneously without stalling on PATH / filesystem / SQLite I/O.
+        let main_for_init = main.clone();
+        cx.spawn(async move |weak, cx| {
+            let profiles = main_for_init.read_with(cx, |m, _| m.agent_profiles.clone());
+            let (probe, picks) = cx
+                .background_executor()
+                .spawn(async move { (SettingsProbe::collect(profiles), RolePicks::load()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.probe = probe;
+                this.role_picks = picks;
+                cx.notify();
+            });
+        })
+        .detach();
+        Self {
+            main,
+            main_window,
+            rules: crate::settings_rules::Rules::default(),
+            perms: crate::settings_permissions::Perms::default(),
+            cached_i18n: None,
+            probe: SettingsProbe::default(),
+            role_picks: RolePicks::default(),
+            last_fp: None,
+            _sub,
+        }
+    }
+
+    fn spawn_probe(&self, profiles: Vec<AgentProfile>, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let probe = cx
+                .background_executor()
+                .spawn(async move { SettingsProbe::collect(profiles) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.probe = probe;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -115,9 +270,21 @@ fn badge(text: impl Into<SharedString>, bg: gpui::Hsla, fg: gpui::Hsla) -> impl 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Pal::of(cx);
-        let (projects, i18n) = {
+        let (projects, main_lang, init_fp) = {
             let m = self.main.read(cx);
-            (m.projects.clone(), I18n::new(m.i18n.lang))
+            let fp = self.last_fp.is_none().then(|| SettingsFingerprint::capture(m));
+            (m.projects.clone(), m.i18n.lang, fp)
+        };
+        if let Some(fp) = init_fp {
+            self.last_fp = Some(fp);
+        }
+        let i18n = match &self.cached_i18n {
+            Some(existing) if existing.lang == main_lang => existing.clone(),
+            _ => {
+                let fresh = Arc::new(I18n::new(main_lang));
+                self.cached_i18n = Some(fresh.clone());
+                fresh
+            }
         };
         let rules_page = crate::settings_rules::page(self, &projects, &i18n, p, window, cx);
         let perms_page = crate::settings_permissions::page(self, &i18n, p, cx);
@@ -389,12 +556,16 @@ impl Render for SettingsWindow {
 
         let (ag_get, ag_set) = (self.main.clone(), self.main.clone());
         let (oa_set, om_set, wa_set, wm_set) = (self.main.clone(), self.main.clone(), self.main.clone(), self.main.clone());
-        let eff_orch_agent = crate::orchestra::global_pick("orch_agent")
-            .and_then(|c| AgentKind::from_code(&c))
+        let this_entity = cx.entity();
+        let picks = self.role_picks.clone();
+        let eff_orch_agent = picks
+            .orch_agent
+            .as_deref()
+            .and_then(AgentKind::from_code)
             .unwrap_or(m.agent);
-        let eff_worker_agent = crate::orchestra::global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c));
+        let eff_worker_agent = picks.worker_agent.as_deref().and_then(AgentKind::from_code);
         let worker_same_agent = crate::session::allow_orch_choice_for_worker_model(eff_orch_agent, eff_worker_agent);
-        let first_by_agent: std::collections::HashMap<AgentKind, String> = AgentKind::ALL
+        let first_by_agent: HashMap<AgentKind, String> = AgentKind::ALL
             .into_iter()
             .filter_map(|a| m.models_for(a).into_iter().next().map(|md| (a, md.id)))
             .collect();
@@ -420,6 +591,10 @@ impl Render for SettingsWindow {
             .and_then(|wa| first_by_agent.get(&wa).cloned())
             .unwrap_or_default();
 
+        let (oa_e_get, oa_e_set) = (this_entity.clone(), this_entity.clone());
+        let (om_e_get, om_e_set) = (this_entity.clone(), this_entity.clone());
+        let (wa_e_get, wa_e_set) = (this_entity.clone(), this_entity.clone());
+        let (wm_e_get, wm_e_set) = (this_entity.clone(), this_entity);
         let mut roles_group = SettingGroup::new()
             .title(i.t("set-role-engines"))
             .description(i.t("set-role-engines-hint"))
@@ -442,10 +617,16 @@ impl Render for SettingsWindow {
                 i.t("orch-agent"),
                 SettingField::dropdown(
                     role_opts,
-                    move |_| SharedString::from(crate::orchestra::global_pick("orch_agent").unwrap_or_default()),
+                    move |cx| SharedString::from(oa_e_get.read(cx).role_picks.orch_agent.clone().unwrap_or_default()),
                     move |v, cx| {
-                        crate::orchestra::set_global_pick("orch_agent", if v.is_empty() { None } else { Some(&v) });
+                        let picked = (!v.is_empty()).then(|| v.to_string());
+                        crate::orchestra::set_global_pick("orch_agent", picked.as_deref());
                         crate::orchestra::set_global_pick("orch_model", None);
+                        oa_e_set.update(cx, |w, cx| {
+                            w.role_picks.orch_agent = picked;
+                            w.role_picks.orch_model = None;
+                            cx.notify();
+                        });
                         oa_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
@@ -454,9 +635,14 @@ impl Render for SettingsWindow {
                 format!("{} · {}", i.t("orch-agent"), i.t("pick-model")),
                 SettingField::dropdown(
                     orch_model_opts,
-                    move |_| SharedString::from(crate::orchestra::global_pick("orch_model").unwrap_or_default()),
+                    move |cx| SharedString::from(om_e_get.read(cx).role_picks.orch_model.clone().unwrap_or_default()),
                     move |v, cx| {
-                        crate::orchestra::set_global_pick("orch_model", if v.is_empty() { None } else { Some(&v) });
+                        let picked = (!v.is_empty()).then(|| v.to_string());
+                        crate::orchestra::set_global_pick("orch_model", picked.as_deref());
+                        om_e_set.update(cx, |w, cx| {
+                            w.role_picks.orch_model = picked;
+                            cx.notify();
+                        });
                         om_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
@@ -465,15 +651,21 @@ impl Render for SettingsWindow {
                 i.t("orch-workers"),
                 SettingField::dropdown(
                     worker_role_opts,
-                    move |_| SharedString::from(crate::orchestra::global_pick("worker_agent").unwrap_or_default()),
+                    move |cx| SharedString::from(wa_e_get.read(cx).role_picks.worker_agent.clone().unwrap_or_default()),
                     move |v, cx| {
-                        let picked = (!v.is_empty()).then_some(v.as_ref());
+                        let picked = (!v.is_empty()).then(|| v.to_string());
                         let def_m = picked
+                            .as_deref()
                             .and_then(AgentKind::from_code)
                             .filter(|a| *a != eff_orch_agent)
                             .and_then(|a| first_by_agent.get(&a).cloned());
-                        crate::orchestra::set_global_pick("worker_agent", picked);
+                        crate::orchestra::set_global_pick("worker_agent", picked.as_deref());
                         crate::orchestra::set_global_pick("worker_model", def_m.as_deref());
+                        wa_e_set.update(cx, |w, cx| {
+                            w.role_picks.worker_agent = picked;
+                            w.role_picks.worker_model = def_m;
+                            cx.notify();
+                        });
                         wa_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
@@ -483,12 +675,17 @@ impl Render for SettingsWindow {
                 format!("{} · {}", i.t("orch-workers"), i.t("pick-model")),
                 SettingField::dropdown(
                     worker_model_opts,
-                    move |_| {
-                        let cur = crate::orchestra::global_pick("worker_model").unwrap_or_default();
+                    move |cx| {
+                        let cur = wm_e_get.read(cx).role_picks.worker_model.clone().unwrap_or_default();
                         SharedString::from(if cur.is_empty() && !worker_same_agent { fallback_worker_model.clone() } else { cur })
                     },
                     move |v, cx| {
-                        crate::orchestra::set_global_pick("worker_model", if v.is_empty() { None } else { Some(&v) });
+                        let picked = (!v.is_empty()).then(|| v.to_string());
+                        crate::orchestra::set_global_pick("worker_model", picked.as_deref());
+                        wm_e_set.update(cx, |w, cx| {
+                            w.role_picks.worker_model = picked;
+                            cx.notify();
+                        });
                         wm_set.update(cx, super::app::Moe::board_changed);
                     },
                 ),
@@ -503,25 +700,23 @@ impl Render for SettingsWindow {
             i.t("set-account-signin"),
             i.t("set-account-remove"),
         );
-        let extra_profiles = self.main.read(cx).agent_profiles.clone();
+        let extra_profiles = m.agent_profiles.clone();
         let moe_for_profiles = self.main.clone();
+        let probe = &self.probe;
         let mut agents = SettingGroup::new().title(i.t("set-cli-status")).description(i.t("set-agents-hint"));
         for a in AgentKind::ALL {
-            let bin = match a {
-                AgentKind::Claude => "claude",
-                AgentKind::Codex => "codex",
-                AgentKind::Agy => "agy",
-            };
-            let path = moe_acp::which(bin).map(|p| p.display().to_string());
-            let account = crate::accounts::agent_account(a).map(|acc| acc.display());
+            let path = probe.paths.get(&a).cloned().flatten();
+            let account = probe.accounts.get(&a).cloned().flatten();
+            let probe_loaded = probe.loaded;
             let mono_cli = mono.clone();
             let (ft, mt, add_t) = (found_t.clone(), missing_t.clone(), add_acc_t.clone());
             let supports_profiles = crate::accounts::AgentProfile::env_var(a).is_some();
             let moe_add = moe_for_profiles.clone();
-            let desc = match (&path, &account) {
-                (Some(_), Some(acc)) => acc.clone(),
-                (Some(_), None) => no_acc_t.clone(),
-                (None, _) => String::new(),
+            let desc = match (probe_loaded, &path, &account) {
+                (false, _, _) => "…".to_string(),
+                (true, Some(_), Some(acc)) => acc.clone(),
+                (true, Some(_), None) => no_acc_t.clone(),
+                (true, None, _) => String::new(),
             };
             let item = SettingItem::new(
                 a.name(),
@@ -534,12 +729,17 @@ impl Render for SettingsWindow {
                         .when_some(path.clone(), |d, bp| {
                             d.child(div().font_family(mono_cli.clone()).text_size(px(12.)).text_color(p.subtle).child(bp))
                         })
-                        .child(badge(
-                            if ok { ft.clone() } else { mt.clone() },
-                            if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
-                            if ok { p.green } else { p.subtle },
-                        ))
-                        .when(ok && supports_profiles, |d| {
+                        .child({
+                            let (label, bg, fg) = if !probe_loaded {
+                                (SharedString::from("…"), p.fill, p.subtle)
+                            } else if ok {
+                                (SharedString::from(ft.clone()), p.green.opacity(if p.dark { 0.16 } else { 0.12 }), p.green)
+                            } else {
+                                (SharedString::from(mt.clone()), p.fill, p.subtle)
+                            };
+                            badge(label, bg, fg)
+                        })
+                        .when(probe_loaded && ok && supports_profiles, |d| {
                             d.child(
                                 Button::new(SharedString::from(format!("add-acc-{}", a.code())))
                                     .ghost()
@@ -555,8 +755,15 @@ impl Render for SettingsWindow {
             agents = agents.item(if desc.is_empty() { item } else { item.description(desc) });
 
             for prof in extra_profiles.iter().filter(|pr| pr.agent_kind() == Some(a)) {
-                let prof_acc = crate::accounts::agent_account_in(a, Some(&prof.config_dir))
-                    .map_or_else(|| no_acc_t.clone(), |acc| acc.display());
+                let prof_acc = if !probe_loaded {
+                    "…".to_string()
+                } else {
+                    probe
+                        .profile_accounts
+                        .get(&prof.id)
+                        .and_then(|o| o.clone())
+                        .unwrap_or_else(|| no_acc_t.clone())
+                };
                 let prof_login = prof.clone();
                 let prof_id = prof.id.clone();
                 let (si_t, rm_t) = (signin_t.clone(), remove_t.clone());

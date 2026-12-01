@@ -216,11 +216,22 @@ pub fn search_path() -> String {
 }
 
 fn pathext() -> Vec<String> {
-    std::env::var("PATHEXT")
+    let list: Vec<String> = std::env::var("PATHEXT")
         .ok()
-        .map(|s| s.split(';').filter(|e| !e.is_empty()).map(str::to_string).collect::<Vec<_>>())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| [".COM", ".EXE", ".BAT", ".CMD"].into_iter().map(str::to_string).collect())
+        .map(|s| {
+            s.split(';')
+                .filter_map(|e| {
+                    let lower = e.trim().to_ascii_lowercase();
+                    matches!(lower.as_str(), ".com" | ".exe" | ".bat" | ".cmd").then_some(lower)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if list.is_empty() {
+        [".com", ".exe", ".bat", ".cmd"].into_iter().map(str::to_string).collect()
+    } else {
+        list
+    }
 }
 
 fn resolve_file_with_pathext(candidate: &Path) -> Option<PathBuf> {
@@ -232,17 +243,11 @@ fn resolve_file_with_pathext(candidate: &Path) -> Option<PathBuf> {
     }
     let name = candidate.file_name()?.to_string_lossy();
     let parent = candidate.parent()?;
+    // NTFS is case-insensitive, so a single normalized probe per extension suffices.
     for ext in pathext() {
-        let lower = ext.to_ascii_lowercase();
-        let with_lower = parent.join(format!("{name}{lower}"));
-        if with_lower.is_file() {
-            return Some(with_lower);
-        }
-        if lower != ext {
-            let with_ext = parent.join(format!("{name}{ext}"));
-            if with_ext.is_file() {
-                return Some(with_ext);
-            }
+        let with_ext = parent.join(format!("{name}{ext}"));
+        if with_ext.is_file() {
+            return Some(with_ext);
         }
     }
     None
