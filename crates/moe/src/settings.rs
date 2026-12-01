@@ -29,6 +29,8 @@ pub struct Settings {
     /// Display names and icons the user gave projects, by folder.
     pub names: BTreeMap<String, String>,
     pub icons: BTreeMap<String, String>,
+    pub feat_browser_autofix: Option<bool>,
+    pub feat_browser_overlay: Option<bool>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -76,6 +78,8 @@ impl Settings {
             notifications: v["notifications"].as_bool(),
             names: map("names"),
             icons: map("icons"),
+            feat_browser_autofix: v["feat_browser_autofix"].as_bool(),
+            feat_browser_overlay: v["feat_browser_overlay"].as_bool(),
         }
     }
 
@@ -83,6 +87,7 @@ impl Settings {
         let v = json!({
             "lang": self.lang, "agent": self.agent, "cwd": self.cwd, "level": self.level, "projects": self.projects, "plugins": self.plugins, "plugin_approved": self.plugin_approved,
             "thinking": self.thinking, "thinking_display": self.thinking_display, "perm_mode": self.perm_mode, "inspector": self.inspector, "sidebar": self.sidebar, "notifications": self.notifications, "names": self.names, "icons": self.icons,
+            "feat_browser_autofix": self.feat_browser_autofix, "feat_browser_overlay": self.feat_browser_overlay,
         });
         crate::store::with("save settings", |db| db.set_setting("app", &v.to_string()));
     }

@@ -617,3 +617,16 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+set-browser-autofix = Auto-Fix de erros do Navegador
+set-browser-autofix-hint = Captura console.error, exceções não tratadas e falhas HTTP 4xx/5xx no navegador embutido para enviar ao agente em um clique.
+set-browser-overlay = Ghost Overlay de Design
+set-browser-overlay-hint = Permite sobrepor um print do design semitransparente em cima do preview ao vivo com controle de opacidade e divisão 50/50.
+web-err-count = { $n ->
+    [one] { $n } erro
+   *[other] { $n } erros
+}
+web-err-fix = Corrigir com IA
+web-err-clear = Limpar erros
+web-overlay-tip = Ghost Overlay: comparar print do design
+web-overlay-clear = Remover Ghost Overlay

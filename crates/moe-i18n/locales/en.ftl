@@ -617,3 +617,16 @@ changes-comment-mode = Comment mode
 changes-committed = Committed.
 changes-pushed = Pushed.
 changes-pr-opened = Opened PR/MR in browser.
+
+set-browser-autofix = Browser live error Auto-Fix
+set-browser-autofix-hint = Capture console.error, unhandled exceptions, and 4xx/5xx fetch errors in the embedded browser so you can send them to the agent in one click.
+set-browser-overlay = Design Ghost Overlay
+set-browser-overlay-hint = Allow overlaying a semi-transparent design screenshot over the live browser preview with opacity and split-swipe comparison.
+web-err-count = { $n ->
+    [one] { $n } error
+   *[other] { $n } errors
+}
+web-err-fix = Fix with AI
+web-err-clear = Clear errors
+web-overlay-tip = Ghost Overlay: compare design screenshot
+web-overlay-clear = Remove Ghost Overlay

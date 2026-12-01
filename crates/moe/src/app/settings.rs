@@ -25,6 +25,8 @@ impl Moe {
             notifications: Some(self.notifications),
             names: self.project_names.clone(),
             icons: self.custom_icons.clone(),
+            feat_browser_autofix: Some(self.feat_browser_autofix),
+            feat_browser_overlay: Some(self.feat_browser_overlay),
         }
         .save();
     }

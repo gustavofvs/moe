@@ -130,6 +130,7 @@ impl Render for SettingsWindow {
         let (th_get, th_set) = (self.main.clone(), self.main.clone());
         let (td_get, td_set) = (self.main.clone(), self.main.clone());
         let (nt_get, nt_set) = (self.main.clone(), self.main.clone());
+        let (ba_get, ba_set, bo_get, bo_set) = (self.main.clone(), self.main.clone(), self.main.clone(), self.main.clone());
         let general = SettingPage::new(i.t("set-general")).icon(Icon::empty().path(ph!("gear-six"))).group(
             SettingGroup::new()
                 .item(SettingItem::new(
@@ -210,6 +211,50 @@ impl Render for SettingsWindow {
                         ),
                     )
                     .description(i.t("set-notifications-hint")),
+                )
+                .item(
+                    SettingItem::new(
+                        i.t("set-browser-autofix"),
+                        SettingField::switch(
+                            move |cx| ba_get.read(cx).feat_browser_autofix,
+                            move |v, cx| {
+                                ba_set.update(cx, |m, cx| {
+                                    m.feat_browser_autofix = v;
+                                    if !v {
+                                        m.panels.web_errors.clear();
+                                    }
+                                    if let Some(w) = &m.panels.web {
+                                        w.set_error_capture(v);
+                                    }
+                                    m.save_settings();
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .description(i.t("set-browser-autofix-hint")),
+                )
+                .item(
+                    SettingItem::new(
+                        i.t("set-browser-overlay"),
+                        SettingField::switch(
+                            move |cx| bo_get.read(cx).feat_browser_overlay,
+                            move |v, cx| {
+                                bo_set.update(cx, |m, cx| {
+                                    m.feat_browser_overlay = v;
+                                    if !v {
+                                        m.panels.web_overlay_data = None;
+                                        if let Some(w) = &m.panels.web {
+                                            w.clear_ghost_overlay();
+                                        }
+                                    }
+                                    m.save_settings();
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .description(i.t("set-browser-overlay-hint")),
                 )
                 .item(SettingItem::new(
                     i.t("set-about"),
