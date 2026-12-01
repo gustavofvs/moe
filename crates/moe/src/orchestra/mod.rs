@@ -23,6 +23,7 @@ mod gates;
 mod integrate;
 mod leases;
 mod prompts;
+mod redteam;
 mod worktree;
 
 pub use cards::tool_allowed;
@@ -31,6 +32,7 @@ use integrate::integrate_branch;
 pub use adr::*;
 pub use gates::*;
 pub use prompts::*;
+pub use redteam::*;
 pub use worktree::*;
 
 /// Workers at once when the project has no limit of its own.

@@ -617,3 +617,7 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+set-redteam = Revisão Red-Team Cross-Model
+set-redteam-hint = Desafia automaticamente cards concluídos usando outro motor de IA (quando instalado) para encontrar falhas e regressões antes de ir para Pronto.
+card-battle-tested = Battle-Tested

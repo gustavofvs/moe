@@ -393,6 +393,7 @@ impl Render for SettingsWindow {
             .and_then(|c| AgentKind::from_code(&c))
             .unwrap_or(m.agent);
         let eff_worker_agent = crate::orchestra::global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c));
+        let (rt_get, rt_set) = (self.main.clone(), self.main.clone());
         let worker_same_agent = crate::session::allow_orch_choice_for_worker_model(eff_orch_agent, eff_worker_agent);
         let first_by_agent: std::collections::HashMap<AgentKind, String> = AgentKind::ALL
             .into_iter()
@@ -494,6 +495,22 @@ impl Render for SettingsWindow {
                 ),
             ));
         }
+        roles_group = roles_group.item(
+            SettingItem::new(
+                i.t("set-redteam"),
+                SettingField::switch(
+                    move |cx| rt_get.read(cx).feat_redteam,
+                    move |v, cx| {
+                        rt_set.update(cx, |m, cx| {
+                            m.feat_redteam = v;
+                            m.save_settings();
+                            m.board_changed(cx);
+                        });
+                    },
+                ),
+            )
+            .description(i.t("set-redteam-hint")),
+        );
 
         let (found_t, missing_t, no_acc_t, add_acc_t, signin_t, remove_t) = (
             i.t("set-cli-found"),

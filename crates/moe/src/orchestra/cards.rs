@@ -99,17 +99,42 @@ impl Moe {
         let project = PathBuf::from(&card.project);
         let base = base_branch(&project).unwrap_or_else(|| "HEAD~1".into());
         let parent = self.coordinator(&project);
-        let agent = parent.and_then(|c| self.sessions.iter().find(|s| s.id == c)).map_or(self.agent, |s| s.agent);
+        let fallback_agent = parent.and_then(|c| self.sessions.iter().find(|s| s.id == c)).map_or(self.agent, |s| s.agent);
+        let worker_agent = card
+            .session_key
+            .as_deref()
+            .and_then(|k| self.sessions.iter().find(|s| s.key == k))
+            .map_or(fallback_agent, |s| s.agent);
+        let redteam_agent = if self.feat_redteam {
+            let installed = super::detect_installed_agents();
+            super::pick_redteam_agent(worker_agent, &installed)
+        } else {
+            None
+        };
+        let (agent, is_redteam) = match redteam_agent {
+            Some(rt) => (rt, true),
+            None => (fallback_agent, false),
+        };
         let sid = self.create_session(agent, dir, parent, cx);
         if let Some(s) = self.session_mut(sid) {
             s.role = "reviewer".into();
             s.level = moe_core::Level::Off;
             s.card_id = Some(card.id);
-            s.title = format!("#{} {}", card.id, card.title);
+            s.title = if is_redteam {
+                format!("#{} [Red-Team] {}", card.id, card.title)
+            } else {
+                format!("#{} {}", card.id, card.title)
+            };
         }
         self.save(sid);
-        tracing::info!(card = card.id, sid, "clean-context reviewer started");
-        self.send_system(sid, reviewer_prompt(card, &base, card.lease_epoch), "worker", cx);
+        let prompt = if is_redteam {
+            tracing::info!(card = card.id, sid, builder = %worker_agent.code(), redteam = %agent.code(), "cross-model red-team reviewer started");
+            super::redteam_prompt(card, &base, card.lease_epoch, worker_agent)
+        } else {
+            tracing::info!(card = card.id, sid, "clean-context reviewer started");
+            reviewer_prompt(card, &base, card.lease_epoch)
+        };
+        self.send_system(sid, prompt, "worker", cx);
         self.board_changed(cx);
     }
 

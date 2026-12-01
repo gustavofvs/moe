@@ -742,6 +742,19 @@ impl Moe {
                     .child(i.t("card-urgent")),
             );
         }
+        if self.feat_redteam && crate::orchestra::is_battle_tested(c.note.as_deref()) {
+            top_meta = top_meta.child(
+                div()
+                    .px(z(6.))
+                    .py(z(1.))
+                    .rounded_full()
+                    .bg(p.green.opacity(if p.dark { 0.16 } else { 0.12 }))
+                    .text_size(z(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.green)
+                    .child(i.t("card-battle-tested")),
+            );
+        }
         let blockers = crate::store::with("open blockers", |db| db.open_blockers(id)).unwrap_or_default();
         if !blockers.is_empty() && c.lane != "done" {
             let refs = blockers.iter().map(|(bid, _)| format!("#{bid}")).collect::<Vec<_>>().join(", ");
