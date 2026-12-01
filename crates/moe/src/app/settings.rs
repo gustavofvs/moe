@@ -139,9 +139,19 @@ impl Moe {
     }
 
     pub fn set_agent(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        self.set_agent_with_profile(agent, None, cx);
+    }
+
+    pub fn set_agent_with_profile(&mut self, agent: AgentKind, profile_id: Option<String>, cx: &mut Context<Self>) {
+        let profile_id = profile_id.filter(|pid| {
+            self.agent_profiles
+                .iter()
+                .any(|p| p.id == *pid && p.agent_kind() == Some(agent))
+        });
         self.agent = agent;
+        self.default_profile_id = profile_id.clone();
         let models = self.models_for(agent);
-        // Also switch an unstarted current session so picking an engine before turn 1 works live.
+        // Also switch an unstarted current session so picking an engine/account before turn 1 works live.
         if let Some(id) = self.current
             && let Some(s) = self.session_mut(id)
             && s.client.is_none()
@@ -150,6 +160,7 @@ impl Moe {
             && s.t.usage.turns == 0
         {
             s.agent = agent;
+            s.profile_id = profile_id;
             s.models = models;
             s.model = None;
             s.effort = None;

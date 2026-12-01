@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use gpui::{AnyWindowHandle, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, prelude::*, px, svg};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputState};
 use gpui_component::setting::{SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_component::switch::Switch;
 use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
@@ -22,13 +23,58 @@ pub struct SettingsWindow {
     main_window: AnyWindowHandle,
     rules: crate::settings_rules::Rules,
     perms: crate::settings_permissions::Perms,
+    agy_edit_id: Option<String>,
+    agy_label_input: Option<Entity<InputState>>,
+    agy_key_input: Option<Entity<InputState>>,
+    agy_edit_err: Option<String>,
     _sub: Subscription,
 }
 
 impl SettingsWindow {
     pub fn new(main: Entity<Moe>, main_window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(&main, |_, _, cx| cx.notify());
-        Self { main, main_window, rules: crate::settings_rules::Rules::default(), perms: crate::settings_permissions::Perms::default(), _sub }
+        Self {
+            main,
+            main_window,
+            rules: crate::settings_rules::Rules::default(),
+            perms: crate::settings_permissions::Perms::default(),
+            agy_edit_id: None,
+            agy_label_input: None,
+            agy_key_input: None,
+            agy_edit_err: None,
+            _sub,
+        }
+    }
+
+    pub fn open_agy_editor(&mut self, id: String, label: String, window: &mut Window, cx: &mut Context<Self>) {
+        let i = &self.main.read(cx).i18n;
+        let label_ph = i.t("set-agy-label-ph");
+        let key_ph = i.t("set-agy-key-ph");
+        let existing_key = self
+            .main
+            .read(cx)
+            .agent_profiles
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| crate::accounts::load_agy_profile_api_key(&p.config_dir))
+            .unwrap_or_default();
+        let l_in = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(label_ph);
+            s.set_value(label, window, cx);
+            s
+        });
+        let k_in = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(key_ph);
+            if !existing_key.is_empty() {
+                s.set_value(existing_key, window, cx);
+            }
+            s
+        });
+        self.agy_edit_id = Some(id);
+        self.agy_label_input = Some(l_in);
+        self.agy_key_input = Some(k_in);
+        self.agy_edit_err = None;
+        cx.notify();
     }
 }
 
@@ -495,16 +541,26 @@ impl Render for SettingsWindow {
             ));
         }
 
-        let (found_t, missing_t, no_acc_t, add_acc_t, signin_t, remove_t) = (
+        let (found_t, missing_t, no_acc_t, add_acc_t, signin_t, switch_t, config_t, remove_t, save_agy_t, cancel_agy_t, agy_hint_t) = (
             i.t("set-cli-found"),
             i.t("set-cli-missing"),
             i.t("set-account-none"),
             i.t("set-account-add"),
             i.t("set-account-signin"),
+            i.t("set-account-switch"),
+            i.t("set-account-configure"),
             i.t("set-account-remove"),
+            i.t("set-agy-save"),
+            i.t("set-agy-cancel"),
+            i.t("set-agy-key-hint"),
         );
         let extra_profiles = self.main.read(cx).agent_profiles.clone();
         let moe_for_profiles = self.main.clone();
+        let sw_entity = cx.entity();
+        let agy_editing = self.agy_edit_id.clone();
+        let agy_label_in = self.agy_label_input.clone();
+        let agy_key_in = self.agy_key_input.clone();
+        let agy_err = self.agy_edit_err.clone();
         let mut agents = SettingGroup::new().title(i.t("set-cli-status")).description(i.t("set-agents-hint"));
         for a in AgentKind::ALL {
             let bin = match a {
@@ -515,9 +571,10 @@ impl Render for SettingsWindow {
             let path = moe_acp::which(bin).map(|p| p.display().to_string());
             let account = crate::accounts::agent_account(a).map(|acc| acc.display());
             let mono_cli = mono.clone();
-            let (ft, mt, add_t) = (found_t.clone(), missing_t.clone(), add_acc_t.clone());
-            let supports_profiles = crate::accounts::AgentProfile::env_var(a).is_some();
+            let (ft, mt, add_t, sw_t) = (found_t.clone(), missing_t.clone(), add_acc_t.clone(), switch_t.clone());
+            let supports_profiles = crate::accounts::AgentProfile::supports_profiles(a);
             let moe_add = moe_for_profiles.clone();
+            let sw_add = sw_entity.clone();
             let desc = match (&path, &account) {
                 (Some(_), Some(acc)) => acc.clone(),
                 (Some(_), None) => no_acc_t.clone(),
@@ -528,6 +585,7 @@ impl Render for SettingsWindow {
                 SettingField::render(move |_, _, _| {
                     let ok = path.is_some();
                     let moe_btn = moe_add.clone();
+                    let sw_btn = sw_add.clone();
                     h_flex()
                         .gap(px(8.))
                         .items_center()
@@ -539,14 +597,38 @@ impl Render for SettingsWindow {
                             if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
                             if ok { p.green } else { p.subtle },
                         ))
+                        .when(ok && a == AgentKind::Agy, |d| {
+                            d.child(
+                                Button::new("switch-acc-agy")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(sw_t.clone())
+                                    .on_click(move |_, _, _| {
+                                        if let Err(e) = crate::accounts::launch_agy_account_switch() {
+                                            tracing::warn!(error = %e, "agy account switch failed");
+                                        }
+                                    }),
+                            )
+                        })
                         .when(ok && supports_profiles, |d| {
                             d.child(
                                 Button::new(SharedString::from(format!("add-acc-{}", a.code())))
                                     .ghost()
                                     .xsmall()
                                     .label(add_t.clone())
-                                    .on_click(move |_, _, cx| {
-                                        moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx));
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(new_id) = moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx))
+                                            && a == AgentKind::Agy
+                                        {
+                                            let label = moe_btn
+                                                .read(cx)
+                                                .agent_profiles
+                                                .iter()
+                                                .find(|pr| pr.id == new_id)
+                                                .map(|pr| pr.label.clone())
+                                                .unwrap_or_default();
+                                            sw_btn.update(cx, |w, cx| w.open_agy_editor(new_id, label, window, cx));
+                                        }
                                     }),
                             )
                         })
@@ -559,15 +641,22 @@ impl Render for SettingsWindow {
                     .map_or_else(|| no_acc_t.clone(), |acc| acc.display());
                 let prof_login = prof.clone();
                 let prof_id = prof.id.clone();
-                let (si_t, rm_t) = (signin_t.clone(), remove_t.clone());
+                let prof_label = prof.label.clone();
+                let action_t = if a == AgentKind::Agy { config_t.clone() } else { signin_t.clone() };
+                let rm_t = remove_t.clone();
                 let moe_rm = moe_for_profiles.clone();
+                let sw_edit = sw_entity.clone();
                 agents = agents.item(
                     SettingItem::new(
                         format!("{} · {}", a.name(), prof.label),
                         SettingField::render(move |_, _, _| {
                             let pl = prof_login.clone();
                             let pid = prof_id.clone();
+                            let pid2 = prof_id.clone();
+                            let lbl = prof_label.clone();
                             let m_rm = moe_rm.clone();
+                            let sw_e1 = sw_edit.clone();
+                            let sw_e2 = sw_edit.clone();
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
@@ -575,9 +664,11 @@ impl Render for SettingsWindow {
                                     Button::new(SharedString::from(format!("signin-{pid}")))
                                         .ghost()
                                         .xsmall()
-                                        .label(si_t.clone())
-                                        .on_click(move |_, _, _| {
-                                            if let Err(e) = crate::accounts::launch_profile_login(&pl) {
+                                        .label(action_t.clone())
+                                        .on_click(move |_, window, cx| {
+                                            if a == AgentKind::Agy {
+                                                sw_e1.update(cx, |w, cx| w.open_agy_editor(pid2.clone(), lbl.clone(), window, cx));
+                                            } else if let Err(e) = crate::accounts::launch_profile_login(&pl) {
                                                 tracing::warn!(profile = %pl.id, error = %e, "profile login failed");
                                             }
                                         }),
@@ -590,12 +681,97 @@ impl Render for SettingsWindow {
                                         .on_click(move |_, _, cx| {
                                             let id = pid.clone();
                                             m_rm.update(cx, |m, cx| m.remove_agent_profile(&id, cx));
+                                            sw_e2.update(cx, |w, cx| {
+                                                if w.agy_edit_id.as_deref() == Some(id.as_str()) {
+                                                    w.agy_edit_id = None;
+                                                    w.agy_edit_err = None;
+                                                    cx.notify();
+                                                }
+                                            });
                                         }),
                                 )
                         }),
                     )
                     .description(prof_acc),
                 );
+
+                if a == AgentKind::Agy
+                    && agy_editing.as_deref() == Some(prof.id.as_str())
+                    && let (Some(l_in), Some(k_in)) = (agy_label_in.clone(), agy_key_in.clone())
+                {
+                    let pid_save = prof.id.clone();
+                    let moe_save = moe_for_profiles.clone();
+                    let sw_save = sw_entity.clone();
+                    let sw_cancel = sw_entity.clone();
+                    let err_msg = agy_err.clone();
+                    let save_l = save_agy_t.clone();
+                    let cancel_l = cancel_agy_t.clone();
+                    agents = agents.item(
+                        SettingItem::new(
+                            format!("{} · {}", prof.label, config_t),
+                            SettingField::render(move |_, _, _| {
+                                let pid_s = pid_save.clone();
+                                let m_s = moe_save.clone();
+                                let sw_s = sw_save.clone();
+                                let sw_c = sw_cancel.clone();
+                                let l_read = l_in.clone();
+                                let k_read = k_in.clone();
+                                v_flex()
+                                    .gap(px(6.))
+                                    .w(px(340.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .child(div().w(px(120.)).child(Input::new(&l_in).small()))
+                                            .child(div().flex_1().child(Input::new(&k_in).small())),
+                                    )
+                                    .when_some(err_msg.clone(), |d, e| {
+                                        d.child(div().text_size(px(11.5)).text_color(p.red).child(e))
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .justify_end()
+                                            .child(
+                                                Button::new("agy-edit-save")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .label(save_l.clone())
+                                                    .on_click(move |_, _, cx| {
+                                                        let lbl = l_read.read(cx).value().to_string();
+                                                        let key = k_read.read(cx).value().to_string();
+                                                        let res = m_s.update(cx, |m, cx| m.configure_agy_profile(&pid_s, lbl, key, cx));
+                                                        sw_s.update(cx, |w, cx| {
+                                                            match res {
+                                                                Ok(()) => {
+                                                                    w.agy_edit_id = None;
+                                                                    w.agy_edit_err = None;
+                                                                }
+                                                                Err(e) => w.agy_edit_err = Some(e),
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("agy-edit-cancel")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(cancel_l.clone())
+                                                    .on_click(move |_, _, cx| {
+                                                        sw_c.update(cx, |w, cx| {
+                                                            w.agy_edit_id = None;
+                                                            w.agy_edit_err = None;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                            }),
+                        )
+                        .description(agy_hint_t.clone()),
+                    );
+                }
             }
         }
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);

@@ -159,8 +159,12 @@ pub struct Moe {
     pub claude_limits: Option<crate::limits::PlanLimits>,
     /// Codex plan rate limits (5h primary, 7d secondary) from `~/.codex/sessions`.
     pub codex_limits: Option<crate::limits::PlanLimits>,
-    /// Extra isolated agent account profiles (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, ADR 0018).
+    /// Extra isolated agent account profiles (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `agy --gemini-dir`, ADR 0018).
     pub agent_profiles: Vec<crate::accounts::AgentProfile>,
+    /// Optional extra profile selected as the default for newly created sessions of `self.agent`.
+    pub default_profile_id: Option<String>,
+    /// Monotonically incremented whenever `agent_profiles` is added, edited, or removed.
+    pub profiles_rev: u64,
     /// Usage limits keyed by `(agent, profile_id)` (`None` = default CLI profile).
     pub profile_limits: HashMap<(AgentKind, Option<String>), crate::limits::PlanLimits>,
     limits_fetched: Option<Instant>,
@@ -326,6 +330,8 @@ impl Moe {
             claude_limits: None,
             codex_limits: None,
             agent_profiles: crate::accounts::load_profiles(),
+            default_profile_id: None,
+            profiles_rev: 0,
             profile_limits: HashMap::new(),
             limits_fetched: None,
             limits_in_flight: false,
@@ -471,15 +477,24 @@ impl Moe {
         me
     }
 
-    /// Extra env vars for spawning an agent under `profile_id` (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
+    /// Extra env vars for spawning an agent under `profile_id`.
     pub fn profile_env(&self, agent: AgentKind, profile_id: Option<&str>) -> Vec<(String, String)> {
         let Some(pid) = profile_id else { return vec![] };
         self.agent_profiles
             .iter()
             .find(|p| p.id == pid && p.agent_kind() == Some(agent))
-            .and_then(crate::accounts::AgentProfile::env_pair)
-            .into_iter()
-            .collect()
+            .map(crate::accounts::AgentProfile::extra_env)
+            .unwrap_or_default()
+    }
+
+    /// Extra CLI args for spawning an agent under `profile_id` (`--gemini-dir` for Antigravity).
+    pub fn profile_args(&self, agent: AgentKind, profile_id: Option<&str>) -> Vec<String> {
+        let Some(pid) = profile_id else { return vec![] };
+        self.agent_profiles
+            .iter()
+            .find(|p| p.id == pid && p.agent_kind() == Some(agent))
+            .map(crate::accounts::AgentProfile::extra_args)
+            .unwrap_or_default()
     }
 
     /// Display label for `profile_id`, if it refers to an extra profile of `agent`.
@@ -506,23 +521,56 @@ impl Moe {
         None
     }
 
-    /// Adds a new isolated account profile for `agent`, saves it, and launches the CLI login flow.
-    pub fn add_agent_profile(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
-        let Some(profile) = crate::accounts::create_profile(agent, &self.agent_profiles, None) else { return };
-        if let Err(e) = crate::accounts::launch_profile_login(&profile) {
+    /// Adds a new isolated account profile for `agent`, saves it, and launches login when applicable.
+    pub fn add_agent_profile(&mut self, agent: AgentKind, cx: &mut Context<Self>) -> Option<String> {
+        let profile = crate::accounts::create_profile(agent, &self.agent_profiles, None)?;
+        let id = profile.id.clone();
+        if agent != AgentKind::Agy
+            && let Err(e) = crate::accounts::launch_profile_login(&profile)
+        {
             tracing::warn!(profile = %profile.id, error = %e, "could not launch profile login");
         }
         self.agent_profiles.push(profile);
         crate::accounts::save_profiles(&self.agent_profiles);
+        self.profiles_rev += 1;
         self.limits_fetched = None;
         cx.notify();
+        Some(id)
+    }
+
+    /// Saves the label and Gemini API key for an isolated Antigravity (`--gemini-dir`) profile.
+    pub fn configure_agy_profile(&mut self, id: &str, label: String, api_key: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(prof) = self
+            .agent_profiles
+            .iter_mut()
+            .find(|p| p.id == id && p.agent_kind() == Some(AgentKind::Agy))
+        else {
+            return Err("Antigravity profile not found".into());
+        };
+        if !api_key.trim().is_empty() {
+            crate::accounts::save_agy_profile_api_key(&prof.config_dir, &api_key).map_err(|e| e.to_string())?;
+        } else if crate::accounts::load_agy_profile_api_key(&prof.config_dir).is_none() {
+            return Err(self.i18n.t("set-agy-key-empty"));
+        }
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            prof.label = trimmed.to_string();
+        }
+        crate::accounts::save_profiles(&self.agent_profiles);
+        self.profiles_rev += 1;
+        cx.notify();
+        Ok(())
     }
 
     /// Removes an extra profile from Moe's list (leaves files on disk untouched for safety).
     pub fn remove_agent_profile(&mut self, id: &str, cx: &mut Context<Self>) {
         self.agent_profiles.retain(|p| p.id != id);
+        if self.default_profile_id.as_deref() == Some(id) {
+            self.default_profile_id = None;
+        }
         crate::accounts::save_profiles(&self.agent_profiles);
         self.profile_limits.retain(|(_, pid), _| pid.as_deref() != Some(id));
+        self.profiles_rev += 1;
         cx.notify();
     }
 

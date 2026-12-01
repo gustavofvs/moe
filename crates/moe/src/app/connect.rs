@@ -32,6 +32,7 @@ impl Moe {
         s.connecting = true;
         let (agent, cwd, profile_id) = (s.agent, s.cwd.clone(), s.profile_id.clone());
         let extra_env = self.profile_env(agent, profile_id.as_deref());
+        let extra_args = self.profile_args(agent, profile_id.as_deref());
         let worktree = self.sessions.iter().find(|s| s.id == sid)
             .filter(|s| matches!(s.role.as_str(), "worker" | "reviewer") && s.worktree.as_ref() == Some(&s.cwd))
             .and_then(|s| s.card_id)
@@ -50,11 +51,12 @@ impl Moe {
             let k = key.clone();
             let c2 = cwd.clone();
             let env_hold = extra_env.clone();
+            let args_hold = extra_args.clone();
             let held = cx.background_executor().spawn(async move {
                 if let Some((project, card)) = worktree {
                     crate::orchestra::restore_session_worktree(&project, card, &c2).map_err(moe_acp::AcpError::Hold)?;
                 }
-                moe_acp::hold::spawn_with_env(&k, agent, &c2, &env_hold).and_then(|sock| Client::attach(&sock, 0))
+                moe_acp::hold::spawn_with_env_and_args(&k, agent, &c2, &env_hold, &args_hold).and_then(|sock| Client::attach(&sock, 0))
             }).await;
             let client = match held {
                 Ok((c, mut events)) => {
@@ -72,7 +74,7 @@ impl Moe {
                 }
                 Err(e) => {
                     tracing::warn!(sid, error = %e, "agent holder unavailable; running the agent inside Moe (it stops when Moe quits)");
-                    Client::spawn_with_env(agent, &cwd, tx, &extra_env)
+                    Client::spawn_with_env_and_args(agent, &cwd, tx, &extra_env, &extra_args)
                 }
             };
             let opened = cx

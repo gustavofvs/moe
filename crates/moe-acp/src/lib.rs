@@ -191,7 +191,20 @@ impl Client {
 
     /// Starts the agent in `cwd` with extra environment variables (e.g. profile config dirs).
     pub fn spawn_with_env(kind: AgentKind, cwd: &Path, events: mpsc::UnboundedSender<Event>, extra_env: &[(String, String)]) -> Result<Arc<Self>> {
-        let (bin, args) = kind.command();
+        Self::spawn_with_env_and_args(kind, cwd, events, extra_env, &[])
+    }
+
+    /// Starts the agent in `cwd` with extra environment variables and extra CLI arguments
+    /// (e.g. `--gemini-dir` for isolated Antigravity profiles).
+    pub fn spawn_with_env_and_args(
+        kind: AgentKind,
+        cwd: &Path,
+        events: mpsc::UnboundedSender<Event>,
+        extra_env: &[(String, String)],
+        extra_args: &[String],
+    ) -> Result<Arc<Self>> {
+        let (bin, mut args) = kind.command();
+        args.extend(extra_args.iter().cloned());
         tracing::info!(agent = kind.code(), "spawning agent");
         Self::spawn_command_with_env(&bin, &args, cwd, events, extra_env)
     }

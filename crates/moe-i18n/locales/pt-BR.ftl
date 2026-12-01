@@ -617,3 +617,12 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+set-account-switch = Trocar conta
+set-account-configure = Chave API
+set-agy-label-ph = Nome da conta (ex: Trabalho)
+set-agy-key-ph = Chave Gemini API (AIza…)
+set-agy-key-hint = Contas extras do Antigravity rodam em paralelo via --gemini-dir + GEMINI_API_KEY (Google AI Studio). Sua conta Google principal continua intacta.
+set-agy-key-empty = Informe uma chave Gemini API primeiro.
+set-agy-save = Salvar
+set-agy-cancel = Cancelar

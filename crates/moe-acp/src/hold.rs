@@ -81,6 +81,18 @@ pub fn spawn(key: &str, kind: AgentKind, cwd: &Path) -> Result<PathBuf> {
 /// Same as [`spawn`], passing `extra_env` (e.g. `CLAUDE_CONFIG_DIR` / `CODEX_HOME`) to the holder
 /// and its child agent process.
 pub fn spawn_with_env(key: &str, kind: AgentKind, cwd: &Path, extra_env: &[(String, String)]) -> Result<PathBuf> {
+    spawn_with_env_and_args(key, kind, cwd, extra_env, &[])
+}
+
+/// Same as [`spawn_with_env`], also appending `extra_args` to the child agent command line
+/// (e.g. `--gemini-dir <dir>` for isolated Antigravity profiles).
+pub fn spawn_with_env_and_args(
+    key: &str,
+    kind: AgentKind,
+    cwd: &Path,
+    extra_env: &[(String, String)],
+    extra_args: &[String],
+) -> Result<PathBuf> {
     check_key(key)?;
     let sock = sock_path(key);
     if alive_at(&sock) {
@@ -97,6 +109,7 @@ pub fn spawn_with_env(key: &str, kind: AgentKind, cwd: &Path, extra_env: &[(Stri
         .arg("--")
         .arg(program)
         .args(args)
+        .args(extra_args)
         .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)

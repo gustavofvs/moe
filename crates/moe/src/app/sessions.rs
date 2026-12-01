@@ -474,6 +474,13 @@ impl Moe {
         if parent.is_none() {
             s.model = self.new_model.take();
             s.effort = self.new_effort.take();
+            if agent == self.agent {
+                s.profile_id = self.default_profile_id.clone().filter(|pid| {
+                    self.agent_profiles
+                        .iter()
+                        .any(|p| p.id == *pid && p.agent_kind() == Some(agent))
+                });
+            }
         }
         tracing::info!(id, agent = agent.code(), cwd = %s.cwd.display(), ?parent, "session created");
         self.sessions.insert(0, s);

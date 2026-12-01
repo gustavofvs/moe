@@ -41,6 +41,30 @@ impl AgentProfile {
         let var = Self::env_var(self.agent_kind()?)?;
         Some((var.to_string(), self.config_dir.display().to_string()))
     }
+
+    /// Whether Moe supports creating additional isolated profiles for `agent`.
+    pub fn supports_profiles(agent: AgentKind) -> bool {
+        matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy)
+    }
+
+    /// Environment variables to inject when spawning a holder or CLI for this profile.
+    pub fn extra_env(&self) -> Vec<(String, String)> {
+        match self.agent_kind() {
+            Some(AgentKind::Claude | AgentKind::Codex) => self.env_pair().into_iter().collect(),
+            Some(AgentKind::Agy) => load_agy_profile_api_key(&self.config_dir)
+                .map(|k| vec![("GEMINI_API_KEY".into(), k)])
+                .unwrap_or_default(),
+            None => vec![],
+        }
+    }
+
+    /// Extra CLI arguments required to isolate this profile when spawning the agent.
+    pub fn extra_args(&self) -> Vec<String> {
+        match self.agent_kind() {
+            Some(AgentKind::Agy) => vec!["--gemini-dir".into(), self.config_dir.display().to_string()],
+            _ => vec![],
+        }
+    }
 }
 
 pub fn profiles_dir() -> PathBuf {
@@ -60,9 +84,61 @@ pub fn save_profiles(profiles: &[AgentProfile]) {
     }
 }
 
+/// Persists a Gemini API key and `"modelProvider": "gemini"` config inside an isolated
+/// `--gemini-dir` directory so extra Antigravity profiles run concurrently without touching `~/.gemini`.
+pub fn save_agy_profile_api_key(config_dir: &Path, api_key: &str) -> std::io::Result<()> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty API key"));
+    }
+    let cli_dir = config_dir.join("antigravity-cli");
+    std::fs::create_dir_all(&cli_dir)?;
+    let settings_path = cli_dir.join("settings.json");
+    let mut obj = std::fs::read(&settings_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("modelProvider".into(), Value::String("gemini".into()));
+    let settings_json = serde_json::to_string_pretty(&Value::Object(obj))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::write(&settings_path, settings_json)?;
+
+    let key_path = config_dir.join("gemini_key.json");
+    let key_json = serde_json::json!({ "api_key": key }).to_string();
+    std::fs::write(&key_path, key_json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Reads the saved Gemini API key from an isolated Antigravity profile directory.
+pub fn load_agy_profile_api_key(config_dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(config_dir.join("gemini_key.json")).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Masks an API key for display in Settings (`AIzaSy…6789`).
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let count = trimmed.chars().count();
+    if count <= 10 {
+        return "••••".into();
+    }
+    let prefix: String = trimmed.chars().take(6).collect();
+    let suffix: String = trimmed.chars().skip(count - 4).collect();
+    format!("{prefix}…{suffix}")
+}
+
 /// Builds a new unique profile for `agent` under `base_dir` (`<base_dir>/<agent>/<id>`).
 pub fn next_profile_in(base_dir: &Path, agent: AgentKind, existing: &[AgentProfile], label: Option<String>) -> Option<AgentProfile> {
-    AgentProfile::env_var(agent)?;
+    if !AgentProfile::supports_profiles(agent) {
+        return None;
+    }
     let code = agent.code();
     let mut n = 2usize;
     while existing.iter().any(|p| p.id == format!("{code}-{n}")) {
@@ -81,29 +157,88 @@ pub fn create_profile(agent: AgentKind, existing: &[AgentProfile], label: Option
     Some(profile)
 }
 
-/// Opens macOS Terminal to run the CLI's native login flow inside `profile.config_dir`.
+fn spawn_terminal_command(env: Option<(&str, &str)>, exe: &str, args: &[&str]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let esc_ps = |s: &str| s.replace('\'', "''");
+        let quoted_args = args
+            .iter()
+            .map(|a| format!("'{}'", esc_ps(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let run = format!("& '{}' {quoted_args}", esc_ps(exe));
+        let ps_cmd = match env {
+            Some((k, v)) => format!("$env:{k}='{}'; {run}", esc_ps(v)),
+            None => run,
+        };
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "Moe Account Login", "powershell", "-NoExit", "-Command", &ps_cmd])
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let esc_sq = |s: &str| s.replace('\'', "'\\''");
+        let joined_args = args.iter().map(|a| format!("'{}'", esc_sq(a))).collect::<Vec<_>>().join(" ");
+        let sh_cmd = match env {
+            Some((k, v)) => format!("{k}='{}' '{}' {joined_args}", esc_sq(v), esc_sq(exe)),
+            None => format!("'{}' {joined_args}", esc_sq(exe)),
+        };
+        let apple_cmd = sh_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{apple_cmd}\"\nend tell");
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let esc_sq = |s: &str| s.replace('\'', "'\\''");
+        let joined_args = args.iter().map(|a| format!("'{}'", esc_sq(a))).collect::<Vec<_>>().join(" ");
+        let sh_cmd = match env {
+            Some((k, v)) => format!("{k}='{}' '{}' {joined_args}", esc_sq(v), esc_sq(exe)),
+            None => format!("'{}' {joined_args}", esc_sq(exe)),
+        };
+        for (term, prefix) in [
+            ("x-terminal-emulator", vec!["-e", "sh", "-lc"]),
+            ("gnome-terminal", vec!["--", "sh", "-lc"]),
+            ("konsole", vec!["-e", "sh", "-lc"]),
+            ("alacritty", vec!["-e", "sh", "-lc"]),
+            ("kitty", vec!["sh", "-lc"]),
+            ("xterm", vec!["-e", "sh", "-lc"]),
+        ] {
+            if let Some(tbin) = moe_acp::which(term)
+                && std::process::Command::new(tbin).args(&prefix).arg(&sh_cmd).spawn().is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no supported terminal emulator found"))
+    }
+}
+
+/// Opens a native terminal window to run the CLI's interactive login flow inside `profile.config_dir`.
 pub fn launch_profile_login(profile: &AgentProfile) -> std::io::Result<()> {
     let _ = std::fs::create_dir_all(&profile.config_dir);
     let Some(kind) = profile.agent_kind() else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unknown agent"));
     };
     let Some((var, dir)) = profile.env_pair() else {
-        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "agent does not support config dir profiles"));
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "agent does not support config dir login"));
     };
-    let (bin, login_args) = match kind {
-        AgentKind::Claude => ("claude", "auth login"),
-        AgentKind::Codex => ("codex", "login"),
-        AgentKind::Agy => return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "agy profiles unsupported")),
+    let (bin, login_args): (&str, &[&str]) = match kind {
+        AgentKind::Claude => ("claude", &["auth", "login"]),
+        AgentKind::Codex => ("codex", &["login"]),
+        AgentKind::Agy => return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "agy profiles use API keys")),
     };
     let exe = moe_acp::which(bin).map_or_else(|| bin.to_string(), |p| p.display().to_string());
-    let esc_sq = |s: &str| s.replace('\'', "'\\''");
-    let sh_cmd = format!("{var}='{}' '{}' {login_args}", esc_sq(&dir), esc_sq(&exe));
-    let apple_cmd = sh_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{apple_cmd}\"\nend tell");
-    std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .spawn()?;
-    Ok(())
+    spawn_terminal_command(Some((&var, &dir)), &exe, login_args)
+}
+
+/// Opens a native terminal running `agy acp --login` so the user can switch their default Google account.
+pub fn launch_agy_account_switch() -> std::io::Result<()> {
+    let exe = moe_acp::which("agy").map_or_else(|| "agy".to_string(), |p| p.display().to_string());
+    spawn_terminal_command(None, &exe, &["acp", "--login"])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,6 +380,20 @@ pub fn agent_account_in(agent: AgentKind, config_dir: Option<&Path>) -> Option<A
             None
         }
         AgentKind::Agy => {
+            if let Some(dir) = config_dir {
+                if let Some(key) = load_agy_profile_api_key(dir) {
+                    return Some(AgentAccount {
+                        label: "Gemini API key".into(),
+                        detail: Some(mask_api_key(&key)),
+                    });
+                }
+                if let Ok(log) = std::fs::read_to_string(dir.join("antigravity-cli/cli.log"))
+                    && let Some(acc) = parse_agy_log_account(&log)
+                {
+                    return Some(acc);
+                }
+                return None;
+            }
             let home = home_dir()?;
             if let Ok(bytes) = std::fs::read(home.join(".gemini/google_accounts.json"))
                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
@@ -317,7 +466,12 @@ mod tests {
         let p3 = next_profile_in(&base, AgentKind::Claude, std::slice::from_ref(&p2), Some("Work".into())).unwrap();
         assert_eq!(p3.id, "claude-3");
         assert_eq!(p3.label, "Work");
-        assert!(next_profile_in(&base, AgentKind::Agy, &[], None).is_none());
+        let agy2 = next_profile_in(&base, AgentKind::Agy, &[], None).unwrap();
+        assert_eq!(agy2.id, "agy-2");
+        assert_eq!(
+            agy2.extra_args(),
+            vec!["--gemini-dir".to_string(), agy2.config_dir.display().to_string()]
+        );
 
         std::fs::create_dir_all(&p2.config_dir).unwrap();
         std::fs::write(
@@ -327,6 +481,28 @@ mod tests {
         .unwrap();
         let acc = agent_account_in(AgentKind::Claude, Some(&p2.config_dir)).unwrap();
         assert_eq!(acc.display(), "work@example.com · WorkOrg");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agy_profiles_isolate_gemini_dir_and_api_key() {
+        let base = std::env::temp_dir().join(format!("moe-agy-prof-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prof = next_profile_in(&base, AgentKind::Agy, &[], Some("Studio Work".into())).unwrap();
+        assert_eq!(prof.id, "agy-2");
+        assert_eq!(prof.label, "Studio Work");
+        assert!(agent_account_in(AgentKind::Agy, Some(&prof.config_dir)).is_none());
+
+        save_agy_profile_api_key(&prof.config_dir, "AIzaSyTestKey123456789").unwrap();
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(prof.config_dir.join("antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["modelProvider"], "gemini");
+        assert_eq!(prof.extra_env(), vec![("GEMINI_API_KEY".into(), "AIzaSyTestKey123456789".into())]);
+        assert_eq!(mask_api_key("AIzaSyTestKey123456789"), "AIzaSy…6789");
+        let acc = agent_account_in(AgentKind::Agy, Some(&prof.config_dir)).unwrap();
+        assert_eq!(acc.display(), "Gemini API key · AIzaSy…6789");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

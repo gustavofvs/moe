@@ -617,3 +617,12 @@ changes-comment-mode = Comment mode
 changes-committed = Committed.
 changes-pushed = Pushed.
 changes-pr-opened = Opened PR/MR in browser.
+
+set-account-switch = Switch account
+set-account-configure = API key
+set-agy-label-ph = Account label (e.g. Work)
+set-agy-key-ph = Gemini API key (AIza…)
+set-agy-key-hint = Extra Antigravity accounts run in parallel via --gemini-dir + GEMINI_API_KEY (Google AI Studio). Your main Google OAuth account stays untouched.
+set-agy-key-empty = Enter a Gemini API key first.
+set-agy-save = Save
+set-agy-cancel = Cancel

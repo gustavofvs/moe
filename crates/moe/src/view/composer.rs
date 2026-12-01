@@ -26,21 +26,47 @@ impl Moe {
     fn model_picker(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let i = &self.i18n;
         let entity = cx.entity();
-        let (agent, models, model, effort, locked) = match self.cur() {
+        let (agent, cur_profile, models, model, effort, locked) = match self.cur() {
             Some(s) => {
                 let locked = s.client.is_some() || s.acp_id.is_some() || s.running || s.t.usage.turns > 0;
                 let models = if crate::session::is_placeholder_models(&s.models) { self.models_for(s.agent) } else { s.models.clone() };
-                (s.agent, models, s.model.clone(), s.effort.clone(), locked)
+                (s.agent, s.profile_id.clone(), models, s.model.clone(), s.effort.clone(), locked)
             }
-            None => (self.agent, self.models_for(self.agent), self.new_model.clone(), self.new_effort.clone(), false),
+            None => (self.agent, self.default_profile_id.clone(), self.models_for(self.agent), self.new_model.clone(), self.new_effort.clone(), false),
         };
         let current = model.as_ref().and_then(|id| models.iter().find(|m| &m.id == id)).or(models.first()).cloned();
         // Claude shows "Opus 5.5 Alto": engine icon + model + effort; engine switcher inside the menu.
         let model_name = current.as_ref().map_or_else(|| agent.name().to_string(), |m| m.name.clone());
-        let label = match &effort {
+        let prof_tag = self.profile_label(agent, cur_profile.as_deref());
+        let mut label = match &effort {
             Some(e) => format!("{model_name}  {}", i.t(&format!("effort-{e}"))),
             None => model_name,
         };
+        if let Some(pl) = &prof_tag {
+            label.push_str(&format!(" · {pl}"));
+        }
+        let default_lbl = i.t("set-account-default");
+        let agent_entries: Vec<(moe_acp::AgentKind, Option<String>, String)> = moe_acp::AgentKind::ALL
+            .into_iter()
+            .flat_map(|a| {
+                let extras: Vec<(String, String)> = self
+                    .agent_profiles
+                    .iter()
+                    .filter(|pr| pr.agent_kind() == Some(a))
+                    .map(|pr| (pr.id.clone(), pr.label.clone()))
+                    .collect();
+                let def_title = if extras.is_empty() {
+                    a.name().to_string()
+                } else {
+                    format!("{} ({default_lbl})", a.name())
+                };
+                std::iter::once((a, None, def_title)).chain(
+                    extras
+                        .into_iter()
+                        .map(move |(id, lbl)| (a, Some(id), format!("{} · {lbl}", a.name()))),
+                )
+            })
+            .collect();
         let (agents_t, model_t, effort_t) = (i.t("pick-agent"), i.t("pick-model"), i.t("pick-effort"));
         let effort_names: std::collections::HashMap<String, String> = ["low", "medium", "high", "xhigh", "max", "minimal", "none"].iter().map(|e| ((*e).to_string(), i.t(&format!("effort-{e}")))).collect();
         Button::new("model-picker").ghost().small().child(
@@ -52,12 +78,22 @@ impl Moe {
         ).dropdown_menu(move |menu, _, _| {
             let mut menu = menu.min_w(z(220.));
             if locked {
-                menu = menu.label(agent.name()).separator();
+                let locked_lbl = match &prof_tag {
+                    Some(pl) => format!("{} · {pl}", agent.name()),
+                    None => agent.name().to_string(),
+                };
+                menu = menu.label(locked_lbl).separator();
             } else {
                 menu = menu.label(agents_t.clone());
-                for a in moe_acp::AgentKind::ALL {
+                for (a, pid, title) in &agent_entries {
                     let e = entity.clone();
-                    menu = menu.item(PopupMenuItem::new(a.name()).checked(a == agent).on_click(move |_, _, cx| e.update(cx, |m, cx| m.set_agent(a, cx))));
+                    let a = *a;
+                    let pid = pid.clone();
+                    let checked = a == agent && cur_profile == pid;
+                    menu = menu.item(PopupMenuItem::new(title.clone()).checked(checked).on_click(move |_, _, cx| {
+                        let pid = pid.clone();
+                        e.update(cx, |m, cx| m.set_agent_with_profile(a, pid, cx));
+                    }));
                 }
                 menu = menu.separator();
             }
