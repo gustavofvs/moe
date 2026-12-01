@@ -135,6 +135,7 @@ impl Moe {
                 let s = self.sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
                 Ok(serde_json::to_string_pretty(&self.session_json(s)).unwrap_or_default())
             }
+            "watch_pr" => self.watch_pr(from.ok_or("this tool only works from inside a Moe session")?, a),
             "send_message" => {
                 let id = target("session_id")?;
                 let msg = a["message"].as_str().ok_or("message is required")?;

@@ -18,6 +18,7 @@ use crate::session::Session;
 use crate::settings::Settings;
 
 mod cache;
+mod checks;
 mod connect;
 mod mcp;
 mod migrate;
@@ -63,6 +64,7 @@ pub struct Moe {
     pub i18n: I18n,
     pub sessions: Vec<Session>,
     pub current: Option<u64>,
+    check_watches: Vec<crate::checks::Watch>,
     next_id: u64,
     pub composer: Entity<TextareaState>,
     pub attachments: Vec<Img>,
@@ -260,6 +262,7 @@ impl Moe {
             i18n,
             sessions: vec![],
             current: None,
+            check_watches: crate::checks::load(),
             next_id: 1,
             composer,
             attachments: vec![],
@@ -385,6 +388,7 @@ impl Moe {
             me.discover_worktrees(p, cx);
         }
         me.start_mcp_listener(cx);
+        me.start_check_monitor(cx);
         // Plugins run on their own thread: pick up what they asked for and repaint when they drew.
         cx.spawn(async move |this, cx| {
             loop {

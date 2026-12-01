@@ -20,6 +20,7 @@ mod tiles;
 mod toast;
 mod tray;
 mod checkpoint;
+mod checks;
 mod search;
 mod session;
 mod slash;

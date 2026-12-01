@@ -113,6 +113,8 @@ pub fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"session_id": id, "end": {"type": "boolean", "description": "Also stop the agent and archive the session"}, "reason": {"type": "string", "description": "Why; logged and noted on a worker's card"}}, "required": ["session_id"]}},
         {"name": "dismiss_task", "description": "Stop and remove a session you started.",
          "inputSchema": {"type": "object", "properties": {"session_id": id}, "required": ["session_id"]}},
+        {"name": "watch_pr", "description": "Watch a GitHub PR's checks in Moe without agent polling. Register once, then END YOUR TURN: Moe polls in background, persists across app restarts/migration, and sends one note to this session when checks pass/fail, the PR closes, or monitoring fails. The note includes the final head SHA; verify it before an authorized merge. No GitHub changes are made. action=list inspects your waits; action=stop cancels one. Do not repeatedly poll get_session, gh or watch_pr while waiting.",
+         "inputSchema": {"type":"object", "properties": {"action":{"type":"string", "enum":["start","list","stop"]}, "repo":{"type":"string", "description":"GitHub owner/repository; required for start"}, "pr":{"type":"integer", "minimum":1, "description":"Pull request number; required for start"}, "on_finish":{"type":"string", "maxLength":1000, "description":"Short reminder of the pending task; no action is executed automatically"}, "id":{"type":"string", "description":"Monitor id returned by start; required for stop"}}}},
         {"name": "update_plan", "description": "Keep the task list Moe shows under your latest message: the whole plan (1-12 steps, imperative, at most ~7 words each) with exactly one step in_progress. Send it alongside another tool call, never alone.",
          "inputSchema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["items"]}},
         {"name": "mark_chapter", "description": "Mark the start of a new phase of work in the transcript (shown as a chapter divider).",
@@ -187,7 +189,7 @@ pub fn serve_stdio() -> Result<()> {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "moe", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Moe sessions: start workers for separable tasks with start_session (complete brief, one writer per set of files), check them with get_session instead of polling in a loop, keep your plan current with update_plan, and close substantial turns with wrap_up (say what is not verified)."
+                "instructions": "Moe sessions: start workers for separable tasks with start_session (complete brief, one writer per set of files), check them with get_session instead of polling in a loop, keep your plan current with update_plan, and close substantial turns with wrap_up (say what is not verified). For GitHub CI waits, call watch_pr once and END YOUR TURN; Moe notifies you when it ends. Do not spend agent turns polling."
             }),
             "ping" => json!({}),
             "tools/list" => json!({"tools": tools()}),
