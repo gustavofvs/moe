@@ -69,6 +69,7 @@ pub struct Panels {
     git_action_msg: Option<(bool, String)>,
     confirm_base_commit: bool,
     diff_select_mode: bool,
+    blast_busy: bool,
     changes_scope: Option<(u64, std::path::PathBuf)>,
     last_save: Option<Instant>,
     /// Tarefas: background tasks expanded to their summary, and "Concluído" folded.
@@ -113,6 +114,7 @@ impl Panels {
             git_action_msg: None,
             confirm_base_commit: false,
             diff_select_mode: false,
+            blast_busy: false,
             changes_scope: None,
             last_save: None,
             tasks_open: HashSet::new(),
