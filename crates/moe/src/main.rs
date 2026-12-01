@@ -9,6 +9,7 @@ mod accounts;
 mod app;
 mod assets;
 mod board_view;
+mod enhance;
 mod limits;
 mod mention;
 mod moe_cards;

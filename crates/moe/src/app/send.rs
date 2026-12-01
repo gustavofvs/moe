@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{ClipboardEntry, ClipboardItem, Context, Window};
@@ -33,6 +33,23 @@ pub(super) fn auto_answer(s: &mut Session, idx: usize) -> bool {
     }
     p.answer = Some(o.name.clone());
     true
+}
+
+#[derive(Default)]
+struct EnhanceStreamBuf {
+    queue: std::collections::VecDeque<char>,
+    finished: bool,
+    error: Option<String>,
+    received_any: bool,
+}
+
+fn read_project_memory(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(".moe").join("memory.md")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(4_000).collect())
 }
 
 impl Moe {
@@ -113,11 +130,15 @@ impl Moe {
     }
 
     pub(super) fn submit_message(&mut self, window: &mut Window, defer: bool, cx: &mut Context<Self>) {
+        if self.enhancing.is_some() {
+            return;
+        }
         let text = self.composer.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        self.enhance_original = None;
         // Busy: like Claude Desktop, the message joins the running turn (steer, ADR 0012); agy
         // can't steer, so it queues and goes out when the turn ends.
         if text != "/clear"
@@ -142,6 +163,350 @@ impl Moe {
         };
         self.jump_to_latest(cx);
         self.send_user(sid, text, images, cx);
+    }
+
+    fn notify_enhance(&mut self, id: &str, title: String, body: Option<String>, color: moe_plugins::wit_ui::Color, cx: &mut Context<Self>) {
+        self.notify(
+            id,
+            moe_plugins::wit_ui::Notification {
+                title,
+                body,
+                color,
+                progress: moe_plugins::wit_ui::Progress::None,
+                sticky: false,
+                buttons: vec![],
+            },
+        );
+        cx.notify();
+    }
+
+    /// Starts Stage-1 fast JSON triage or cancels an active enhancement / popover.
+    pub fn enhance_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
+        if self.enhance_clarify.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if let Some(state) = self.enhancing.take() {
+            state.cancel.store(true, Ordering::Relaxed);
+            if let Some(orig) = self.enhance_original.take() {
+                self.composer.update(cx, |st, cx| {
+                    st.set_value(orig, window, cx);
+                    st.focus(window, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        if draft.trim().is_empty() {
+            return;
+        }
+        self.enhance_original = Some(draft.clone());
+        self.enhance_seq += 1;
+        let seq = self.enhance_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.enhancing = Some(crate::app::EnhanceState {
+            seq,
+            cancel: cancel.clone(),
+            streaming: false,
+        });
+        self.slash_open = false;
+        self.composer.update(cx, |st, cx| st.set_value("", window, cx));
+
+        let (fallback_agent, cwd) = match self.cur() {
+            Some(s) => (s.agent, s.cwd.clone()),
+            None => (self.agent, self.cwd.clone()),
+        };
+        let enhance_agent = self.enhance_agent;
+        let enhance_model = self.enhance_model.clone();
+        let custom_instructions = self.enhance_instructions.clone();
+        let models_by_agent: HashMap<AgentKind, Vec<crate::session::ModelOpt>> =
+            AgentKind::ALL.into_iter().map(|a| (a, self.models_for(a))).collect();
+        let wh = window.window_handle();
+        let failed_title = self.i18n.t("enhance-failed");
+        cx.notify();
+
+        let draft_bg = draft.clone();
+        let cwd_bg = cwd.clone();
+        cx.spawn(async move |this, cx| {
+            let triage_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let targets = crate::enhance::resolve_enhancer_targets(
+                        enhance_agent,
+                        enhance_model.as_deref(),
+                        |a| models_by_agent.get(&a).cloned().unwrap_or_default(),
+                        fallback_agent,
+                    );
+                    let memory = read_project_memory(&cwd_bg);
+                    let mentioned = crate::enhance::extract_mentions(&draft_bg, &cwd_bg);
+                    let prompt = crate::enhance::build_triage_prompt(
+                        &draft_bg,
+                        &cwd_bg,
+                        memory.as_deref(),
+                        &mentioned,
+                        (!custom_instructions.trim().is_empty()).then_some(custom_instructions.as_str()),
+                    );
+                    crate::enhance::run_triage_targets(&targets, &cwd_bg, &prompt, &cancel)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.enhancing.as_ref().is_none_or(|e| e.seq != seq) {
+                    return;
+                }
+                match triage_res {
+                    Ok(crate::enhance::TriageOutcome::NeedsInfo(qs)) => {
+                        this.enhancing = None;
+                        let restored = this.enhance_original.clone().unwrap_or(draft);
+                        let _ = wh.update(cx, |_, window, cx| {
+                            this.composer.update(cx, |st, cx| st.set_value(restored.clone(), window, cx));
+                            this.enhance_other_input.update(cx, |st, cx| st.set_value("", window, cx));
+                        });
+                        this.enhance_clarify = Some(crate::app::EnhanceClarify::new(restored, qs));
+                        cx.notify();
+                    }
+                    Ok(crate::enhance::TriageOutcome::Ready(prompt)) => {
+                        let buf = Arc::new(Mutex::new(EnhanceStreamBuf {
+                            queue: prompt.chars().collect(),
+                            finished: true,
+                            error: None,
+                            received_any: true,
+                        }));
+                        this.spawn_enhance_typewriter(seq, buf, wh, failed_title, cx);
+                    }
+                    Err(e) => {
+                        this.enhancing = None;
+                        let orig = this.enhance_original.take().unwrap_or(draft);
+                        let _ = wh.update(cx, |_, window, cx| {
+                            this.composer.update(cx, |st, cx| {
+                                st.set_value(orig, window, cx);
+                                st.focus(window, cx);
+                            });
+                        });
+                        if e != "cancelled" {
+                            this.notify_enhance("enhance-err", failed_title, Some(e), moe_plugins::wit_ui::Color::Amber, cx);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Toggles an option (or "Other") in the active Enhance Prompt clarification popover.
+    pub fn enhance_clarify_pick(&mut self, opt: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = &mut self.enhance_clarify else { return };
+        let page = c.page;
+        let other_idx = c.other_index(page);
+        let picked_now = c.toggle(page, opt);
+        if opt == other_idx && picked_now {
+            let txt = c.others.get(page).cloned().unwrap_or_default();
+            self.enhance_other_input.update(cx, |st, cx| {
+                st.set_value(txt, window, cx);
+                st.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Switches to question page `next_page` in the Enhance Prompt clarification popover.
+    pub fn enhance_clarify_page(&mut self, next_page: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = &mut self.enhance_clarify else { return };
+        if c.questions.is_empty() {
+            return;
+        }
+        c.page = next_page.min(c.questions.len() - 1);
+        let txt = c.others.get(c.page).cloned().unwrap_or_default();
+        self.enhance_other_input.update(cx, |st, cx| st.set_value(txt, window, cx));
+        cx.notify();
+    }
+
+    /// Dismisses the clarification popover while keeping the original draft intact.
+    pub fn enhance_clarify_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enhance_clarify = None;
+        self.composer.update(cx, |st, cx| st.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Stage 2: closes the popover and streams the final plain-text prompt into the composer.
+    pub fn enhance_clarify_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+        let Some(clarify) = self.enhance_clarify.take() else { return };
+        let draft = clarify.draft.clone();
+        let answers = clarify.collect_answers();
+        self.enhance_original = Some(draft.clone());
+        self.enhance_seq += 1;
+        let seq = self.enhance_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.enhancing = Some(crate::app::EnhanceState {
+            seq,
+            cancel: cancel.clone(),
+            streaming: false,
+        });
+        self.slash_open = false;
+        self.composer.update(cx, |st, cx| st.set_value("", window, cx));
+
+        let (fallback_agent, cwd) = match self.cur() {
+            Some(s) => (s.agent, s.cwd.clone()),
+            None => (self.agent, self.cwd.clone()),
+        };
+        let enhance_agent = self.enhance_agent;
+        let enhance_model = self.enhance_model.clone();
+        let custom_instructions = self.enhance_instructions.clone();
+        let models_by_agent: HashMap<AgentKind, Vec<crate::session::ModelOpt>> =
+            AgentKind::ALL.into_iter().map(|a| (a, self.models_for(a))).collect();
+        let wh = window.window_handle();
+        let failed_title = self.i18n.t("enhance-failed");
+        cx.notify();
+
+        let buf = Arc::new(Mutex::new(EnhanceStreamBuf::default()));
+        let producer_buf = buf.clone();
+        let producer_cancel = cancel.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let targets = crate::enhance::resolve_enhancer_targets(
+                    enhance_agent,
+                    enhance_model.as_deref(),
+                    |a| models_by_agent.get(&a).cloned().unwrap_or_default(),
+                    fallback_agent,
+                );
+                let memory = read_project_memory(&cwd);
+                let mentioned = crate::enhance::extract_mentions(&draft, &cwd);
+                let prompt = crate::enhance::build_prompt_with_answers(
+                    &draft,
+                    &answers,
+                    &cwd,
+                    memory.as_deref(),
+                    &mentioned,
+                    (!custom_instructions.trim().is_empty()).then_some(custom_instructions.as_str()),
+                );
+                let push_buf = producer_buf.clone();
+                let res = crate::enhance::run_final_stream_targets(
+                    &targets,
+                    &cwd,
+                    &prompt,
+                    &producer_cancel,
+                    move |chunk| {
+                        if let Ok(mut g) = push_buf.lock() {
+                            g.queue.extend(chunk.chars());
+                            g.received_any = true;
+                        }
+                    },
+                );
+                if let Ok(mut g) = producer_buf.lock() {
+                    g.finished = true;
+                    if let Err(e) = res {
+                        g.error = Some(e);
+                    }
+                }
+            })
+            .detach();
+
+        self.spawn_enhance_typewriter(seq, buf, wh, failed_title, cx);
+    }
+
+    fn spawn_enhance_typewriter(
+        &self,
+        seq: u64,
+        buf: std::sync::Arc<std::sync::Mutex<EnhanceStreamBuf>>,
+        wh: gpui::AnyWindowHandle,
+        failed_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+                let (slice, finished, error, received_any) = {
+                    let Ok(mut g) = buf.lock() else { break };
+                    let n = match g.queue.len() {
+                        0 => 0,
+                        1..=35 => 1,
+                        36..=90 => 2,
+                        _ => 4,
+                    };
+                    let mut s = String::with_capacity(n * 4);
+                    for _ in 0..n {
+                        if let Some(ch) = g.queue.pop_front() {
+                            s.push(ch);
+                        }
+                    }
+                    (s, g.queue.is_empty() && g.finished, g.error.clone(), g.received_any)
+                };
+
+                let mut done = false;
+                let update_res = this.update(cx, |this, cx| {
+                    let Some(state) = this.enhancing.as_mut().filter(|e| e.seq == seq) else {
+                        done = true;
+                        return;
+                    };
+                    if !slice.is_empty() {
+                        state.streaming = true;
+                        let _ = wh.update(cx, |_, window, cx| {
+                            this.composer.update(cx, |st, cx| {
+                                st.insert(slice.clone(), window, cx);
+                                let val = st.value().to_string();
+                                let line = val.matches('\n').count() as u32;
+                                let col = val.rsplit('\n').next().map_or(0, |l| l.chars().count() as u32);
+                                st.set_cursor_position(gpui_component::input::Position::new(line, col), window, cx);
+                            });
+                        });
+                        cx.notify();
+                    }
+                    if finished {
+                        this.enhancing = None;
+                        match error.as_deref() {
+                            Some(err) if err != "cancelled" => {
+                                let orig = this.enhance_original.take().unwrap_or_default();
+                                let msg = err.to_string();
+                                let _ = wh.update(cx, |_, window, cx| {
+                                    this.composer.update(cx, |st, cx| {
+                                        st.set_value(orig, window, cx);
+                                        st.focus(window, cx);
+                                    });
+                                });
+                                this.notify_enhance("enhance-err", failed_title.clone(), Some(msg), moe_plugins::wit_ui::Color::Amber, cx);
+                            }
+                            None if !received_any => {
+                                let orig = this.enhance_original.take().unwrap_or_default();
+                                let _ = wh.update(cx, |_, window, cx| {
+                                    this.composer.update(cx, |st, cx| {
+                                        st.set_value(orig, window, cx);
+                                        st.focus(window, cx);
+                                    });
+                                });
+                            }
+                            Some(_) => {}
+                            None => {
+                                let _ = wh.update(cx, |_, window, cx| {
+                                    this.composer.update(cx, |st, cx| st.focus(window, cx));
+                                });
+                            }
+                        }
+                        cx.notify();
+                        done = true;
+                    }
+                });
+                if update_res.is_err() || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Restores the draft saved before the last Enhance Prompt replacement.
+    pub fn undo_enhance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(orig) = self.enhance_original.take() else { return };
+        self.composer.update(cx, |st, cx| {
+            st.set_value(orig, window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
     }
 
     /// A message from the user (or another session): resets the orchestrator's round count

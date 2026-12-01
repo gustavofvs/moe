@@ -25,8 +25,32 @@ impl Moe {
             notifications: Some(self.notifications),
             names: self.project_names.clone(),
             icons: self.custom_icons.clone(),
+            enhance_agent: self.enhance_agent.map(|a| a.code().into()),
+            enhance_model: self.enhance_model.clone().filter(|v| !v.trim().is_empty()),
+            enhance_instructions: (!self.enhance_instructions.trim().is_empty()).then(|| self.enhance_instructions.clone()),
         }
         .save();
+    }
+
+    pub fn set_enhance_agent(&mut self, agent: Option<AgentKind>, cx: &mut Context<Self>) {
+        self.enhance_agent = agent;
+        self.enhance_model = None;
+        crate::enhance::clear_agent_cooldown(agent);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_enhance_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.enhance_model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        crate::enhance::clear_agent_cooldown(self.enhance_agent);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_enhance_instructions(&mut self, text: String, cx: &mut Context<Self>) {
+        self.enhance_instructions = text;
+        self.save_settings();
+        cx.notify();
     }
 
     /// Keeps the computer awake while Moe runs, like Claude's toggle.

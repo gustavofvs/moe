@@ -224,11 +224,8 @@ fn pathext() -> Vec<String> {
 }
 
 fn resolve_file_with_pathext(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_file() {
-        return Some(candidate.to_path_buf());
-    }
     if candidate.extension().is_some() {
-        return None;
+        return candidate.is_file().then(|| candidate.to_path_buf());
     }
     let name = candidate.file_name()?.to_string_lossy();
     let parent = candidate.parent()?;
@@ -245,7 +242,7 @@ fn resolve_file_with_pathext(candidate: &Path) -> Option<PathBuf> {
             }
         }
     }
-    None
+    candidate.is_file().then(|| candidate.to_path_buf())
 }
 
 /// Full path of `bin` on [`search_path`], resolving Windows `PATHEXT` extensions (`.exe`, `.cmd`, `.bat`).

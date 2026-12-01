@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnyElement, Context, ExternalPaths, FontWeight, IntoElement, div,
-    ease_out_quint, img};
+    ease_out_quint, img, pulsating_between, relative};
 use gpui_component::button::Button;
 use gpui_component::input::{self, Textarea};
 use gpui_component::menu::PopupMenuItem;
@@ -161,6 +161,10 @@ impl Moe {
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(stop_tip.clone()).build(window, cx))
             .child(icon(ph!("stop"), IC_SM, p.text))
             .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)));
+        let enhance_seq = self.enhancing.as_ref().map(|e| e.seq);
+        let is_enhancing = enhance_seq.is_some();
+        let is_streaming = self.enhancing.as_ref().is_some_and(|e| e.streaming);
+        let send_disabled = empty || is_enhancing;
         let send = div()
             .id("send")
             .size(z(28.))
@@ -169,15 +173,15 @@ impl Moe {
             .flex()
             .items_center()
             .justify_center()
-            .when(!empty, |d| {
+            .when(!send_disabled, |d| {
                 d.bg(p.text)
                     .cursor_pointer()
                     .hover(move |st| st.opacity(0.88))
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
             })
-            .when(empty, |d| d.bg(p.hover.opacity(0.5)))
+            .when(send_disabled, |d| d.bg(p.hover.opacity(0.5)))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(send_tip.clone()).build(window, cx))
-            .child(icon(ph!("arrow-up"), IC_SM, if empty { p.subtle.opacity(0.55) } else { p.content }));
+            .child(icon(ph!("arrow-up"), IC_SM, if send_disabled { p.subtle.opacity(0.55) } else { p.content }));
         let mut atts = h_flex().gap(z(8.)).flex_wrap();
         for (n, im) in self.attachments.iter().enumerate() {
             atts = atts.child(
@@ -211,7 +215,7 @@ impl Moe {
         let typed = self.composer.read(cx).value().to_string();
         // "/" lists the agent's commands and skills (slash.rs); Up/Down/Enter/Tab/Esc are caught below.
         let mark = crate::slash::popup(&typed).map_or('/', |(m, _)| m);
-        let slash_list = Some(self.slash_items(cx)).filter(|c| !c.is_empty()).map(|cmds| {
+        let slash_list = (!is_enhancing).then(|| self.slash_items(cx)).filter(|c| !c.is_empty()).map(|cmds| {
             let sel = self.slash_sel.min(cmds.len() - 1);
             let mut list = v_flex()
                 .id("slash-list")
@@ -245,16 +249,367 @@ impl Moe {
             }
             list
         });
+        let clarify_open = self.enhance_clarify.is_some();
+        let can_enhance = is_enhancing || clarify_open || !typed.trim().is_empty();
+        let enhance_tip = i.t(if is_enhancing { "enhance-cancel" } else { "enhance-tip" });
+        let enhance_btn = div()
+            .id("enhance")
+            .size(z(28.))
+            .flex_none()
+            .rounded(z(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(clarify_open, |d| d.bg(p.acc.opacity(if p.dark { 0.2 } else { 0.14 })))
+            .when(can_enhance, |d| {
+                d.cursor_pointer()
+                    .hover(move |st| st.bg(p.hover))
+                    .on_click(cx.listener(|this, _, window, cx| this.enhance_prompt(window, cx)))
+            })
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(enhance_tip.clone()).build(window, cx))
+            .child(if is_enhancing {
+                crate::spinner::ispinner("enhance-spinner", IC_SM, p.acc).into_any_element()
+            } else {
+                icon(ph!("lightning"), IC_SM, if can_enhance { p.acc } else { p.subtle.opacity(0.45) }).into_any_element()
+            });
+        let clarify_popover = self.enhance_clarify.as_ref().and_then(|c| {
+            let total = c.questions.len();
+            let page = c.page.min(total.saturating_sub(1));
+            let q = c.questions.get(page)?;
+            let multi = q.multi;
+            let other_idx = q.options.len();
+            let other_picked = c.is_picked(page, other_idx);
+            let is_last = page + 1 >= total;
+            let mark = move |on: bool| {
+                let d = div().flex_none().size(z(15.)).border_1().flex().items_center().justify_center();
+                let d = if multi { d.rounded(z(4.)) } else { d.rounded_full() };
+                match (on, multi) {
+                    (false, _) => d.border_color(p.subtle),
+                    (true, true) => d.border_color(p.acc).bg(p.acc).child(icon(ph!("check"), 10., gpui::white())),
+                    (true, false) => d.border_color(p.acc).child(div().size(z(7.)).rounded_full().bg(p.acc)),
+                }
+            };
+            let pager = (total > 1).then(|| {
+                h_flex()
+                    .flex_none()
+                    .gap(z(2.))
+                    .items_center()
+                    .text_size(z(11.5))
+                    .text_color(p.muted)
+                    .child(
+                        Button::new("eclar-prev")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::empty().path(ph!("caret-left")))
+                            .disabled(page == 0)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.enhance_clarify_page(page.saturating_sub(1), window, cx);
+                            })),
+                    )
+                    .child(format!("{} / {total}", page + 1))
+                    .child(
+                        Button::new("eclar-next-p")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::empty().path(ph!("caret-right")))
+                            .disabled(is_last)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.enhance_clarify_page(page + 1, window, cx);
+                            })),
+                    )
+            });
+            let option_rows = q
+                .options
+                .iter()
+                .cloned()
+                .chain(std::iter::once(i.t("ask-other")))
+                .enumerate()
+                .map(|(opt_idx, label)| {
+                    let on = c.is_picked(page, opt_idx);
+                    h_flex()
+                        .id(("eclar-opt", page * 16 + opt_idx))
+                        .w_full()
+                        .items_center()
+                        .gap(z(8.))
+                        .px(z(10.))
+                        .py(z(7.))
+                        .rounded(z(8.))
+                        .cursor_pointer()
+                        .bg(if on { p.acc.opacity(if p.dark { 0.16 } else { 0.10 }) } else { p.chrome })
+                        .border_1()
+                        .border_color(if on { p.acc.opacity(0.65) } else { p.line })
+                        .hover(move |st| st.bg(if on { p.acc.opacity(if p.dark { 0.22 } else { 0.14 }) } else { p.hover }))
+                        .child(mark(on))
+                        .child(div().flex_1().min_w_0().text_size(z(12.5)).text_color(p.text).child(label))
+                        .on_click(cx.listener(move |this, _, window, cx| this.enhance_clarify_pick(opt_idx, window, cx)))
+                });
+            let card = v_flex()
+                .id("enhance-clarify-popover")
+                .w(z(460.))
+                .max_w_full()
+                .rounded(z(12.))
+                .border_1()
+                .border_color(p.acc.opacity(0.45))
+                .bg(p.card)
+                .shadow(p.card_shadow())
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px(z(12.))
+                        .py(z(8.))
+                        .gap(z(8.))
+                        .items_center()
+                        .bg(p.chrome)
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(icon(ph!("lightning"), 14., p.acc))
+                        .child(div().flex_1().text_size(z(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(i.t("enhance-clarify-title")))
+                        .children(pager)
+                        .child(
+                            Button::new("eclar-x")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path(ph!("x")))
+                                .on_click(cx.listener(|this, _, window, cx| this.enhance_clarify_cancel(window, cx))),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .p(z(12.))
+                        .gap(z(7.))
+                        .child(div().text_size(z(13.5)).font_weight(FontWeight::MEDIUM).line_height(z(18.5)).text_color(p.text).child(q.question.clone()))
+                        .children(option_rows)
+                        .when(other_picked, |d| {
+                            d.child(div().pt(z(2.)).child(input::Input::new(&self.enhance_other_input).small()))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px(z(12.))
+                        .pb(z(10.))
+                        .justify_end()
+                        .gap(z(8.))
+                        .child(
+                            Button::new("eclar-cancel")
+                                .outline()
+                                .small()
+                                .label(i.t("proj-cancel"))
+                                .on_click(cx.listener(|this, _, window, cx| this.enhance_clarify_cancel(window, cx))),
+                        )
+                        .when(!is_last, |d| {
+                            d.child(
+                                Button::new("eclar-next")
+                                    .outline()
+                                    .small()
+                                    .label(i.t("enhance-next"))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.enhance_clarify_page(page + 1, window, cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("eclar-gen")
+                                .primary()
+                                .small()
+                                .icon(Icon::empty().path(ph!("lightning")))
+                                .label(i.t("enhance-generate"))
+                                .on_click(cx.listener(|this, _, window, cx| this.enhance_clarify_submit(window, cx))),
+                        ),
+                );
+            Some(
+                v_flex()
+                    .w_full()
+                    .items_end()
+                    .mb(z(4.))
+                    .child(card)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .pr(z(48.))
+                            .child(icon(ph!("caret-down"), 14., p.acc.opacity(0.75))),
+                    )
+                    .with_animation(
+                        "eclar-in",
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |el, v| el.opacity(v).mt(z(-4. * (1. - v))),
+                    ),
+            )
+        });
+        let undo_tip = i.t("enhance-undo");
+        let undo_enhance_btn = (self.enhance_original.is_some() && !is_enhancing).then(|| {
+            div()
+                .id("enhance-undo")
+                .size(z(28.))
+                .flex_none()
+                .rounded(z(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |st| st.bg(p.hover))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(undo_tip.clone()).build(window, cx))
+                .child(icon(ph!("arrow-clockwise"), IC_SM, p.muted))
+                .on_click(cx.listener(|this, _, window, cx| this.undo_enhance(window, cx)))
+        });
         let cur_folder = self.cur().map_or_else(
             || self.cwd.file_name().map_or_else(|| self.cwd.display().to_string(), |n| n.to_string_lossy().into_owned()),
             Session::folder,
         );
         let cur_branch = self.cur().and_then(|s| s.branch_name.clone());
         let can_pick_folder = self.cur().is_none();
-        let attach_btn = cds_icon_btn("attach", ph!("plus"), IC_MD, false, true, i.t("attach"), p)
+        let attach_btn = cds_icon_btn("attach", ph!("plus"), IC_MD, false, !is_enhancing, i.t("attach"), p)
             .size(z(28.))
             .rounded(z(8.))
-            .on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)));
+            .when(!is_enhancing, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_images(cx))));
+        let input_area: AnyElement = if is_enhancing && !is_streaming {
+            let seq = enhance_seq.unwrap_or_default();
+            let skel_line = |id: &'static str, w_frac: f32, ms: u64| {
+                div()
+                    .w(relative(w_frac))
+                    .h(z(8.))
+                    .rounded_full()
+                    .bg(p.fill.opacity(0.85))
+                    .overflow_hidden()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .w(relative(0.35))
+                            .rounded_full()
+                            .bg(p.acc.opacity(0.20))
+                            .with_animation(
+                                eid(id, seq),
+                                Animation::new(Duration::from_millis(ms)).repeat(),
+                                |el, v| el.left(relative(-0.35 + 1.35 * v)),
+                            ),
+                    )
+            };
+            v_flex()
+                .w_full()
+                .min_h(z(46.))
+                .justify_center()
+                .gap(z(6.))
+                .px(z(8.))
+                .py(z(7.))
+                .rounded(z(8.))
+                .bg(p.fill.opacity(0.32))
+                .with_animation(
+                    eid("eblr", seq),
+                    Animation::new(Duration::from_millis(1400))
+                        .repeat()
+                        .with_easing(pulsating_between(0.55, 0.95)),
+                    gpui::Styled::opacity,
+                )
+                .child(skel_line("eskel1", 0.84, 1300))
+                .child(skel_line("eskel2", 0.66, 1500))
+                .child(skel_line("eskel3", 0.42, 1700))
+                .into_any_element()
+        } else if is_enhancing {
+            let seq = enhance_seq.unwrap_or_default();
+            div()
+                .w_full()
+                .child(Textarea::new(&self.composer).appearance(false).readonly(true))
+                .with_animation(
+                    eid("enhance-fade", seq),
+                    Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+                    gpui::Styled::opacity,
+                )
+                .into_any_element()
+        } else {
+            Textarea::new(&self.composer).appearance(false).into_any_element()
+        };
+        let composer_card = v_flex()
+            .id("composer")
+            .key_context("Composer")
+            .rounded(z(14.))
+            .border_1()
+            .when(!is_enhancing, |d| d.border_color(p.border))
+            .bg(p.card)
+            .shadow(p.card_shadow())
+            .overflow_hidden()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths(), cx)))
+            .capture_action(cx.listener(|this, _: &input::MoveUp, _, cx| this.slash_key(cx, |t, cx| t.slash_move(-1, cx))))
+            .capture_action(cx.listener(|this, _: &input::MoveDown, _, cx| this.slash_key(cx, |t, cx| t.slash_move(1, cx))))
+            .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                if this.enhance_clarify.is_some() {
+                    this.enhance_clarify_cancel(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.enhancing.is_some() {
+                    this.enhance_prompt(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                this.slash_key(cx, |t, cx| {
+                    t.slash_open = false;
+                    cx.notify();
+                });
+            }))
+            .capture_action(cx.listener(|this, _: &input::Enter, window, cx| {
+                if this.enhancing.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
+                let sel = this.slash_sel;
+                this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
+            }))
+            .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
+                let sel = this.slash_sel;
+                this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
+                this.suggest_accept(window, cx); // no-op unless empty with no popup
+            }))
+            .capture_action(cx.listener(|this, _: &input::MoveRight, window, cx| this.suggest_accept(window, cx)))
+            .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
+                if this.paste_image(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .when(!self.attachments.is_empty(), |d| d.child(atts.px(z(12.)).pt(z(10.)).pb(z(4.))))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .when(typed.contains('\n'), gpui::Styled::items_end)
+                    .when(!typed.contains('\n'), gpui::Styled::items_center)
+                    .gap(z(6.))
+                    .px(z(8.))
+                    .py(z(7.))
+                    .child(attach_btn)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(z(15.))
+                            .child(input_area),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(z(4.))
+                            .children(undo_enhance_btn)
+                            .child(enhance_btn)
+                            .when(running, |d| d.child(stop))
+                            .when(!running || !empty, |d| d.child(send)),
+                    ),
+            );
+        let composer_el: AnyElement = if is_enhancing {
+            composer_card
+                .with_animation(
+                    "enhance-border-glow",
+                    Animation::new(Duration::from_millis(1400))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 0.9)),
+                    move |el, v| el.border_color(p.acc.opacity(v)),
+                )
+                .into_any_element()
+        } else {
+            composer_card.into_any_element()
+        };
         // New Claude Code composer: clean floating rounded input pill + external chin bar beneath.
         div()
             .w_full()
@@ -264,69 +619,9 @@ impl Moe {
             .pt(z(6.))
             .pb(z(10.))
             .when_some(slash_list, gpui::ParentElement::child)
+            .when_some(clarify_popover, gpui::ParentElement::child)
             .children(self.queue_band(&p, cx))
-            .child(
-                v_flex()
-                    .id("composer")
-                    .key_context("Composer")
-                    .rounded(z(14.))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.card)
-                    .shadow(p.card_shadow())
-                    .overflow_hidden()
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths(), cx)))
-                    .capture_action(cx.listener(|this, _: &input::MoveUp, _, cx| this.slash_key(cx, |t, cx| t.slash_move(-1, cx))))
-                    .capture_action(cx.listener(|this, _: &input::MoveDown, _, cx| this.slash_key(cx, |t, cx| t.slash_move(1, cx))))
-                    .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
-                        this.slash_key(cx, |t, cx| {
-                            t.slash_open = false;
-                            cx.notify();
-                        });
-                    }))
-                    .capture_action(cx.listener(|this, _: &input::Enter, window, cx| {
-                        let sel = this.slash_sel;
-                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
-                    }))
-                    .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
-                        let sel = this.slash_sel;
-                        this.slash_key(cx, |t, cx| t.slash_pick(sel, window, cx));
-                        this.suggest_accept(window, cx); // no-op unless empty with no popup
-                    }))
-                    .capture_action(cx.listener(|this, _: &input::MoveRight, window, cx| this.suggest_accept(window, cx)))
-                    .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
-                        if this.paste_image(cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .when(!self.attachments.is_empty(), |d| d.child(atts.px(z(12.)).pt(z(10.)).pb(z(4.))))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .when(typed.contains('\n'), gpui::Styled::items_end)
-                            .when(!typed.contains('\n'), gpui::Styled::items_center)
-                            .gap(z(6.))
-                            .px(z(8.))
-                            .py(z(7.))
-                            .child(attach_btn)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(z(15.))
-                                    .child(Textarea::new(&self.composer).appearance(false)),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(z(4.))
-                                    .when(running, |d| d.child(stop))
-                                    .when(!running || !empty, |d| d.child(send)),
-                            ),
-                    ),
-            )
+            .child(composer_el)
             .child(
                 // External chin row below the composer card, matching Claude Desktop's new Code composer.
                 h_flex()

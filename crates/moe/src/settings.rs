@@ -29,6 +29,10 @@ pub struct Settings {
     /// Display names and icons the user gave projects, by folder.
     pub names: BTreeMap<String, String>,
     pub icons: BTreeMap<String, String>,
+    /// Prompt Enhancer preferences: optional engine override, model override, and custom instructions.
+    pub enhance_agent: Option<String>,
+    pub enhance_model: Option<String>,
+    pub enhance_instructions: Option<String>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -76,6 +80,9 @@ impl Settings {
             notifications: v["notifications"].as_bool(),
             names: map("names"),
             icons: map("icons"),
+            enhance_agent: s("enhance_agent"),
+            enhance_model: s("enhance_model"),
+            enhance_instructions: s("enhance_instructions"),
         }
     }
 
@@ -83,6 +90,7 @@ impl Settings {
         let v = json!({
             "lang": self.lang, "agent": self.agent, "cwd": self.cwd, "level": self.level, "projects": self.projects, "plugins": self.plugins, "plugin_approved": self.plugin_approved,
             "thinking": self.thinking, "thinking_display": self.thinking_display, "perm_mode": self.perm_mode, "inspector": self.inspector, "sidebar": self.sidebar, "notifications": self.notifications, "names": self.names, "icons": self.icons,
+            "enhance_agent": self.enhance_agent, "enhance_model": self.enhance_model, "enhance_instructions": self.enhance_instructions,
         });
         crate::store::with("save settings", |db| db.set_setting("app", &v.to_string()));
     }

@@ -534,6 +534,13 @@ $null = [Console]::In.ReadLine()
         std::fs::write(&cmd_file, "@echo off\r\n").unwrap();
         let found = which(dir.join("fake-cli").to_str().unwrap());
         assert_eq!(found, Some(cmd_file));
+
+        // When both an extensionless POSIX shim and `.cmd` exist (like npm installs), prefer `.cmd`.
+        let shim = dir.join("fake-tool");
+        let tool_cmd = dir.join("fake-tool.cmd");
+        std::fs::write(&shim, "#!/bin/sh\n").unwrap();
+        std::fs::write(&tool_cmd, "@echo off\r\n").unwrap();
+        assert_eq!(which(dir.join("fake-tool").to_str().unwrap()), Some(tool_cmd));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

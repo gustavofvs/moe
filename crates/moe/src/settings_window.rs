@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use gpui::{AnyWindowHandle, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, prelude::*, px, svg};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::setting::{SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_component::switch::Switch;
-use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use moe_acp::AgentKind;
 use moe_core::Level;
 use moe_i18n::{I18n, Lang};
@@ -22,13 +23,38 @@ pub struct SettingsWindow {
     main_window: AnyWindowHandle,
     rules: crate::settings_rules::Rules,
     perms: crate::settings_permissions::Perms,
+    enhance_probe: Option<(Vec<AgentKind>, Vec<AgentKind>)>,
+    enhance_editor: Option<Entity<TextareaState>>,
+    enhance_sub: Option<Subscription>,
+    enhance_saved_flash: bool,
     _sub: Subscription,
 }
 
 impl SettingsWindow {
     pub fn new(main: Entity<Moe>, main_window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(&main, |_, _, cx| cx.notify());
-        Self { main, main_window, rules: crate::settings_rules::Rules::default(), perms: crate::settings_permissions::Perms::default(), _sub }
+        cx.spawn(async move |weak, cx| {
+            let probe = cx
+                .background_executor()
+                .spawn(async move { crate::enhance::detect_installed_and_signed_in() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.enhance_probe = Some(probe);
+                cx.notify();
+            });
+        })
+        .detach();
+        Self {
+            main,
+            main_window,
+            rules: crate::settings_rules::Rules::default(),
+            perms: crate::settings_permissions::Perms::default(),
+            enhance_probe: None,
+            enhance_editor: None,
+            enhance_sub: None,
+            enhance_saved_flash: false,
+            _sub,
+        }
     }
 }
 
@@ -115,10 +141,26 @@ fn badge(text: impl Into<SharedString>, bg: gpui::Hsla, fg: gpui::Hsla) -> impl 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Pal::of(cx);
-        let (projects, i18n) = {
+        let (projects, i18n, saved_instructions) = {
             let m = self.main.read(cx);
-            (m.projects.clone(), I18n::new(m.i18n.lang))
+            (m.projects.clone(), I18n::new(m.i18n.lang), m.enhance_instructions.clone())
         };
+        let ph_custom = i18n.t("set-enhance-custom-placeholder");
+        if self.enhance_editor.is_none() {
+            let ed = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 12).placeholder(ph_custom));
+            let init = saved_instructions.clone();
+            ed.update(cx, |st, cx| st.set_value(init, window, cx));
+            let sub = cx.subscribe_in(&ed, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.enhance_saved_flash = false;
+                    cx.notify();
+                }
+            });
+            self.enhance_editor = Some(ed);
+            self.enhance_sub = Some(sub);
+        }
+        let enhance_editor = self.enhance_editor.clone();
+        let saved_flash = self.enhance_saved_flash;
         let rules_page = crate::settings_rules::page(self, &projects, &i18n, p, window, cx);
         let perms_page = crate::settings_permissions::page(self, &i18n, p, cx);
         let m = self.main.read(cx);
@@ -600,6 +642,194 @@ impl Render for SettingsWindow {
         }
         let agents_page = SettingPage::new(i.t("set-agents")).icon(Icon::empty().path(ph!("terminal-window"))).groups([roles_group, agents]);
 
+        let (probe_loaded, installed_agents, signed_in_agents) = match &self.enhance_probe {
+            Some((inst, signed)) => (true, inst.as_slice(), signed.as_slice()),
+            None => (false, [].as_slice(), [].as_slice()),
+        };
+        let resolved_targets = crate::enhance::resolve_enhancer_targets_with(
+            installed_agents,
+            signed_in_agents,
+            m.enhance_agent,
+            None,
+            |a| m.models_for(a),
+            m.agent,
+        );
+        let (eff_enhance_agent, auto_model) = resolved_targets
+            .first()
+            .cloned()
+            .unwrap_or((m.agent, None));
+        let auto_target_label = match auto_model.as_deref() {
+            Some(md) => format!("{} ({md})", eff_enhance_agent.name()),
+            None => eff_enhance_agent.name().to_string(),
+        };
+
+        let missing_sfx = i.t("set-enhance-engine-missing");
+        let mut enh_engine_opts = vec![(SharedString::from(""), SharedString::from(i.t("set-enhance-engine-auto")))];
+        for a in AgentKind::ALL {
+            let label = if !probe_loaded || installed_agents.contains(&a) {
+                a.name().to_string()
+            } else {
+                format!("{} ({missing_sfx})", a.name())
+            };
+            enh_engine_opts.push((SharedString::from(a.code()), SharedString::from(label)));
+        }
+        let auto_model_label = match auto_model.as_deref() {
+            Some(md) => format!("{} ({md})", i.t("set-enhance-model-auto")),
+            None => i.t("set-enhance-model-auto"),
+        };
+        let mut enh_model_opts = vec![(SharedString::from(""), SharedString::from(auto_model_label))];
+        enh_model_opts.extend(
+            crate::enhance::enhancer_models_for(eff_enhance_agent, m.models_for(eff_enhance_agent))
+                .into_iter()
+                .map(|md| (SharedString::from(md.id), SharedString::from(md.name))),
+        );
+
+        let (ea_get, ea_set, em_get, em_set) = (self.main.clone(), self.main.clone(), self.main.clone(), self.main.clone());
+        let mut enhance_engine_item = SettingItem::new(
+            i.t("set-enhance-engine"),
+            SettingField::dropdown(
+                enh_engine_opts,
+                move |cx| SharedString::from(ea_get.read(cx).enhance_agent.map_or("", |a| a.code())),
+                move |v, cx| {
+                    let next = (!v.is_empty()).then(|| AgentKind::from_code(&v)).flatten();
+                    ea_set.update(cx, |m, cx| m.set_enhance_agent(next, cx));
+                },
+            ),
+        );
+        if m.enhance_agent.is_none() {
+            enhance_engine_item = enhance_engine_item.description(i.ta("set-enhance-active-auto", &[("target", auto_target_label.into())]));
+        }
+
+        let enhance_model_group = SettingGroup::new()
+            .title(i.t("set-enhance-model-group"))
+            .description(i.t("set-enhance-model-hint"))
+            .item(enhance_engine_item)
+            .item(SettingItem::new(
+                i.t("set-enhance-model"),
+                SettingField::dropdown(
+                    enh_model_opts,
+                    move |cx| SharedString::from(em_get.read(cx).enhance_model.clone().unwrap_or_default()),
+                    move |v, cx| {
+                        let next = (!v.is_empty()).then(|| v.to_string());
+                        em_set.update(cx, |m, cx| m.set_enhance_model(next, cx));
+                    },
+                ),
+            ));
+
+        let (def_title, def_badge, def_body) = (
+            SharedString::from(i.t("set-enhance-default-title")),
+            SharedString::from(i.t("set-enhance-default-badge")),
+            SharedString::from(i.t("set-enhance-default-body")),
+        );
+        let (cust_title, save_t, clear_t, saved_t) = (
+            SharedString::from(i.t("set-enhance-custom-title")),
+            SharedString::from(i.t("set-enhance-save")),
+            SharedString::from(i.t("set-enhance-clear")),
+            SharedString::from(i.t("set-enhance-saved")),
+        );
+        let (main_save, main_clear) = (self.main.clone(), self.main.clone());
+        let (this_save, this_clear) = (cx.entity(), cx.entity());
+        let enhance_instructions_group = SettingGroup::new()
+            .title(i.t("set-enhance-instructions-group"))
+            .description(i.t("set-enhance-instructions-hint"))
+            .item(SettingItem::render(move |_, _, _| {
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.card)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(def_title.clone()))
+                            .child(badge(def_badge.clone(), p.sel, p.acc)),
+                    )
+                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(p.muted).child(def_body.clone()))
+            }))
+            .item(SettingItem::render(move |_, _, cx| {
+                let Some(ed) = enhance_editor.clone() else {
+                    return v_flex().into_any_element();
+                };
+                let current = ed.read(cx).value().to_string();
+                let dirty = current != saved_instructions;
+                let has_any = !current.trim().is_empty() || !saved_instructions.trim().is_empty();
+                let (m_save, m_clear) = (main_save.clone(), main_clear.clone());
+                let (ed_save, ed_clear) = (ed.clone(), ed.clone());
+                let (win_save, win_clear) = (this_save.clone(), this_clear.clone());
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(cust_title.clone()))
+                            .when(saved_flash && !dirty, |d| {
+                                d.child(badge(
+                                    saved_t.clone(),
+                                    p.green.opacity(if p.dark { 0.16 } else { 0.12 }),
+                                    p.green,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(8.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.card)
+                            .text_size(px(13.))
+                            .child(Textarea::new(&ed).appearance(false)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("enhance-inst-save")
+                                    .small()
+                                    .primary()
+                                    .label(save_t.clone())
+                                    .disabled(!dirty)
+                                    .on_click(move |_, _, cx| {
+                                        let val = ed_save.read(cx).value().to_string();
+                                        m_save.update(cx, |m, cx| m.set_enhance_instructions(val, cx));
+                                        win_save.update(cx, |s, cx| {
+                                            s.enhance_saved_flash = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("enhance-inst-clear")
+                                    .small()
+                                    .outline()
+                                    .label(clear_t.clone())
+                                    .disabled(!has_any)
+                                    .on_click(move |_, window, cx| {
+                                        ed_clear.update(cx, |st, cx| st.set_value("", window, cx));
+                                        m_clear.update(cx, |m, cx| m.set_enhance_instructions(String::new(), cx));
+                                        win_clear.update(cx, |s, cx| {
+                                            s.enhance_saved_flash = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }));
+        let enhance_page = SettingPage::new(i.t("set-enhance"))
+            .icon(Icon::empty().path(ph!("lightning")))
+            .groups([enhance_model_group, enhance_instructions_group]);
+
         let sidebar_style = gpui::StyleRefinement::default()
             .bg(p.chrome)
             .border_r_1()
@@ -613,7 +843,7 @@ impl Render for SettingsWindow {
                 .sidebar_style(&sidebar_style)
                 .header_style(&header_style)
                 .default_selected_index(SelectIndex { page_ix: 0, group_ix: None })
-                .pages([general, plugins_page, agents_page, rules_page, perms_page]),
+                .pages([general, plugins_page, agents_page, enhance_page, rules_page, perms_page]),
         )
     }
 }

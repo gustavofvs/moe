@@ -196,6 +196,102 @@ pub struct Moe {
     pub chat_find: Entity<gpui_component::input::InputState>,
     pub chat_find_matches: Vec<usize>,
     pub chat_find_idx: usize,
+    /// Active streaming prompt enhancement state.
+    pub enhancing: Option<EnhanceState>,
+    enhance_seq: u64,
+    /// Draft before the last Enhance Prompt replacement, so the user can restore it in one click.
+    pub enhance_original: Option<String>,
+    /// Stage-1 alignment popover state when a draft needs user decisions.
+    pub enhance_clarify: Option<EnhanceClarify>,
+    /// Mini-input for the "Other" option inside the Enhance Prompt clarification popover.
+    pub enhance_other_input: Entity<gpui_component::input::InputState>,
+    /// User-configured AI engine for Prompt Enhancer (`None` = Auto fastest available).
+    pub enhance_agent: Option<AgentKind>,
+    /// User-configured model id for Prompt Enhancer (`None` = Auto fast model).
+    pub enhance_model: Option<String>,
+    /// User-supplied custom instructions appended alongside the predefined Prompt Enhancer rules.
+    pub enhance_instructions: String,
+}
+
+/// Live UI state of an active Enhance Prompt stream inside the composer.
+#[derive(Clone)]
+pub struct EnhanceState {
+    pub seq: u64,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub streaming: bool,
+}
+
+/// Interactive Stage-1 alignment state displayed as a floating popover over the Enhance icon.
+#[derive(Clone, Debug)]
+pub struct EnhanceClarify {
+    pub draft: String,
+    pub questions: Vec<crate::enhance::TriageQuestion>,
+    pub page: usize,
+    pub picked: Vec<Vec<usize>>,
+    pub others: Vec<String>,
+}
+
+impl EnhanceClarify {
+    pub fn new(draft: String, questions: Vec<crate::enhance::TriageQuestion>) -> Self {
+        let len = questions.len();
+        Self {
+            draft,
+            questions,
+            page: 0,
+            picked: vec![vec![]; len],
+            others: vec![String::new(); len],
+        }
+    }
+
+    pub fn other_index(&self, page: usize) -> usize {
+        self.questions.get(page).map_or(0, |q| q.options.len())
+    }
+
+    pub fn is_picked(&self, page: usize, opt: usize) -> bool {
+        self.picked.get(page).is_some_and(|v| v.contains(&opt))
+    }
+
+    pub fn toggle(&mut self, page: usize, opt: usize) -> bool {
+        let Some(q) = self.questions.get(page) else { return false };
+        let Some(list) = self.picked.get_mut(page) else { return false };
+        if q.multi {
+            if let Some(pos) = list.iter().position(|&x| x == opt) {
+                list.remove(pos);
+                false
+            } else {
+                list.push(opt);
+                true
+            }
+        } else {
+            list.clear();
+            list.push(opt);
+            true
+        }
+    }
+
+    pub fn collect_answers(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (i, q) in self.questions.iter().enumerate() {
+            let other_idx = q.options.len();
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(sel) = self.picked.get(i) {
+                for &idx in sel {
+                    if idx < q.options.len() {
+                        parts.push(q.options[idx].clone());
+                    } else if idx == other_idx {
+                        let custom = self.others.get(i).map_or("", String::as_str).trim();
+                        if !custom.is_empty() {
+                            parts.push(custom.to_string());
+                        }
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                out.push((q.question.clone(), parts.join(" · ")));
+            }
+        }
+        out
+    }
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -256,6 +352,28 @@ impl Moe {
         let ask_placeholder = i18n.t("ask-other-placeholder");
         let sb_search_ph = i18n.t("search-sidebar-ph");
         let chat_find_ph = i18n.t("search-chat-ph");
+        let enhance_other_ph = i18n.t("enhance-other-placeholder");
+        let enhance_other_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(enhance_other_ph));
+        let mut subs = subs;
+        subs.push(cx.subscribe_in(&enhance_other_input, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                if let Some(c) = &mut this.enhance_clarify
+                    && let Some(slot) = c.others.get_mut(c.page)
+                {
+                    *slot = input.read(cx).value().to_string();
+                }
+            }
+            InputEvent::PressEnter { shift: false, .. } => {
+                if let Some(c) = &this.enhance_clarify {
+                    if c.page + 1 < c.questions.len() {
+                        this.enhance_clarify_page(c.page + 1, window, cx);
+                    } else {
+                        this.enhance_clarify_submit(window, cx);
+                    }
+                }
+            }
+            _ => {}
+        }));
         let plugins = moe_plugins::Host::start(&builtin_plugins_dir(), &moe_plugins::plugins_dir(), &s.plugins, &s.plugin_approved, lang.code());
         let cwd = s.cwd.clone().filter(|p| p.is_dir()).unwrap_or_else(moe_db::home_dir);
         let mut me = Moe {
@@ -348,6 +466,14 @@ impl Moe {
             chat_find: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(chat_find_ph)),
             chat_find_matches: vec![],
             chat_find_idx: 0,
+            enhancing: None,
+            enhance_seq: 0,
+            enhance_original: None,
+            enhance_clarify: None,
+            enhance_other_input,
+            enhance_agent: s.enhance_agent.as_deref().and_then(AgentKind::from_code),
+            enhance_model: s.enhance_model.clone().filter(|v| !v.trim().is_empty()),
+            enhance_instructions: s.enhance_instructions.clone().unwrap_or_default(),
         };
         me.add_project(me.cwd.clone(), cx);
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.
