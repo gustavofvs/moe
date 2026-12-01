@@ -76,8 +76,16 @@ impl Moe {
             let Some((_, files)) = self.mention_cache.get(&self.mention_dir()) else { return vec![] };
             return crate::mention::filter(files, q).into_iter().map(|p| Cmd { name: p.clone(), ..Cmd::default() }).collect();
         }
-        // /clear only works as the whole message, so it is offered only when the "/" starts the composer.
-        let own = if text.starts_with('/') { vec![Cmd { name: "clear".into(), description: self.i18n.t("cmd-clear"), hint: String::new() }] } else { vec![] };
+        // /clear and /night-shift work on the whole message, so they are offered when "/" starts it.
+        let own = if text.starts_with('/') {
+            let mut list = vec![Cmd { name: "clear".into(), description: self.i18n.t("cmd-clear"), hint: String::new() }];
+            if self.feat_night_shift {
+                list.push(Cmd { name: "night-shift".into(), description: self.i18n.t("cmd-night-shift"), hint: String::new() });
+            }
+            list
+        } else {
+            vec![]
+        };
         let all = with_builtin(own, self.cur().map_or(&[][..], |s| &s.t.commands));
         filter(&all, q).into_iter().cloned().collect()
     }

@@ -159,7 +159,9 @@ impl Moe {
         };
 
         let proj_for_btn = project.to_path_buf();
+        let proj_for_ns = project.to_path_buf();
         let proj_for_strip = project.to_path_buf();
+        let ns_active = self.night_shift.as_ref().is_some_and(|n| n.project == project);
         let proj_for_empty = project.to_path_buf();
         let orch_cta_label = if coord.is_some() { i.t("orch-open") } else { i.t("orch-start") };
 
@@ -402,6 +404,31 @@ impl Moe {
                     .child(div().w(px(1.)).h(z(16.)).bg(p.line))
                     .child(workers_picker),
             )
+            .when(self.feat_night_shift, |d| {
+                d.child(
+                    h_flex()
+                        .id("board-ns-btn")
+                        .flex_none()
+                        .h(z(30.))
+                        .px(z(10.))
+                        .gap(z(6.))
+                        .items_center()
+                        .rounded(z(8.))
+                        .cursor_pointer()
+                        .bg(if ns_active { p.amber.opacity(if p.dark { 0.18 } else { 0.12 }) } else { p.chrome })
+                        .border_1()
+                        .border_color(if ns_active { p.amber.opacity(0.6) } else { p.line })
+                        .text_size(z(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if ns_active { p.amber } else { p.text })
+                        .hover(move |st| st.bg(p.hover).border_color(p.acc.opacity(0.5)))
+                        .child(crate::view::icon(ph!("clock"), crate::view::IC_SM, if ns_active { p.amber } else { p.acc }))
+                        .child(i.t(if ns_active { "ns-active" } else { "ns-btn" }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_night_shift_dialog(proj_for_ns.clone(), window, cx);
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .id("board-orch-btn")

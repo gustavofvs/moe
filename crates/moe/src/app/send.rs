@@ -135,6 +135,11 @@ impl Moe {
             }
             return;
         }
+        if self.feat_night_shift && (text == "/night-shift" || text.starts_with("/night-shift ")) {
+            let dir = self.mention_dir();
+            self.open_night_shift_dialog(dir, window, cx);
+            return;
+        }
         let images = std::mem::take(&mut self.attachments);
         let sid = match self.current {
             Some(id) => id,

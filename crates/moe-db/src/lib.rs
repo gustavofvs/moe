@@ -215,6 +215,23 @@ CREATE TABLE IF NOT EXISTS bench_runs(
   passed INTEGER NOT NULL, secs REAL NOT NULL, tokens INTEGER NOT NULL, cost REAL, turns INTEGER NOT NULL,
   moe_commit TEXT, note TEXT);
 CREATE INDEX IF NOT EXISTS bench_task ON bench_runs(task, agent, at);
+CREATE TABLE IF NOT EXISTS night_shifts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  staging_branch TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  max_budget_usd REAL NOT NULL,
+  max_minutes INTEGER NOT NULL,
+  max_failures INTEGER NOT NULL,
+  protected_paths TEXT NOT NULL DEFAULT '[]',
+  cards_completed INTEGER NOT NULL DEFAULT 0,
+  cards_failed INTEGER NOT NULL DEFAULT 0,
+  spent_usd REAL NOT NULL DEFAULT 0.0,
+  summary TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS night_shifts_proj ON night_shifts(project, started_at);
 ";
 
 const CARD_COLS: &str = "id, project, title, spec, lane, urgent, session_key, branch, worktree, lease_epoch, lease_until, heartbeat_at, attempts, budget_tokens, spent_tokens, external_id, note, created_at, updated_at";
@@ -563,6 +580,100 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+
+    // ---- night shift ----------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_night_shift(
+        &self,
+        project: &str,
+        staging_branch: &str,
+        max_budget_usd: f64,
+        max_minutes: i64,
+        max_failures: i64,
+        protected_paths: &[String],
+    ) -> Result<i64> {
+        let prot = protected_paths.join("\n");
+        self.conn.execute(
+            "INSERT INTO night_shifts(project, staging_branch, status, max_budget_usd, max_minutes, max_failures, protected_paths, started_at)
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7)",
+            params![project, staging_branch, max_budget_usd, max_minutes, max_failures, prot, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_night_shift(
+        &self,
+        id: i64,
+        status: &str,
+        cards_completed: i64,
+        cards_failed: i64,
+        spent_usd: f64,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let ended_at = if status == "running" { None } else { Some(now()) };
+        self.conn.execute(
+            "UPDATE night_shifts SET status = ?2, cards_completed = ?3, cards_failed = ?4, spent_usd = ?5, summary = COALESCE(?6, summary), ended_at = COALESCE(?7, ended_at) WHERE id = ?1",
+            params![id, status, cards_completed, cards_failed, spent_usd, summary, ended_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_night_shift(&self, project: &str) -> Result<Option<NightShiftRun>> {
+        let mut list = self.night_shifts(project)?;
+        Ok(if list.is_empty() { None } else { Some(list.remove(0)) })
+    }
+
+    pub fn night_shifts(&self, project: &str) -> Result<Vec<NightShiftRun>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, project, staging_branch, status, max_budget_usd, max_minutes, max_failures, protected_paths, cards_completed, cards_failed, spent_usd, summary, started_at, ended_at
+             FROM night_shifts WHERE project = ?1 ORDER BY id DESC LIMIT 20",
+        )?;
+        let rows = st.query_map([project], |r| {
+            let prot_raw: String = r.get(7)?;
+            let protected_paths = prot_raw
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Ok(NightShiftRun {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                staging_branch: r.get(2)?,
+                status: r.get(3)?,
+                max_budget_usd: r.get(4)?,
+                max_minutes: r.get(5)?,
+                max_failures: r.get(6)?,
+                protected_paths,
+                cards_completed: r.get(8)?,
+                cards_failed: r.get(9)?,
+                spent_usd: r.get(10)?,
+                summary: r.get(11)?,
+                started_at: r.get(12)?,
+                ended_at: r.get(13)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// An autonomous Night Shift execution record with guardrails and Morning Briefing summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NightShiftRun {
+    pub id: i64,
+    pub project: String,
+    pub staging_branch: String,
+    pub status: String,
+    pub max_budget_usd: f64,
+    pub max_minutes: i64,
+    pub max_failures: i64,
+    pub protected_paths: Vec<String>,
+    pub cards_completed: i64,
+    pub cards_failed: i64,
+    pub spent_usd: f64,
+    pub summary: Option<String>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
 }
 
 /// One benchmark run of one task by one agent setup.
@@ -759,5 +870,25 @@ mod tests {
         assert_eq!(db.open_blockers(b).unwrap(), vec![(a, "inbox".into())]);
         db.move_card(a, "done", None, None).unwrap();
         assert!(db.open_blockers(b).unwrap().is_empty(), "done dependency unblocks");
+    }
+
+    #[test]
+    fn night_shifts_round_trip() {
+        let db = Db::memory().unwrap();
+        let prot = vec![".env".into(), "migrations/".into()];
+        let id = db.create_night_shift("/proj", "moe/night-shift-1", 12.5, 240, 2, &prot).unwrap();
+        let run = db.latest_night_shift("/proj").unwrap().expect("run inserted");
+        assert_eq!(run.id, id);
+        assert_eq!(run.status, "running");
+        assert_eq!(run.protected_paths, prot);
+
+        db.update_night_shift(id, "paused", 3, 1, 4.25, Some("Briefing ready")).unwrap();
+        let updated = db.latest_night_shift("/proj").unwrap().unwrap();
+        assert_eq!(updated.status, "paused");
+        assert_eq!(updated.cards_completed, 3);
+        assert_eq!(updated.cards_failed, 1);
+        assert!((updated.spent_usd - 4.25).abs() < 1e-6);
+        assert_eq!(updated.summary.as_deref(), Some("Briefing ready"));
+        assert!(updated.ended_at.is_some());
     }
 }

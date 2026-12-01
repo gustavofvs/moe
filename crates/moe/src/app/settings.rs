@@ -25,6 +25,7 @@ impl Moe {
             notifications: Some(self.notifications),
             names: self.project_names.clone(),
             icons: self.custom_icons.clone(),
+            feat_night_shift: Some(self.feat_night_shift),
         }
         .save();
     }
