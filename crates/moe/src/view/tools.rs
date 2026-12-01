@@ -13,7 +13,8 @@ use super::*;
 
 /// A tool's one-line text; an MCP call reads like Claude's: "Used backboard: list tasks".
 fn tool_text(i: &moe_i18n::I18n, t: &Tool, base: &str) -> String {
-    let title = one_line(&t.title.replace(base, ""));
+    let title = if t.command.is_some() { moe_adapters::display_command(&t.title) } else { t.title.clone() };
+    let title = one_line(&title.replace(base, ""));
     if t.server.is_none() {
         return title;
     }

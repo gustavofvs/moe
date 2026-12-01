@@ -54,7 +54,7 @@ pub(super) fn lang_for(t: &Tool, text: &str, input: bool) -> String {
 
 /// The Input text of a tool: its shell command, or an MCP call's arguments as pretty JSON.
 pub(super) fn input_text(t: &Tool) -> Option<String> {
-    t.command.clone().or_else(|| t.server.as_ref().and(t.input.as_ref()).and_then(|v| serde_json::to_string_pretty(v).ok()))
+    t.command.as_deref().map(moe_adapters::display_command).or_else(|| t.server.as_ref().and(t.input.as_ref()).and_then(|v| serde_json::to_string_pretty(v).ok()))
 }
 
 /// At most `max` lines; when cut, the shown lines plus a "…" line.

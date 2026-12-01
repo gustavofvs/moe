@@ -1,6 +1,7 @@
 //! Codex through `codex app-server` (JSON-RPC: initialize → thread/start → turn/start,
 //! streamed `item/*` notifications, approval requests from the server).
 
+use crate::display_command as display_cmd;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
@@ -380,27 +381,6 @@ fn models_from_local_cache() -> Option<Value> {
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     let m = models_from_list(&v);
     m["availableModels"].as_array().is_some_and(|a| !a.is_empty()).then_some(m)
-}
-
-/// `/bin/zsh -lc 'cargo test'` or `/bin/zsh -c 'ls'` → `cargo test` / `ls`: the shell wrapper is noise in the UI.
-fn display_cmd(c: &str) -> String {
-    let Some((exe, args)) = c.split_once(char::is_whitespace) else { return c.to_string() };
-    let shell = exe.trim_matches(['\'', '"']).rsplit(['/', '\\']).next().unwrap_or(exe);
-    let prefixes: &[&str] = match shell {
-        "sh" | "bash" | "zsh" | "fish" | "dash" => &["-lc ", "-c ", "-l -c "],
-        "cmd" | "cmd.exe" => &["/D /S /C ", "/d /s /c ", "/C ", "/c "],
-        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => &["-Command ", "-NoProfile -Command ", "-NoProfile -NonInteractive -Command "],
-        _ => return c.to_string(),
-    };
-    for prefix in prefixes {
-        if let Some(rest) = args.trim_start().strip_prefix(prefix) {
-            let r = rest.trim();
-            return r.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))
-                .or_else(|| r.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
-                .unwrap_or(r).to_string();
-        }
-    }
-    c.to_string()
 }
 
 /// Codex sends MCP tool approvals as an empty form, distinguished from forms asking for data.

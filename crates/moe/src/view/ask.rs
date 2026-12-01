@@ -31,7 +31,7 @@ impl Moe {
                 .text_size(z(13.))
                 .text_color(p.subtle)
                 .child(icon(ph!("shield"), 13., p.subtle))
-                .child(div().min_w_0().truncate().child(format!("{a} · {}", one_line(&perm.title.replace(&base, "")))))
+                .child(div().min_w_0().truncate().child(format!("{a} · {}", one_line(&moe_adapters::display_command(&perm.title).replace(&base, "")))))
                 .into_any_element();
         }
         let card = v_flex()
@@ -47,7 +47,7 @@ impl Moe {
                     .text_size(z(14.))
                     .child(icon(ph!("shield"), 16., p.amber))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(i.t("permission")))
-                    .child(div().min_w_0().truncate().text_color(p.muted).child(one_line(&perm.title.replace(&base, "")))),
+                    .child(div().min_w_0().truncate().text_color(p.muted).child(one_line(&moe_adapters::display_command(&perm.title).replace(&base, "")))),
             )
             .when_some(perm.command.clone(), |d, c| d.child(div().px(z(10.)).py(z(7.)).rounded(z(8.)).bg(p.code_bg).font_family(mono).text_size(z(13.)).child(c)))
             .child(match &perm.answer {
