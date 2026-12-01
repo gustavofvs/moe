@@ -244,7 +244,7 @@ pub fn page(w: &mut SettingsWindow, projects: &[PathBuf], i: &I18n, p: Pal, wind
         col.child(
             h_flex()
                 .gap(px(8.))
-                .child(Button::new("rules-save").small().icon(Icon::empty().path(ph!("floppy-disk"))).label(save_t.clone()).disabled(!dirty && exists).on_click(move |_, _, cx| t1.update(cx, |s, cx| s.rules_mut().write(false, cx))))
+                .child(Button::new("rules-save").small().icon(Icon::empty().path(ph!("check"))).label(save_t.clone()).disabled(!dirty && exists).on_click(move |_, _, cx| t1.update(cx, |s, cx| s.rules_mut().write(false, cx))))
                 .child(Button::new("rules-discard").small().outline().label(discard_t.clone()).disabled(!dirty).on_click(move |_, window, cx| t2.update(cx, |s, cx| s.rules_mut().discard(window, cx)))),
         )
     });

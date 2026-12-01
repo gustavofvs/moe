@@ -233,7 +233,7 @@ impl Moe {
                         .items_center()
                         .text_size(z(12.5))
                         .text_color(p.subtle)
-                        .child(icon(ph!("arrows-left-right"), 12., p.subtle))
+                        .child(icon(ph!("arrow-clockwise"), 12., p.subtle))
                         .child(self.i18n.ta("migrated-divider", &[("from", from.clone().into()), ("to", to.clone().into())])),
                 )
                 .child(div().flex_1().h(z(1.)).bg(p.line))

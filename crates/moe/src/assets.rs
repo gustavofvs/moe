@@ -84,3 +84,16 @@ macro_rules! ph {
         concat!("phosphor/", $name, ".svg")
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_replacement_icons_exist() {
+        for path in [ph!("check"), ph!("arrows-out"), ph!("arrow-down"), ph!("arrow-clockwise")] {
+            let loaded = Assets.load(path).expect("asset lookup");
+            assert!(loaded.is_some(), "missing bundled icon asset: {path}");
+        }
+    }
+}

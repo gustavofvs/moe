@@ -232,14 +232,14 @@ pub(super) fn open_image_dialog(
                         Button::new("img-dlg-open")
                             .outline()
                             .small()
-                            .icon(Icon::empty().path(ph!("arrow-square-out")))
+                            .icon(Icon::empty().path(ph!("arrows-out")))
                             .label(open_l)
                             .on_click(move |_, _, _| super::artifacts::open_image(&im_open)),
                     )
                     .child(
                         Button::new("img-dlg-dl")
                             .small()
-                            .icon(Icon::empty().path(ph!("download-simple")))
+                            .icon(Icon::empty().path(ph!("arrow-down")))
                             .label(dl_l)
                             .on_click(move |_, _, cx| {
                                 let bytes = im_dl.bytes.clone();
