@@ -687,7 +687,6 @@ impl Moe {
             .px(z(8.))
             .pt(z(BAR_H + 10.))
             .gap(z(5.))
-            .bg(p.rail())
             .border_r_1()
             .border_color(p.line)
             .child(

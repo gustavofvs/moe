@@ -208,7 +208,7 @@ impl Moe {
         let left_pad = 82.;
         #[cfg(not(target_os = "macos"))]
         let left_pad = 12.;
-        TitleBar::new().h(z(BAR_H)).pl(z(left_pad)).bg(p.rail()).border_b_1().border_color(p.line).child(
+        TitleBar::new().h(z(BAR_H)).pl(z(left_pad)).bg(gpui::transparent_black()).border_b_1().border_color(p.line).child(
             h_flex().size_full()
                 .child(
                     h_flex().flex_none().h_full().gap(z(2.)).pr(z(8.))
@@ -218,7 +218,7 @@ impl Moe {
                         .child(tool("tb-fwd", ph!("caret-right"), false, fwd, format!("{} (⌘])", i.t("m-forward"))).when(fwd, |d| d.on_click(cx.listener(|this, _, _, cx| this.go(false, cx))))),
                 )
                 .child(
-                    h_flex().flex_1().min_w_0().h_full().pl(z(12.)).pr(z(10.)).gap(z(8.)).bg(p.chrome)
+                    h_flex().flex_1().min_w_0().h_full().pl(z(12.)).pr(z(10.)).gap(z(8.))
                         .child(div().flex_1().min_w_0().child(title_el))
                         .when(has_session, |d| d.child(
                             h_flex().flex_none().gap(z(2.))

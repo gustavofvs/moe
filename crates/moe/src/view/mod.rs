@@ -216,6 +216,8 @@ impl Render for Moe {
         v_flex()
             .relative()
             .size_full()
+            // One material behind the rail and title bar avoids stacking translucent fills.
+            .bg(if self.sidebar_open { p.rail() } else { p.chrome })
             .key_context("Moe")
             .track_focus(&self.focus)
             .text_color(p.text)

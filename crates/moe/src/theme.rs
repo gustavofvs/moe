@@ -76,7 +76,7 @@ impl Pal {
     /// Tint over the native macOS material; other platforms keep their solid chrome.
     pub fn rail(self) -> Hsla {
         #[cfg(target_os = "macos")]
-        { self.chrome.opacity(if self.dark { 0.72 } else { 0.80 }) }
+        { self.chrome.opacity(if self.dark { 0.94 } else { 0.96 }) }
         #[cfg(not(target_os = "macos"))]
         { self.chrome }
     }
