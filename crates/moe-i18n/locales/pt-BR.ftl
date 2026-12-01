@@ -617,3 +617,17 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+cmd-plan-board = Quebrar uma especificação em um grafo (DAG) de cards no kanban
+plan-btn = Planejar da spec
+plan-title = Planejador Spec-to-Board (DAG)
+plan-hint = Descreva a feature que deseja construir. O Moe vai dividir em cards paralelizáveis com dependências.
+plan-spec-placeholder = Descreva requisitos, restrições, arquivos alvo e critérios de aceite…
+plan-generate = Gerar DAG
+plan-generating = Gerando plano Spec-to-Board…
+plan-preview-title = Revisar grafo de cards gerado
+plan-deps-prefix = Após
+plan-root = Pronto em paralelo
+plan-apply = Criar e disparar
+plan-created = { $n } cards criados ({ $started } workers iniciados)
+plan-failed = Não foi possível gerar o plano de cards

@@ -135,6 +135,13 @@ impl Moe {
             }
             return;
         }
+        if text == "/plan-board" || text.starts_with("/plan-board ") {
+            let dir = self.mention_dir();
+            let spec = text.strip_prefix("/plan-board").unwrap_or_default().trim();
+            let initial = (!spec.is_empty()).then(|| spec.to_string());
+            self.open_spec_planner(dir, initial, window, cx);
+            return;
+        }
         let images = std::mem::take(&mut self.attachments);
         let sid = match self.current {
             Some(id) => id,

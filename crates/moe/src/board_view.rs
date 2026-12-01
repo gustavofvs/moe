@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use gpui::{AnyElement, Context, FontWeight, Hsla, IntoElement, Render, SharedString, Window, div, img, prelude::*, px};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use moe_acp::AgentKind;
 use moe_core::Item;
 use moe_db::{Card, LANES};
@@ -159,6 +160,7 @@ impl Moe {
         };
 
         let proj_for_btn = project.to_path_buf();
+        let proj_for_plan = project.to_path_buf();
         let proj_for_strip = project.to_path_buf();
         let proj_for_empty = project.to_path_buf();
         let orch_cta_label = if coord.is_some() { i.t("orch-open") } else { i.t("orch-start") };
@@ -401,6 +403,29 @@ impl Moe {
                     .child(orch_picker)
                     .child(div().w(px(1.)).h(z(16.)).bg(p.line))
                     .child(workers_picker),
+            )
+            .child(
+                h_flex()
+                    .id("board-plan-btn")
+                    .flex_none()
+                    .h(z(30.))
+                    .px(z(10.))
+                    .gap(z(6.))
+                    .items_center()
+                    .rounded(z(8.))
+                    .cursor_pointer()
+                    .bg(p.chrome)
+                    .border_1()
+                    .border_color(p.line)
+                    .text_size(z(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .hover(move |st| st.bg(p.hover).border_color(p.acc.opacity(0.5)))
+                    .child(crate::view::icon(ph!("list-checks"), crate::view::IC_SM, p.acc))
+                    .child(i.t("plan-btn"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_spec_planner(proj_for_plan.clone(), None, window, cx);
+                    })),
             )
             .child(
                 h_flex()
@@ -912,6 +937,223 @@ impl Moe {
                 }
                 menu
             })
+    }
+
+    fn notify_plan(&mut self, id: &str, title: String, body: Option<String>, color: moe_plugins::wit_ui::Color, cx: &mut Context<Self>) {
+        self.notify(
+            id,
+            moe_plugins::wit_ui::Notification {
+                title,
+                body,
+                color,
+                progress: moe_plugins::wit_ui::Progress::None,
+                sticky: false,
+                buttons: vec![],
+            },
+        );
+        cx.notify();
+    }
+
+    /// Opens the Spec-to-Board DAG planner dialog for `project`.
+    pub fn open_spec_planner(&mut self, project: PathBuf, initial_spec: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self.i18n.t("plan-spec-placeholder");
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(5, 12).placeholder(placeholder));
+        if let Some(spec) = initial_spec {
+            input.update(cx, |st, cx| st.set_value(spec, window, cx));
+        }
+        let (title, hint, gen_lbl, cancel_lbl) = (
+            self.i18n.t("plan-title"),
+            self.i18n.t("plan-hint"),
+            self.i18n.t("plan-generate"),
+            self.i18n.t("proj-cancel"),
+        );
+        let entity = cx.entity();
+        crate::view::open_dialog(window, cx, title, 640., move |_, cx| {
+            let p = Pal::of(cx);
+            let inp = input.clone();
+            let e = entity.clone();
+            let proj = project.clone();
+            v_flex()
+                .gap(z(12.))
+                .child(div().text_size(z(13.)).text_color(p.muted).child(hint.clone()))
+                .child(
+                    div()
+                        .w_full()
+                        .p(z(8.))
+                        .rounded(z(8.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.card)
+                        .text_size(z(13.5))
+                        .child(Textarea::new(&inp).appearance(false)),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap(z(8.))
+                        .child(
+                            Button::new("spec-plan-cancel")
+                                .outline()
+                                .small()
+                                .label(cancel_lbl.clone())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("spec-plan-gen")
+                                .primary()
+                                .small()
+                                .icon(gpui_component::Icon::empty().path(ph!("list-checks")))
+                                .label(gen_lbl.clone())
+                                .on_click(move |_, window, cx| {
+                                    let spec = inp.read(cx).value().trim().to_string();
+                                    if spec.is_empty() {
+                                        return;
+                                    }
+                                    window.close_dialog(cx);
+                                    let proj2 = proj.clone();
+                                    e.update(cx, |this, cx| this.generate_spec_plan(proj2, spec, window, cx));
+                                }),
+                        ),
+                )
+                .into_any_element()
+        });
+    }
+
+    fn generate_spec_plan(&mut self, project: PathBuf, spec: String, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = self.board_prefs(&project);
+        let agent = prefs.orch_agent.as_deref().and_then(AgentKind::from_code).unwrap_or(self.agent);
+        let model = prefs.orch_model.or_else(|| self.new_model.clone());
+        let wh = window.window_handle();
+        let (gen_msg, failed_title) = (self.i18n.t("plan-generating"), self.i18n.t("plan-failed"));
+        self.notify_plan("plan-gen", gen_msg, None, moe_plugins::wit_ui::Color::Accent, cx);
+
+        cx.spawn(async move |this, cx| {
+            let proj_bg = project.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let memory = std::fs::read_to_string(proj_bg.join(".moe").join("memory.md"))
+                        .ok()
+                        .map(|s| s.trim().chars().take(4_000).collect::<String>())
+                        .filter(|s| !s.is_empty());
+                    let prompt = crate::orchestra::build_planner_prompt(&spec, &proj_bg, memory.as_deref());
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let raw = crate::orchestra::run_planner_oneshot(agent, model, &proj_bg, prompt, cancel)?;
+                    crate::orchestra::parse_plan(&raw)
+                })
+                .await;
+            match res {
+                Ok(cards) => {
+                    let _ = wh.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.open_plan_preview_dialog(project, cards, window, cx));
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notify_plan("plan-gen", failed_title, Some(err), moe_plugins::wit_ui::Color::Red, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_plan_preview_dialog(&mut self, project: PathBuf, cards: Vec<crate::orchestra::PlannedCard>, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, apply_lbl, cancel_lbl, deps_lbl, root_lbl) = (
+            self.i18n.t("plan-preview-title"),
+            self.i18n.t("plan-apply"),
+            self.i18n.t("proj-cancel"),
+            self.i18n.t("plan-deps-prefix"),
+            self.i18n.t("plan-root"),
+        );
+        let entity = cx.entity();
+        crate::view::open_dialog(window, cx, title, 720., move |_, cx| {
+            let p = Pal::of(cx);
+            let mono = cx.theme().mono_font_family.clone();
+            let e = entity.clone();
+            let proj = project.clone();
+            let cards_apply = cards.clone();
+            v_flex()
+                .gap(z(12.))
+                .child(
+                    div()
+                        .id("plan-preview-list")
+                        .max_h(z(420.))
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex().gap(z(8.)).children(cards.iter().enumerate().map(|(idx, card)| {
+                                let dep_text = if card.depends_on.is_empty() {
+                                    root_lbl.clone()
+                                } else {
+                                    let ids = card.depends_on.iter().map(|d| format!("#{}", d + 1)).collect::<Vec<_>>().join(", ");
+                                    format!("{deps_lbl} {ids}")
+                                };
+                                v_flex()
+                                    .w_full()
+                                    .p(z(10.))
+                                    .gap(z(4.))
+                                    .rounded(z(8.))
+                                    .bg(p.chrome)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .gap(z(8.))
+                                            .items_center()
+                                            .child(div().font_family(mono.clone()).text_size(z(11.5)).text_color(p.acc).child(format!("#{}", idx + 1)))
+                                            .child(div().flex_1().text_size(z(13.5)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(card.title.clone()))
+                                            .child(div().font_family(mono.clone()).text_size(z(11.)).text_color(if card.depends_on.is_empty() { p.green } else { p.amber }).child(dep_text)),
+                                    )
+                                    .when(!card.spec.is_empty(), |d| {
+                                        d.child(div().text_size(z(12.)).text_color(p.muted).child(card.spec.clone()))
+                                    })
+                            })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap(z(8.))
+                        .child(
+                            Button::new("plan-prev-cancel")
+                                .outline()
+                                .small()
+                                .label(cancel_lbl.clone())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("plan-prev-apply")
+                                .primary()
+                                .small()
+                                .label(apply_lbl.clone())
+                                .on_click(move |_, window, cx| {
+                                    let proj2 = proj.clone();
+                                    let list = cards_apply.clone();
+                                    window.close_dialog(cx);
+                                    e.update(cx, |this, cx| {
+                                        let key = crate::orchestra::project_key(&proj2);
+                                        match crate::store::with("commit plan", |db| Ok(crate::orchestra::commit_plan(db, &key, &list))) {
+                                            Some(Ok(ids)) => {
+                                                let started = this.dispatch_unblocked_cards(&proj2, cx);
+                                                let msg = this.i18n.ta("plan-created", &[("n", ids.len().into()), ("started", started.into())]);
+                                                this.board_changed(cx);
+                                                this.open_board(proj2.clone(), cx);
+                                                this.notify_plan("plan-ok", msg, None, moe_plugins::wit_ui::Color::Green, cx);
+                                            }
+                                            Some(Err(err)) => {
+                                                let t = this.i18n.t("plan-failed");
+                                                this.notify_plan("plan-err", t, Some(err.to_string()), moe_plugins::wit_ui::Color::Red, cx);
+                                            }
+                                            None => {}
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element()
+        });
     }
 }
 

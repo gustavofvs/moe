@@ -563,6 +563,17 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+
+    /// Inbox cards in `project` that have no open (non-`done`) blockers, ready for parallel dispatch.
+    pub fn dispatchable_cards(&self, project: &str) -> Result<Vec<Card>> {
+        let mut out = Vec::new();
+        for card in self.cards(Some(project))? {
+            if card.lane == "inbox" && self.open_blockers(card.id)?.is_empty() {
+                out.push(card);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// One benchmark run of one task by one agent setup.

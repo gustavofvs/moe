@@ -71,9 +71,121 @@ impl Moe {
             }
             self.notify_coordinator(&project, text, card.urgent && card.lane == "inbox", cx);
             self.plugins_card_moved(&card, &before.lane);
+            if card.lane == "done"
+                && store::with("dependents", |db| db.card_dependents(id)).is_some_and(|v| !v.is_empty())
+            {
+                self.dispatch_unblocked_cards(&project, cx);
+            }
         }
         self.board_changed(cx);
         Ok(card)
+    }
+
+    /// Spawns a worker session in its own git worktree for `id` (shared by `spawn_worker` MCP
+    /// and automatic DAG dispatch). Returns the newly created session id.
+    pub fn spawn_card_worker(
+        &mut self,
+        project: &std::path::Path,
+        id: i64,
+        brief: String,
+        agent_override: Option<AgentKind>,
+        parent: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, String> {
+        let key = project_key(project);
+        let wip = store::with("wip", |db| db.wip(&key)).unwrap_or(0);
+        let limit = wip_limit(project);
+        if wip >= limit {
+            return Err(format!("WIP limit reached ({wip}/{limit} workers busy). Wait for one to finish, or do it yourself."));
+        }
+        let card = store::with("card", |db| db.card(id)).ok_or("no such card")?;
+        let blockers = store::with("open blockers", |db| db.open_blockers(id)).unwrap_or_default();
+        if !blockers.is_empty() {
+            let list = blockers.iter().map(|(bid, lane)| format!("#{bid} ({lane})")).collect::<Vec<_>>().join(", ");
+            return Err(format!("card #{id} is blocked by {list}; finish dependencies first"));
+        }
+        if holds_session(card.session_key.as_deref(), self.sessions.iter().map(|s| (s.key.as_str(), s.archived))) {
+            return Err(format!("card #{id} already has a worker session; call stop_session(end) on it first, then spawn again"));
+        }
+        let base = base_branch(project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
+        // Paths are known up front; the git work (worktree add) runs in the background below.
+        let (dir, branch) = (worktree_dir(project, id), format!("moe/card-{id}"));
+        // The user's pick for workers (project override, else global) wins over the orchestrator's.
+        let proj_worker = project_pick(project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
+        let picked = proj_worker.or_else(|| global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c)));
+        let caller_agent = parent.and_then(|pid| self.sessions.iter().find(|s| s.id == pid)).map(|s| s.agent);
+        let agent = picked.or(agent_override).or(caller_agent).unwrap_or(self.agent);
+        let raw_model = if proj_worker.is_some() {
+            project_pick(project, "worker_model")
+        } else {
+            effective_pick(project, "worker_model")
+        };
+        let model = raw_model.filter(|_| picked.is_some_and(|p| p == agent));
+        let sid = self.create_session(agent, dir.clone(), parent, cx);
+        let skey = self.session_mut(sid).map(|s| s.key.clone()).unwrap_or_default();
+        let epoch = store::with("lease", |db| db.lease(id, &skey, Some(&branch), Some(&dir.display().to_string()), LEASE)).ok_or("could not lease the card")?;
+        if let Some(s) = self.session_mut(sid) {
+            s.role = "worker".into();
+            s.level = moe_core::Level::Off;
+            if model.is_some() {
+                s.model = model;
+            }
+            s.card_id = Some(id);
+            s.branch_name = Some(branch.clone());
+            s.worktree = Some(dir.clone());
+            s.title = format!("#{id} {}", card.title);
+        }
+        self.save(sid);
+        let card = store::with("card", |db| db.card(id)).unwrap_or(card);
+        let prompt = worker_prompt(&card, &dir, &branch, epoch, &brief);
+        // The brief goes out once the warm target is in place, so no cargo runs mid-clone.
+        let (proj, wdir, br) = (project.to_path_buf(), dir, branch.clone());
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { ensure_worktree(&proj, id, &base).map(|(_, _, created)| (created, setup_worktree(&proj, &wdir, &br, id, created))) }).await;
+            match r {
+                Ok((_, failed)) => {
+                    if let Some(e) = failed {
+                        store::with("setup note", |db| db.log(id, "note", &e));
+                    }
+                    let _ = this.update(cx, |this, cx| this.send_system(sid, prompt, "worker", cx));
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| this.worker_not_started(sid, id, &e, cx));
+                }
+            }
+        })
+        .detach();
+        self.board_changed(cx);
+        tracing::info!(card = id, sid, %branch, epoch, "worker spawned");
+        Ok(sid)
+    }
+
+    /// Dispatches all unblocked `inbox` cards for `project` up to its `wip_limit`.
+    pub fn dispatch_unblocked_cards(&mut self, project: &std::path::Path, cx: &mut Context<Self>) -> usize {
+        if base_branch(project).is_none() {
+            return 0;
+        }
+        let key = project_key(project);
+        let limit = wip_limit(project);
+        let wip = store::with("wip", |db| db.wip(&key)).unwrap_or(0);
+        let slots = (limit - wip).max(0) as usize;
+        if slots == 0 {
+            return 0;
+        }
+        let ready = store::with("dispatchable", |db| db.dispatchable_cards(&key)).unwrap_or_default();
+        let parent = self.coordinator(project);
+        let mut started = 0;
+        for card in ready.into_iter().take(slots) {
+            let brief = if card.spec.trim().is_empty() {
+                card.title.clone()
+            } else {
+                format!("{}\n\n{}", card.title, card.spec)
+            };
+            if self.spawn_card_worker(project, card.id, brief, None, parent, cx).is_ok() {
+                started += 1;
+            }
+        }
+        started
     }
 
     /// Plugins with the "board" permission (Backboard) hear every move made in Moe.
@@ -238,71 +350,14 @@ impl Moe {
                 }
                 let id = card_arg()?;
                 let brief = a["brief"].as_str().or(a["prompt"].as_str()).ok_or("brief is required")?.to_string();
-                let key = project_key(&project);
-                let wip = store::with("wip", |db| db.wip(&key)).unwrap_or(0);
-                let limit = wip_limit(&project);
-                if wip >= limit {
-                    return Err(format!("WIP limit reached ({wip}/{limit} workers busy). Wait for one to finish, or do it yourself."));
-                }
-                let card = store::with("card", |db| db.card(id)).ok_or("no such card")?;
-                let blockers = store::with("open blockers", |db| db.open_blockers(id)).unwrap_or_default();
-                if !blockers.is_empty() {
-                    let list = blockers.iter().map(|(bid, lane)| format!("#{bid} ({lane})")).collect::<Vec<_>>().join(", ");
-                    return Err(format!("card #{id} is blocked by {list}; finish dependencies first"));
-                }
-                if holds_session(card.session_key.as_deref(), self.sessions.iter().map(|s| (s.key.as_str(), s.archived))) {
-                    return Err(format!("card #{id} already has a worker session; call stop_session(end) on it first, then spawn again"));
-                }
-                let base = base_branch(&project).ok_or("no base branch yet: ask the user which branch the work starts from and merges into (suggest develop or main), then call set_base_branch")?;
-                // Paths are known up front; the git work (worktree add) runs in the background below.
-                let (dir, branch) = (worktree_dir(&project, id), format!("moe/card-{id}"));
-                // The user's pick for workers (project override, else global) wins over the orchestrator's.
-                let proj_worker = project_pick(&project, "worker_agent").and_then(|c| AgentKind::from_code(&c));
-                let picked = proj_worker.or_else(|| global_pick("worker_agent").and_then(|c| AgentKind::from_code(&c)));
-                let agent = picked.or_else(|| a["agent"].as_str().and_then(AgentKind::from_code)).or(caller.map(|c| c.agent)).unwrap_or(self.agent);
-                let raw_model = if proj_worker.is_some() {
-                    project_pick(&project, "worker_model")
-                } else {
-                    effective_pick(&project, "worker_model")
-                };
-                let model = raw_model.filter(|_| picked.is_some_and(|p| p == agent));
-                let sid = self.create_session(agent, dir.clone(), from, cx);
-                let skey = self.session_mut(sid).map(|s| s.key.clone()).unwrap_or_default();
-                let epoch = store::with("lease", |db| db.lease(id, &skey, Some(&branch), Some(&dir.display().to_string()), LEASE)).ok_or("could not lease the card")?;
-                if let Some(s) = self.session_mut(sid) {
-                    s.role = "worker".into();
-                    s.level = moe_core::Level::Off;
-                    if model.is_some() {
-                        s.model = model;
-                    }
-                    s.card_id = Some(id);
-                    s.branch_name = Some(branch.clone());
-                    s.worktree = Some(dir.clone());
-                    s.title = format!("#{id} {}", card.title);
-                }
-                self.save(sid);
-                let card = store::with("card", |db| db.card(id)).unwrap_or(card);
-                let prompt = worker_prompt(&card, &dir, &branch, epoch, &brief);
-                // The brief goes out once the warm target is in place, so no cargo runs mid-clone.
-                let (proj, wdir, br, base) = (project.clone(), dir.clone(), branch.clone(), base);
-                cx.spawn(async move |this, cx| {
-                    let r = cx.background_executor().spawn(async move { ensure_worktree(&proj, id, &base).map(|(_, _, created)| (created, setup_worktree(&proj, &wdir, &br, id, created))) }).await;
-                    match r {
-                        Ok((_, failed)) => {
-                            if let Some(e) = failed {
-                                store::with("setup note", |db| db.log(id, "note", &e));
-                            }
-                            let _ = this.update(cx, |this, cx| this.send_system(sid, prompt, "worker", cx));
-                        }
-                        Err(e) => {
-                            let _ = this.update(cx, |this, cx| this.worker_not_started(sid, id, &e, cx));
-                        }
-                    }
-                })
-                .detach();
-                self.board_changed(cx);
-                tracing::info!(card = id, sid, %branch, epoch, "worker spawned");
-                let key = self.sessions.iter().find(|s| s.id == sid).map(|s| s.key.clone()).unwrap_or_default();
+                let agent_override = a["agent"].as_str().and_then(AgentKind::from_code);
+                let sid = self.spawn_card_worker(&project, id, brief, agent_override, from, cx)?;
+                let (key, branch, dir, epoch) = (
+                    self.sessions.iter().find(|s| s.id == sid).map(|s| s.key.clone()).unwrap_or_default(),
+                    format!("moe/card-{id}"),
+                    worktree_dir(&project, id),
+                    store::with("card", |db| db.card(id)).map_or(0, |c| c.lease_epoch),
+                );
                 Ok(json!({"session_id": key, "card": id, "branch": branch, "worktree": dir, "epoch": epoch}).to_string())
             }
             "integrate" => {

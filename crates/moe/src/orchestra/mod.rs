@@ -22,6 +22,7 @@ mod coordinator;
 mod gates;
 mod integrate;
 mod leases;
+mod planner;
 mod prompts;
 mod worktree;
 
@@ -30,6 +31,7 @@ use integrate::integrate_branch;
 
 pub use adr::*;
 pub use gates::*;
+pub use planner::*;
 pub use prompts::*;
 pub use worktree::*;
 

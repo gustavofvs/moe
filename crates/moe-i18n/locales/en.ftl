@@ -617,3 +617,17 @@ changes-comment-mode = Comment mode
 changes-committed = Committed.
 changes-pushed = Pushed.
 changes-pr-opened = Opened PR/MR in browser.
+
+cmd-plan-board = Break a feature spec into a dependency DAG of kanban cards
+plan-btn = Plan from spec
+plan-title = Spec-to-Board DAG planner
+plan-hint = Describe the feature you want to build. Moe will split it into parallelizable cards with dependencies.
+plan-spec-placeholder = Describe requirements, constraints, target files, and acceptance criteria…
+plan-generate = Generate DAG
+plan-generating = Generating Spec-to-Board plan…
+plan-preview-title = Review generated card DAG
+plan-deps-prefix = After
+plan-root = Parallel ready
+plan-apply = Create & dispatch
+plan-created = Created { $n } cards ({ $started } workers started)
+plan-failed = Could not generate card plan
