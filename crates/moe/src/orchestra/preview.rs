@@ -28,6 +28,16 @@ impl Drop for PreviewEntry {
             && Arc::strong_count(cell) == 1
             && let Ok(mut ch) = cell.lock()
         {
+            #[cfg(windows)]
+            {
+                let mut tk = Command::new("taskkill");
+                tk.args(["/F", "/T", "/PID", &ch.id().to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                crate::platform::configure_background_command(&mut tk);
+                let _ = tk.status();
+            }
             let _ = ch.kill();
             let _ = ch.wait();
         }
