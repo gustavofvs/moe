@@ -586,50 +586,64 @@ impl Render for SettingsWindow {
                     let ok = path.is_some();
                     let moe_btn = moe_add.clone();
                     let sw_btn = sw_add.clone();
-                    h_flex()
-                        .gap(px(8.))
-                        .items_center()
+                    v_flex()
+                        .items_end()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(badge(
+                                    if ok { ft.clone() } else { mt.clone() },
+                                    if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
+                                    if ok { p.green } else { p.subtle },
+                                ))
+                                .when(ok && a == AgentKind::Agy, |d| {
+                                    d.child(
+                                        Button::new("switch-acc-agy")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(sw_t.clone())
+                                            .on_click(move |_, _, _| {
+                                                if let Err(e) = crate::accounts::launch_agy_account_switch() {
+                                                    tracing::warn!(error = %e, "agy account switch failed");
+                                                }
+                                            }),
+                                    )
+                                })
+                                .when(ok && supports_profiles, |d| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!("add-acc-{}", a.code())))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(add_t.clone())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(new_id) = moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx))
+                                                    && a == AgentKind::Agy
+                                                {
+                                                    let label = moe_btn
+                                                        .read(cx)
+                                                        .agent_profiles
+                                                        .iter()
+                                                        .find(|pr| pr.id == new_id)
+                                                        .map(|pr| pr.label.clone())
+                                                        .unwrap_or_default();
+                                                    sw_btn.update(cx, |w, cx| w.open_agy_editor(new_id, label, window, cx));
+                                                }
+                                            }),
+                                    )
+                                }),
+                        )
                         .when_some(path.clone(), |d, bp| {
-                            d.child(div().font_family(mono_cli.clone()).text_size(px(12.)).text_color(p.subtle).child(bp))
-                        })
-                        .child(badge(
-                            if ok { ft.clone() } else { mt.clone() },
-                            if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
-                            if ok { p.green } else { p.subtle },
-                        ))
-                        .when(ok && a == AgentKind::Agy, |d| {
                             d.child(
-                                Button::new("switch-acc-agy")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(sw_t.clone())
-                                    .on_click(move |_, _, _| {
-                                        if let Err(e) = crate::accounts::launch_agy_account_switch() {
-                                            tracing::warn!(error = %e, "agy account switch failed");
-                                        }
-                                    }),
-                            )
-                        })
-                        .when(ok && supports_profiles, |d| {
-                            d.child(
-                                Button::new(SharedString::from(format!("add-acc-{}", a.code())))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(add_t.clone())
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(new_id) = moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx))
-                                            && a == AgentKind::Agy
-                                        {
-                                            let label = moe_btn
-                                                .read(cx)
-                                                .agent_profiles
-                                                .iter()
-                                                .find(|pr| pr.id == new_id)
-                                                .map(|pr| pr.label.clone())
-                                                .unwrap_or_default();
-                                            sw_btn.update(cx, |w, cx| w.open_agy_editor(new_id, label, window, cx));
-                                        }
-                                    }),
+                                div()
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .font_family(mono_cli.clone())
+                                    .text_size(px(11.))
+                                    .text_color(p.subtle)
+                                    .child(bp),
                             )
                         })
                 }),
@@ -718,13 +732,9 @@ impl Render for SettingsWindow {
                                 let k_read = k_in.clone();
                                 v_flex()
                                     .gap(px(6.))
-                                    .w(px(340.))
-                                    .child(
-                                        h_flex()
-                                            .gap(px(6.))
-                                            .child(div().w(px(120.)).child(Input::new(&l_in).small()))
-                                            .child(div().flex_1().child(Input::new(&k_in).small())),
-                                    )
+                                    .w(px(260.))
+                                    .child(Input::new(&l_in).small())
+                                    .child(Input::new(&k_in).small())
                                     .when_some(err_msg.clone(), |d, e| {
                                         d.child(div().text_size(px(11.5)).text_color(p.red).child(e))
                                     })
