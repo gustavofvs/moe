@@ -135,6 +135,50 @@ impl Moe {
             }
             return;
         }
+        if self.feat_playbooks && (text == "/save-playbook" || text.starts_with("/save-playbook ")) {
+            let dir = self.mention_dir();
+            let name = text.strip_prefix("/save-playbook").unwrap_or_default().trim();
+            let initial = (!name.is_empty()).then(|| name.to_string());
+            self.open_playbook_extractor(dir, initial, window, cx);
+            return;
+        }
+        if self.feat_playbooks && (text == "/playbook" || text.starts_with("/playbook ")) {
+            let dir = self.mention_dir();
+            let rest = text.strip_prefix("/playbook").unwrap_or_default().trim();
+            if rest.is_empty() {
+                self.open_playbook_picker(dir, window, cx);
+                return;
+            }
+            let (slug_arg, target_arg) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(a, b)| (a.trim(), b.trim()));
+            let want = crate::playbook::slugify(slug_arg);
+            let matched = crate::playbook::list_playbooks(&dir)
+                .into_iter()
+                .map(|(_, pb)| pb)
+                .find(|pb| crate::playbook::slugify(&pb.name) == want || pb.name.eq_ignore_ascii_case(slug_arg));
+            if let Some(pb) = matched {
+                let prompt = crate::playbook::render_playbook(&pb, &HashMap::from([("target".into(), target_arg.into())]));
+                self.composer.update(cx, |st, cx| {
+                    st.set_value(prompt, window, cx);
+                    st.focus(window, cx);
+                });
+                cx.notify();
+            } else {
+                let msg = self.i18n.t("pb-not-found");
+                self.notify(
+                    "pb-404",
+                    moe_plugins::wit_ui::Notification {
+                        title: msg,
+                        body: Some(slug_arg.to_string()),
+                        color: moe_plugins::wit_ui::Color::Amber,
+                        progress: moe_plugins::wit_ui::Progress::None,
+                        sticky: false,
+                        buttons: vec![],
+                    },
+                );
+                self.open_playbook_picker(dir, window, cx);
+            }
+            return;
+        }
         let images = std::mem::take(&mut self.attachments);
         let sid = match self.current {
             Some(id) => id,

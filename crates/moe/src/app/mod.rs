@@ -196,6 +196,7 @@ pub struct Moe {
     pub chat_find: Entity<gpui_component::input::InputState>,
     pub chat_find_matches: Vec<usize>,
     pub chat_find_idx: usize,
+    pub feat_playbooks: bool,
 }
 
 /// What a sessions-MCP call wants from the UI thread.
@@ -348,6 +349,7 @@ impl Moe {
             chat_find: cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(chat_find_ph)),
             chat_find_matches: vec![],
             chat_find_idx: 0,
+            feat_playbooks: s.feat_playbooks.unwrap_or(true),
         };
         me.add_project(me.cwd.clone(), cx);
         // Sessions from earlier launches, newest first; they reconnect (and resume) on the next message.

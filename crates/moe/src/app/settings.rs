@@ -25,6 +25,7 @@ impl Moe {
             notifications: Some(self.notifications),
             names: self.project_names.clone(),
             icons: self.custom_icons.clone(),
+            feat_playbooks: Some(self.feat_playbooks),
         }
         .save();
     }

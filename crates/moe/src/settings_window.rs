@@ -130,6 +130,7 @@ impl Render for SettingsWindow {
         let (th_get, th_set) = (self.main.clone(), self.main.clone());
         let (td_get, td_set) = (self.main.clone(), self.main.clone());
         let (nt_get, nt_set) = (self.main.clone(), self.main.clone());
+        let (pb_get, pb_set) = (self.main.clone(), self.main.clone());
         let general = SettingPage::new(i.t("set-general")).icon(Icon::empty().path(ph!("gear-six"))).group(
             SettingGroup::new()
                 .item(SettingItem::new(
@@ -210,6 +211,22 @@ impl Render for SettingsWindow {
                         ),
                     )
                     .description(i.t("set-notifications-hint")),
+                )
+                .item(
+                    SettingItem::new(
+                        i.t("set-playbooks"),
+                        SettingField::switch(
+                            move |cx| pb_get.read(cx).feat_playbooks,
+                            move |v, cx| {
+                                pb_set.update(cx, |m, cx| {
+                                    m.feat_playbooks = v;
+                                    m.save_settings();
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .description(i.t("set-playbooks-hint")),
                 )
                 .item(SettingItem::new(
                     i.t("set-about"),

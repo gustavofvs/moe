@@ -16,6 +16,7 @@ mod notify;
 mod orchestra;
 mod panels;
 mod platform;
+mod playbook;
 mod tiles;
 mod toast;
 mod tray;
