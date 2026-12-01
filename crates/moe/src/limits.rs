@@ -171,6 +171,7 @@ pub fn now_secs() -> i64 {
 }
 
 /// Minimal SHA-256 (FIPS 180-4) used to match Claude Code's `CLAUDE_CONFIG_DIR` Keychain suffix.
+#[cfg(any(target_os = "macos", test))]
 fn sha256_prefix8(input: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -225,6 +226,7 @@ fn sha256_prefix8(input: &[u8]) -> String {
 }
 
 /// Keychain service name Claude Code uses for `config_dir` (`None` = default).
+#[cfg(any(target_os = "macos", test))]
 pub fn claude_keychain_service(config_dir: Option<&std::path::Path>) -> String {
     match config_dir {
         None => "Claude Code-credentials".into(),
