@@ -29,19 +29,18 @@ impl Moe {
         .save();
     }
 
-    /// Keeps the Mac awake while Moe runs (`caffeinate -i -w <pid>`), like Claude's toggle.
+    /// Keeps the computer awake while Moe runs, like Claude's toggle.
     pub fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
         match self.keep_awake.take() {
-            Some(mut c) => {
-                let _ = c.kill();
+            Some(_) => {
                 tracing::info!("keep awake off");
             }
-            None => match std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn() {
-                Ok(c) => {
+            None => match crate::platform::KeepAwake::start() {
+                Ok(guard) => {
                     tracing::info!("keep awake on");
-                    self.keep_awake = Some(c);
+                    self.keep_awake = Some(guard);
                 }
-                Err(e) => tracing::warn!(error = %e, "caffeinate failed"),
+                Err(e) => tracing::warn!(error = %e, "keep awake failed"),
             },
         }
         cx.notify();

@@ -44,8 +44,57 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Current user's home directory, falling back to `HOME` or `USERPROFILE`.
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_default()
+}
+
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support/Moe")
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().join("Library/Application Support/Moe")
+    }
+    #[cfg(windows)]
+    {
+        dirs::data_local_dir().unwrap_or_else(home_dir).join("Moe")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        dirs::data_dir().unwrap_or_else(|| home_dir().join(".local/share")).join("moe")
+    }
+}
+
+pub fn cache_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().join("Library/Caches/Moe")
+    }
+    #[cfg(windows)]
+    {
+        data_dir().join("cache")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        dirs::cache_dir().unwrap_or_else(|| home_dir().join(".cache")).join("moe")
+    }
+}
+
+pub fn logs_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().join("Library/Logs/Moe")
+    }
+    #[cfg(windows)]
+    {
+        data_dir().join("logs")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        dirs::state_dir().or_else(dirs::data_dir).unwrap_or_else(|| home_dir().join(".local/state")).join("moe/logs")
+    }
 }
 
 pub fn default_path() -> PathBuf {
@@ -679,6 +728,20 @@ mod tests {
         c.title = "b".into();
         assert_eq!(db.upsert_external(&c).unwrap(), id);
         assert_eq!(db.card(id).unwrap().title, "b");
+    }
+
+    #[test]
+    fn platform_dirs_are_non_empty_and_distinct() {
+        let home = home_dir();
+        let data = data_dir();
+        let cache = cache_dir();
+        let logs = logs_dir();
+        assert!(!home.as_os_str().is_empty());
+        assert!(!data.as_os_str().is_empty());
+        assert_ne!(data, cache);
+        assert_ne!(data, logs);
+        assert_ne!(cache, logs);
+        assert!(default_path().starts_with(&data));
     }
 
     #[test]

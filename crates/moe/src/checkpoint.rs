@@ -131,6 +131,8 @@ mod tests {
         git(&dir, &["init", "-q"]);
         git(&dir, &["config", "user.email", "test@example.com"]);
         git(&dir, &["config", "user.name", "Test"]);
+        git(&dir, &["config", "core.autocrlf", "false"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
         std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
         std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
         git(&dir, &["add", "."]);

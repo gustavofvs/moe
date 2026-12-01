@@ -171,6 +171,7 @@ pub fn now_secs() -> i64 {
 }
 
 /// Minimal SHA-256 (FIPS 180-4) used to match Claude Code's `CLAUDE_CONFIG_DIR` Keychain suffix.
+#[cfg(any(target_os = "macos", test))]
 fn sha256_prefix8(input: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -225,6 +226,7 @@ fn sha256_prefix8(input: &[u8]) -> String {
 }
 
 /// Keychain service name Claude Code uses for `config_dir` (`None` = default).
+#[cfg(any(target_os = "macos", test))]
 pub fn claude_keychain_service(config_dir: Option<&std::path::Path>) -> String {
     match config_dir {
         None => "Claude Code-credentials".into(),
@@ -236,22 +238,23 @@ pub fn claude_keychain_service(config_dir: Option<&std::path::Path>) -> String {
 }
 
 fn read_claude_oauth_in(config_dir: Option<&std::path::Path>) -> Option<(String, Option<String>)> {
-    let service = claude_keychain_service(config_dir);
-    // 1. macOS Keychain entry written by Claude Code CLI.
+    let credentials = || {
+        let path = match config_dir {
+            Some(dir) => dir.join(".credentials.json"),
+            None => moe_db::home_dir().join(".claude/.credentials.json"),
+        };
+        std::fs::read_to_string(path).ok()
+    };
+    #[cfg(target_os = "macos")]
     let raw = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", &service, "-w"])
+        .args(["find-generic-password", "-s", &claude_keychain_service(config_dir), "-w"])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .or_else(|| {
-            // 2. Fallback: <config_dir>/.credentials.json or ~/.claude/.credentials.json
-            let path = match config_dir {
-                Some(dir) => dir.join(".credentials.json"),
-                None => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".claude/.credentials.json"),
-            };
-            std::fs::read_to_string(path).ok()
-        })?;
+        .or_else(credentials)?;
+    #[cfg(not(target_os = "macos"))]
+    let raw = credentials()?;
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
     let oauth = &v["claudeAiOauth"];
     let token = oauth["accessToken"].as_str()?.trim();
@@ -278,13 +281,17 @@ pub fn fetch_claude_limits() -> Option<PlanLimits> {
 /// Passes the bearer token via curl stdin (`--config -`) so it never appears in process args.
 pub fn fetch_claude_limits_in(config_dir: Option<&std::path::Path>) -> Option<PlanLimits> {
     let (token, sub) = read_claude_oauth_in(config_dir)?;
-    let mut child = Command::new("/usr/bin/curl")
-        .args(["--silent", "--show-error", "--fail", "--max-time", "8", "--config", "-", "https://api.anthropic.com/api/oauth/usage"])
+    #[cfg(unix)]
+    let curl = "/usr/bin/curl";
+    #[cfg(windows)]
+    let curl = "curl.exe";
+    let mut cmd = Command::new(curl);
+    cmd.args(["--silent", "--show-error", "--fail", "--max-time", "8", "--config", "-", "https://api.anthropic.com/api/oauth/usage"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::configure_background_command(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "header = \"Authorization: Bearer {token}\"");
         let _ = writeln!(stdin, "header = \"anthropic-beta: oauth-2025-04-20\"");
@@ -326,7 +333,7 @@ pub fn fetch_codex_limits() -> Option<PlanLimits> {
 pub fn fetch_codex_limits_in(config_dir: Option<&std::path::Path>) -> Option<PlanLimits> {
     let root = match config_dir {
         Some(dir) => dir.join("sessions"),
-        None => std::env::var_os("HOME").map(std::path::PathBuf::from)?.join(".codex/sessions"),
+        None => moe_db::home_dir().join(".codex/sessions"),
     };
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     let mut stack = vec![root];

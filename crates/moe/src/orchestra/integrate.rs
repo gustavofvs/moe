@@ -87,6 +87,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         sh(&d, &["init", "-q", "-b", "main"]);
+        sh(&d, &["config", "user.name", "Test"]);
+        sh(&d, &["config", "user.email", "test@example.invalid"]);
+        sh(&d, &["config", "commit.gpgsign", "false"]);
         std::fs::write(d.join("a"), "a").unwrap();
         sh(&d, &["add", "."]);
         sh(&d, &["commit", "-qm", "a"]);

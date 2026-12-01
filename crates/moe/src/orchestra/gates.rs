@@ -32,7 +32,18 @@ pub fn gates_cmd(dir: &Path) -> Option<String> {
 /// crates the same artifact hash, so checkouts overwrite each other's builds. Each keeps
 /// its own target and shares compiled crates through sccache when it is installed.
 pub(super) fn sccache() -> Option<PathBuf> {
-    ["/opt/homebrew/bin/sccache", "/usr/local/bin/sccache"].iter().map(PathBuf::from).find(|p| p.is_file()).or_else(|| moe_acp::which("sccache"))
+    #[cfg(unix)]
+    {
+        ["/opt/homebrew/bin/sccache", "/usr/local/bin/sccache"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .or_else(|| moe_acp::which("sccache"))
+    }
+    #[cfg(windows)]
+    {
+        moe_acp::which("sccache")
+    }
 }
 
 /// Timeout for the gates command (from `gates_timeout` in `.moe/worktree.toml`, default 20 min).
@@ -69,8 +80,8 @@ fn run_gates_within(dir: &Path, timeout: Duration) -> (bool, String) {
     let Some(cmd) = gates_cmd(dir) else { return (true, "no gates detected for this project (no Cargo.toml / package.json test / go.mod / mix.exs)".into()) };
     tracing::info!(dir = %dir.display(), %cmd, "gates running");
     let started = std::time::Instant::now();
-    let mut command = std::process::Command::new("/bin/zsh");
-    command.arg("-lc").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", moe_acp::search_path());
+    let mut command = crate::platform::shell_command(&format!("{cmd} 2>&1"), true);
+    command.current_dir(dir).env("PATH", moe_acp::search_path());
     for (k, v) in cargo_worker_env(dir) {
         command.env(k, v);
     }
@@ -117,8 +128,12 @@ mod tests {
         let d = std::env::temp_dir().join(format!("moe-gates-timeout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".moe")).unwrap();
-        // A grandchild keeps the pipe open, like cargo does when only zsh is killed.
-        std::fs::write(d.join(".moe/worktree.toml"), "gates = 'sleep 30 & sleep 30'").unwrap();
+        // A grandchild keeps the pipe open, like cargo does when only the shell is killed.
+        #[cfg(unix)]
+        let cfg = "gates = 'sleep 30 & sleep 30'";
+        #[cfg(windows)]
+        let cfg = "gates = 'start /B ping.exe -n 30 127.0.0.1 & ping.exe -n 30 127.0.0.1'";
+        std::fs::write(d.join(".moe/worktree.toml"), cfg).unwrap();
         let t = std::time::Instant::now();
         let (ok, out) = run_gates_within(&d, Duration::from_secs(1));
         assert!(!ok && out.contains("timed out"), "{out}");

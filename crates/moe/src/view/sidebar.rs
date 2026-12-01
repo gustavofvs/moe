@@ -342,7 +342,7 @@ impl Moe {
                                 .item(PopupMenuItem::submenu(tr.0.clone(), sub))
                                 .item(PopupMenuItem::new(tr.3.clone()).on_click(move |_, _, cx| e4.update(cx, |m, cx| m.open_board(p4.clone(), cx))))
                                 .item(PopupMenuItem::new(tr.1.clone()).on_click(move |_, _, _| {
-                                    let _ = std::process::Command::new("open").arg(&p2).spawn();
+                                    let _ = crate::platform::open_in_app(&p2, None);
                                     let _ = &e2;
                                 }))
                                 .separator()

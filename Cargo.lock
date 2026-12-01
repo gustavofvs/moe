@@ -4592,17 +4592,21 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "moe-acp"
 version = "2026.11.0"
 dependencies = [
+ "dirs 6.0.0",
  "futures",
  "libc",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4644,6 +4648,7 @@ dependencies = [
 name = "moe-db"
 version = "2026.11.0"
 dependencies = [
+ "dirs 6.0.0",
  "rusqlite",
  "serde",
  "thiserror 2.0.21",
@@ -4657,15 +4662,18 @@ dependencies = [
  "fluent-bundle",
  "tracing",
  "unic-langid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "moe-mcp"
 version = "2026.11.0"
 dependencies = [
+ "dirs 6.0.0",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "uds_windows",
 ]
 
 [[package]]
@@ -4681,6 +4689,7 @@ dependencies = [
  "unic-langid",
  "wasmtime",
  "wasmtime-wasi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

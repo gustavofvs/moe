@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::bindings::moe::plugin::exec::Output;
+use crate::platform::{ProcessGroup, configure_command};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// How long after the program exits we wait for its pipes to close.
@@ -15,7 +16,11 @@ const GRACE: Duration = Duration::from_secs(2);
 const CAP: u64 = 1 << 20;
 
 pub fn run(command: &str, args: &[String], cwd: &Path) -> Result<Output, String> {
-    let mut child = Command::new(command).args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{command}: {e}"))?;
+    let mut cmd = Command::new(command);
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_command(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("{command}: {e}"))?;
+    let group = ProcessGroup::attach(&child);
     let drain = |r: Option<Box<dyn Read + Send>>| {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let (done_tx, done) = mpsc::channel();
@@ -44,7 +49,7 @@ pub fn run(command: &str, args: &[String], cwd: &Path) -> Result<Output, String>
             Some(s) => break Some(s),
             None if Instant::now() >= deadline => {
                 tracing::warn!(%command, "exec timed out after 120 s; killing it");
-                let _ = child.kill();
+                group.kill_tree(&mut child);
                 let _ = child.wait();
                 break None;
             }
@@ -71,7 +76,15 @@ mod tests {
     #[test]
     fn a_grandchild_holding_the_pipes_does_not_hold_the_caller() {
         let start = Instant::now();
-        let out = run("/bin/sh", &["-c".into(), "sleep 6 & echo hi".into()], Path::new("/tmp")).unwrap();
+        #[cfg(unix)]
+        let out = run("/bin/sh", &["-c".into(), "sleep 6 & echo hi".into()], &std::env::temp_dir()).unwrap();
+        #[cfg(windows)]
+        let out = run(
+            "powershell.exe",
+            &["-NoProfile".into(), "-Command".into(), "Start-Process -WindowStyle Hidden powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 6' | Out-Null; [Console]::Out.Write(\"hi`n\")".into()],
+            &std::env::temp_dir(),
+        )
+        .unwrap();
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
         assert_eq!(out.stdout, "hi\n");
     }

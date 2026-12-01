@@ -122,11 +122,33 @@ pub struct Term {
     listener: Listener,
 }
 
+#[cfg(windows)]
+fn default_shell() -> Shell {
+    let on_path = |bin: &str| {
+        std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+    };
+    for candidate in ["pwsh.exe", "powershell.exe"] {
+        if on_path(candidate) {
+            return Shell::new(candidate.into(), vec![]);
+        }
+    }
+    let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+    Shell::new(comspec, vec![])
+}
+
 impl Term {
-    /// Starts the user's login shell (`$SHELL -l`, falling back to /bin/zsh) in `cwd`.
+    /// Starts the user's login shell (`$SHELL -l`, falling back to /bin/zsh on Unix;
+    /// PowerShell or `COMSPEC` on Windows) in `cwd`.
     pub fn spawn(cwd: &Path, rows: u16, cols: u16) -> Result<Term> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        Self::spawn_cmd(cwd, rows, cols, Shell::new(shell, vec!["-l".into()]))
+        #[cfg(unix)]
+        let shell = {
+            let bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            Shell::new(bin, vec!["-l".into()])
+        };
+        #[cfg(windows)]
+        let shell = default_shell();
+        Self::spawn_cmd(cwd, rows, cols, shell)
     }
 
     fn spawn_cmd(cwd: &Path, rows: u16, cols: u16, shell: Shell) -> Result<Term> {
@@ -288,13 +310,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn run(script: &str) -> Term {
-        let t = Term::spawn_cmd(
-            Path::new("/tmp"),
-            10,
-            40,
-            Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()]),
-        )
-        .unwrap();
+        #[cfg(unix)]
+        let shell = Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()]);
+        #[cfg(windows)]
+        let shell = Shell::new("powershell.exe".into(), vec!["-NoProfile".into(), "-Command".into(), script.into()]);
+        let t = Term::spawn_cmd(&std::env::temp_dir(), 10, 40, shell).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         while !t.exited() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
@@ -305,15 +325,21 @@ mod tests {
 
     #[test]
     fn prints_into_the_grid() {
+        #[cfg(unix)]
         let t = run("printf hello");
+        #[cfg(windows)]
+        let t = run("[Console]::Write('hello')");
         assert!(t.exited());
         assert!(t.changed());
-        assert!(t.snapshot().text().starts_with("hello"));
+        assert!(t.snapshot().text().contains("hello"), "{:?}", t.snapshot().text());
     }
 
     #[test]
     fn colors_and_title() {
+        #[cfg(unix)]
         let t = run("printf '\\033]0;mytitle\\007\\033[1;31mR\\033[0m\\033[38;2;1;2;3mT'");
+        #[cfg(windows)]
+        let t = run("$e=[char]27; [Console]::Title='mytitle'; [Console]::Write($e+'[1;31mR'+$e+'[0m'+$e+'[38;2;1;2;3mT'); Start-Sleep -Milliseconds 150");
         let g = t.snapshot();
         assert_eq!(t.title().as_deref(), Some("mytitle"));
         assert!(g.rows[0][0].bold);
@@ -324,10 +350,26 @@ mod tests {
 
     #[test]
     fn tail_reads_past_the_screen() {
+        #[cfg(unix)]
         let t = run("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo line$i; done");
+        #[cfg(windows)]
+        let t = run("1..15 | ForEach-Object { [Console]::WriteLine('line' + $_) }");
         let tail = t.tail(3);
         assert_eq!(tail, "line13\nline14\nline15", "{tail:?}");
-        assert!(t.tail(1000).starts_with("line1\n"), "the 10-row screen scrolled; history keeps the start");
+        assert!(t.tail(1000).contains("line1\n"), "the 10-row screen scrolled; history keeps the start");
+    }
+
+    #[test]
+    fn resize_updates_grid_dimensions() {
+        #[cfg(unix)]
+        let shell = Shell::new("/bin/sh".into(), vec!["-c".into(), "sleep 0.3".into()]);
+        #[cfg(windows)]
+        let shell = Shell::new("cmd.exe".into(), vec!["/C".into(), "ping -n 2 127.0.0.1 >NUL".into()]);
+        let t = Term::spawn_cmd(&std::env::temp_dir(), 10, 40, shell).unwrap();
+        t.resize(20, 80);
+        let g = t.snapshot();
+        assert_eq!(g.rows.len(), 20);
+        assert_eq!(g.rows[0].len(), 80);
     }
 
     #[test]

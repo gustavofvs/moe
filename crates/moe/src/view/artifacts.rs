@@ -108,7 +108,7 @@ pub(super) fn open_image(image: &Img) {
     let dir = std::env::temp_dir().join("moe-images");
     let path = dir.join(format!("{:x}.{ext}", image.bytes.iter().fold(image.bytes.len(), |h, b| h.wrapping_mul(31).wrapping_add(*b as usize))));
     match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &*image.bytes)) {
-        Ok(()) => drop(std::process::Command::new("open").arg(&path).spawn()),
+        Ok(()) => drop(crate::platform::open_path(path.as_os_str())),
         Err(e) => tracing::warn!(error = %e, "image not written"),
     }
 }
@@ -119,7 +119,7 @@ fn open_in_browser(content: &str, kind: &str) {
     let path = dir.join(format!("{:x}.{}", content.len() ^ content.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)), if kind == "svg" { "svg" } else { "html" }));
     let r = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, content));
     match r {
-        Ok(()) => drop(std::process::Command::new("open").arg(&path).spawn()),
+        Ok(()) => drop(crate::platform::open_path(path.as_os_str())),
         Err(e) => tracing::warn!(error = %e, "artifact not written"),
     }
 }

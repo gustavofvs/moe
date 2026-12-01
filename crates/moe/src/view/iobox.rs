@@ -245,8 +245,9 @@ pub(super) fn open_image_dialog(
                                 let bytes = im_dl.bytes.clone();
                                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                                 let name = suggested_image_name(&im_dl.mime, now);
-                                let dir = std::env::var_os("HOME")
-                                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                                let dir = Some(moe_db::home_dir())
+                                    .filter(|h| !h.as_os_str().is_empty())
+                                    .map(|h| h.join("Downloads"))
                                     .filter(|p| p.is_dir())
                                     .unwrap_or_else(std::env::temp_dir);
                                 let rx = cx.prompt_for_new_path(&dir, Some(&name));

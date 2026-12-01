@@ -37,8 +37,11 @@ impl Moe {
         let children: Vec<&Session> = self.sessions.iter().filter(|c| c.parent == Some(s.id) && c.role != "side").collect();
         let panels: Vec<((String, String), moe_plugins::wit_ui::Panel)> = self.plugins.shared.lock().unwrap().panels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let cost = u.cost.as_ref().map(|(a, c)| if c == "USD" { format!("{}{a:.2}", '$') } else { format!("{a:.2} {c}") });
-        let home = std::env::var("HOME").unwrap_or_default();
-        let parent = s.cwd.parent().map(|p| p.display().to_string().replace(&home, "~")).unwrap_or_default();
+        let home = moe_db::home_dir().display().to_string();
+        let parent = s.cwd.parent().map(|p| {
+            let s = p.display().to_string();
+            if home.is_empty() { s } else { s.replace(&home, "~") }
+        }).unwrap_or_default();
         let connectors = if s.t.mcp.is_empty() { self.plugins.mcp_servers().len() + 1 } else { s.t.mcp.len() };
         let attention = s.t.mcp.iter().filter(|m| matches!(m.status.as_str(), "failed" | "needs-auth")).count();
         let sid = s.id;

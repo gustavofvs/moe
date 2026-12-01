@@ -47,7 +47,12 @@ fn walk(dir: &Path) -> Vec<String> {
                     stack.push(e.path());
                 }
             } else if let Ok(rel) = e.path().strip_prefix(dir) {
-                out.push(rel.to_string_lossy().into_owned());
+                let s = rel.to_string_lossy();
+                #[cfg(windows)]
+                let s = s.replace('\\', "/");
+                #[cfg(not(windows))]
+                let s = s.into_owned();
+                out.push(s);
             }
         }
     }

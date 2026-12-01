@@ -124,7 +124,7 @@ impl AgentAccount {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    Some(moe_db::home_dir()).filter(|p| !p.as_os_str().is_empty())
 }
 
 /// Parses Claude Code's `~/.claude.json` `oauthAccount` metadata.

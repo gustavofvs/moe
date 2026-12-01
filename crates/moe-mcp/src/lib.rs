@@ -5,10 +5,12 @@
 //! Claude Code transfer. Each agent gets `moe mcp` as a stdio MCP server; that process
 //! forwards calls over a Unix socket to the running app, which owns the sessions.
 
+mod platform;
+
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
+use platform::{UnixListener, UnixStream};
 use serde_json::{Value, json};
 
 #[derive(Debug, thiserror::Error)]
@@ -36,10 +38,7 @@ pub struct Request {
 pub type Reply = std::sync::mpsc::Sender<std::result::Result<String, String>>;
 
 pub fn socket_path() -> PathBuf {
-    std::env::var_os("MOE_SOCK").map_or_else(
-        || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support/Moe/moe.sock"),
-        PathBuf::from,
-    )
+    std::env::var_os("MOE_SOCK").map_or_else(platform::default_socket_path, PathBuf::from)
 }
 
 /// ACP `McpServer` entry that runs this binary as the sessions MCP for the session with
@@ -275,7 +274,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("moe-test-restart-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         // The old Moe: accepts the connection, then goes away.
-        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let old = UnixListener::bind(&path).unwrap();
         let mut conn = None;
         send(&path, &mut conn, &json!({})).unwrap();
         drop(old.accept().unwrap());

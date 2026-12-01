@@ -1,6 +1,8 @@
 //! UI strings in Fluent (`locales/*.ftl`): English and Brazilian Portuguese.
 //! A test keeps both files on the same set of messages.
 
+mod platform;
+
 use fluent_bundle::concurrent::FluentBundle;
 use fluent_bundle::{FluentArgs, FluentResource, FluentValue};
 use unic_langid::{LanguageIdentifier, langid};
@@ -40,15 +42,9 @@ impl Lang {
         }
     }
 
-    /// macOS preferred language, then `LANG`.
+    /// OS preferred language (`AppleLanguages` on macOS, `GetUserDefaultLocaleName` on Windows), then `LANG`.
     pub fn detect() -> Self {
-        let mac = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleLanguages"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .and_then(|s| s.split('"').nth(1).map(str::to_string));
-        let tag = mac.or_else(|| std::env::var("LANG").ok()).unwrap_or_default();
+        let tag = platform::preferred_locale().or_else(|| std::env::var("LANG").ok()).unwrap_or_default();
         let lang = if tag.to_lowercase().starts_with("pt") { Lang::PtBr } else { Lang::En };
         tracing::debug!(%tag, ?lang, "language detected");
         lang

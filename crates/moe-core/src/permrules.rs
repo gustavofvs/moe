@@ -59,10 +59,20 @@ pub fn main_argument(tool: &str, input: &serde_json::Value) -> Option<String> {
     input[arg_key(tool)?].as_str().map(str::to_string)
 }
 
-/// Resolves `.`, `..` and `//` lexically, so `/p/src/../../etc/x` cannot pass for `src/**`.
+/// Resolves `.`, `..` and `/` / `\` separators lexically, normalizing any Windows drive letter
+/// to uppercase (e.g. `C:`), so `/p/src/../../etc/x` or `c:\p\src\..\..\x` cannot pass for `src/**`.
 fn normalize(path: &str) -> String {
+    let (drive, rest) = if let Some(b) = path.as_bytes().get(..2)
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+    {
+        (Some(b[0].to_ascii_uppercase() as char), &path[2..])
+    } else {
+        (None, path)
+    };
+    let rooted = rest.starts_with(['/', '\\']);
     let mut out: Vec<&str> = vec![];
-    for c in path.split('/') {
+    for c in rest.split(['/', '\\']) {
         match c {
             "" | "." => {}
             ".." => {
@@ -72,7 +82,12 @@ fn normalize(path: &str) -> String {
         }
     }
     let joined = out.join("/");
-    if path.starts_with('/') { format!("/{joined}") } else { joined }
+    match (drive, rooted) {
+        (None, true) => format!("/{joined}"),
+        (None, false) => joined,
+        (Some(d), true) => format!("{d}:/{joined}"),
+        (Some(d), false) => format!("{d}:{joined}"),
+    }
 }
 
 /// `path` under `cwd`, relative to it.
@@ -333,5 +348,17 @@ mod tests {
         assert_eq!(main_argument("NotebookEdit", &input).as_deref(), Some("/p/nb/demo.ipynb"));
         let rules = vec![rule(Verdict::Allow, "NotebookEdit", Some("nb/**"), Some("/p"))];
         assert_eq!(decide(&rules, "/p", "/p", "NotebookEdit", main_argument("NotebookEdit", &input).as_deref()).map(|r| r.verdict), Some(Verdict::Allow));
+    }
+
+    #[test]
+    fn windows_paths_normalize_and_match_relative_to_cwd() {
+        let r = rule(Verdict::Allow, "Edit", Some("src/**"), Some(r"C:\repos\moe"));
+        assert!(r.matches("Edit", Some(r"C:\repos\moe\src\main.rs"), r"C:\repos\moe"));
+        assert!(r.matches("Edit", Some(r"c:\repos\moe\src\main.rs"), r"C:\repos\moe"));
+        assert!(r.matches("Edit", Some(r"C:\repos\moe\src\.\sub\a.rs"), r"C:\repos\moe"));
+        assert!(!r.matches("Edit", Some(r"C:\repos\moe\src\..\..\Windows\win.ini"), r"C:\repos\moe"));
+        assert!(!r.matches("Edit", Some(r"C:\repos\moe-other\src\main.rs"), r"C:\repos\moe"));
+        let saved = rule_from_request(Verdict::Allow, "Edit", Some(r"c:\wt\card-1\src\lib.rs"), r"C:\repos\moe", r"C:\wt\card-1");
+        assert_eq!(saved.pattern.as_deref(), Some("src/lib.rs"));
     }
 }
