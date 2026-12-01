@@ -2,8 +2,9 @@
 //! Every change goes through the main window's `Moe`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use gpui::{AnyWindowHandle, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, prelude::*, px, svg};
+use gpui::{Animation, AnimationExt as _, AnyWindowHandle, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, ease_out_quint, prelude::*, pulsating_between, px, svg};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -18,11 +19,24 @@ use crate::app::Moe;
 use crate::ph;
 use crate::theme::Pal;
 
+#[derive(Clone)]
+struct SettingsToast {
+    seq: u64,
+    title: String,
+    detail: Option<String>,
+    is_warn: bool,
+    undo_profile_id: Option<String>,
+}
+
 pub struct SettingsWindow {
     main: Entity<Moe>,
     main_window: AnyWindowHandle,
     rules: crate::settings_rules::Rules,
     perms: crate::settings_permissions::Perms,
+    has_gcloud: bool,
+    toast: Option<SettingsToast>,
+    toast_seq: u64,
+    last_added_profile_id: Option<String>,
     agy_edit_id: Option<String>,
     agy_label_input: Option<Entity<InputState>>,
     agy_key_input: Option<Entity<InputState>>,
@@ -38,12 +52,47 @@ impl SettingsWindow {
             main_window,
             rules: crate::settings_rules::Rules::default(),
             perms: crate::settings_permissions::Perms::default(),
+            has_gcloud: moe_acp::which("gcloud").is_some(),
+            toast: None,
+            toast_seq: 0,
+            last_added_profile_id: None,
             agy_edit_id: None,
             agy_label_input: None,
             agy_key_input: None,
             agy_edit_err: None,
             _sub,
         }
+    }
+
+    pub fn show_toast(
+        &mut self,
+        title: impl Into<String>,
+        detail: Option<String>,
+        is_warn: bool,
+        undo_profile_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(SettingsToast {
+            seq,
+            title: title.into(),
+            detail,
+            is_warn,
+            undo_profile_id,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(5000)).await;
+            let _ = this.update(cx, |w, cx| {
+                if w.toast_seq == seq {
+                    w.toast = None;
+                    w.last_added_profile_id = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_agy_editor(&mut self, id: String, label: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -554,6 +603,31 @@ impl Render for SettingsWindow {
             i.t("set-agy-cancel"),
             i.t("set-agy-key-hint"),
         );
+        let (
+            added_hint_t,
+            new_badge_t,
+            login_opened_t,
+            already_editing_t,
+            already_editing_hint_t,
+            open_studio_t,
+            paste_t,
+            adc_login_t,
+            pasted_t,
+            clipboard_empty_t,
+            undo_t,
+        ) = (
+            i.t("set-account-added-hint"),
+            i.t("set-account-new"),
+            i.t("set-account-login-opened"),
+            i.t("set-account-already-editing"),
+            i.t("set-account-already-editing-hint"),
+            i.t("set-agy-open-studio"),
+            i.t("set-agy-paste"),
+            i.t("set-agy-adc-login"),
+            i.t("set-agy-pasted"),
+            i.t("set-agy-clipboard-empty"),
+            i.t("set-account-undo"),
+        );
         let extra_profiles = self.main.read(cx).agent_profiles.clone();
         let moe_for_profiles = self.main.clone();
         let sw_entity = cx.entity();
@@ -561,6 +635,9 @@ impl Render for SettingsWindow {
         let agy_label_in = self.agy_label_input.clone();
         let agy_key_in = self.agy_key_input.clone();
         let agy_err = self.agy_edit_err.clone();
+        let last_added_id = self.last_added_profile_id.clone();
+        let has_gcloud = self.has_gcloud;
+        let i18n_for_agents = std::sync::Arc::new(I18n::new(i.lang));
         let mut agents = SettingGroup::new().title(i.t("set-cli-status")).description(i.t("set-agents-hint"));
         for a in AgentKind::ALL {
             let bin = match a {
@@ -570,11 +647,20 @@ impl Render for SettingsWindow {
             };
             let path = moe_acp::which(bin).map(|p| p.display().to_string());
             let account = crate::accounts::agent_account(a).map(|acc| acc.display());
+            let extra_count = extra_profiles.iter().filter(|pr| pr.agent_kind() == Some(a)).count();
             let mono_cli = mono.clone();
             let (ft, mt, add_t, sw_t) = (found_t.clone(), missing_t.clone(), add_acc_t.clone(), switch_t.clone());
+            let (login_t_sw, added_hint_c, already_t_c, already_hint_c) = (
+                login_opened_t.clone(),
+                added_hint_t.clone(),
+                already_editing_t.clone(),
+                already_editing_hint_t.clone(),
+            );
+            let i_add = i18n_for_agents.clone();
             let supports_profiles = crate::accounts::AgentProfile::supports_profiles(a);
             let moe_add = moe_for_profiles.clone();
             let sw_add = sw_entity.clone();
+            let sw_switch = sw_entity.clone();
             let desc = match (&path, &account) {
                 (Some(_), Some(acc)) => acc.clone(),
                 (Some(_), None) => no_acc_t.clone(),
@@ -586,6 +672,12 @@ impl Render for SettingsWindow {
                     let ok = path.is_some();
                     let moe_btn = moe_add.clone();
                     let sw_btn = sw_add.clone();
+                    let sw_sw_btn = sw_switch.clone();
+                    let login_sw = login_t_sw.clone();
+                    let added_hint = added_hint_c.clone();
+                    let already_t = already_t_c.clone();
+                    let already_hint = already_hint_c.clone();
+                    let i_click = i_add.clone();
                     v_flex()
                         .items_end()
                         .gap(px(4.))
@@ -599,15 +691,41 @@ impl Render for SettingsWindow {
                                     if ok { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill },
                                     if ok { p.green } else { p.subtle },
                                 ))
+                                .when(extra_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(p.acc.opacity(if p.dark { 0.22 } else { 0.14 }))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.acc)
+                                            .child(format!("+{extra_count}"))
+                                            .with_animation(
+                                                SharedString::from(format!("acc-cnt-{}-{extra_count}", a.code())),
+                                                Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+                                                |el, v| el.opacity(0.35 + 0.65 * v),
+                                            ),
+                                    )
+                                })
                                 .when(ok && a == AgentKind::Agy, |d| {
                                     d.child(
                                         Button::new("switch-acc-agy")
                                             .ghost()
                                             .xsmall()
                                             .label(sw_t.clone())
-                                            .on_click(move |_, _, _| {
-                                                if let Err(e) = crate::accounts::launch_agy_account_switch() {
-                                                    tracing::warn!(error = %e, "agy account switch failed");
+                                            .on_click(move |_, _, cx| {
+                                                match crate::accounts::launch_agy_account_switch() {
+                                                    Ok(()) => sw_sw_btn.update(cx, |w, cx| {
+                                                        w.show_toast(login_sw.clone(), None, false, None, cx);
+                                                    }),
+                                                    Err(e) => {
+                                                        tracing::warn!(error = %e, "agy account switch failed");
+                                                        sw_sw_btn.update(cx, |w, cx| {
+                                                            w.show_toast(e.to_string(), None, true, None, cx);
+                                                        });
+                                                    }
                                                 }
                                             }),
                                     )
@@ -619,9 +737,13 @@ impl Render for SettingsWindow {
                                             .xsmall()
                                             .label(add_t.clone())
                                             .on_click(move |_, window, cx| {
-                                                if let Some(new_id) = moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx))
-                                                    && a == AgentKind::Agy
-                                                {
+                                                if a == AgentKind::Agy && sw_btn.read(cx).agy_edit_id.is_some() {
+                                                    sw_btn.update(cx, |w, cx| {
+                                                        w.show_toast(already_t.clone(), Some(already_hint.clone()), true, None, cx);
+                                                    });
+                                                    return;
+                                                }
+                                                if let Some(new_id) = moe_btn.update(cx, |m, cx| m.add_agent_profile(a, cx)) {
                                                     let label = moe_btn
                                                         .read(cx)
                                                         .agent_profiles
@@ -629,7 +751,16 @@ impl Render for SettingsWindow {
                                                         .find(|pr| pr.id == new_id)
                                                         .map(|pr| pr.label.clone())
                                                         .unwrap_or_default();
-                                                    sw_btn.update(cx, |w, cx| w.open_agy_editor(new_id, label, window, cx));
+                                                    let name = format!("{} · {label}", a.name());
+                                                    let title = i_click.ta("set-account-added", &[("name", name.into())]);
+                                                    let new_id_undo = new_id.clone();
+                                                    sw_btn.update(cx, |w, cx| {
+                                                        w.last_added_profile_id = Some(new_id.clone());
+                                                        if a == AgentKind::Agy {
+                                                            w.open_agy_editor(new_id, label, window, cx);
+                                                        }
+                                                        w.show_toast(title, Some(added_hint.clone()), false, Some(new_id_undo), cx);
+                                                    });
                                                 }
                                             }),
                                     )
@@ -656,24 +787,53 @@ impl Render for SettingsWindow {
                 let prof_login = prof.clone();
                 let prof_id = prof.id.clone();
                 let prof_label = prof.label.clone();
+                let prof_display_name = format!("{} · {}", a.name(), prof.label);
                 let action_t = if a == AgentKind::Agy { config_t.clone() } else { signin_t.clone() };
                 let rm_t = remove_t.clone();
                 let moe_rm = moe_for_profiles.clone();
                 let sw_edit = sw_entity.clone();
+                let is_new_prof = last_added_id.as_deref() == Some(prof.id.as_str());
+                let new_t_c = new_badge_t.clone();
+                let login_t_row = login_opened_t.clone();
+                let i_rm = i18n_for_agents.clone();
                 agents = agents.item(
                     SettingItem::new(
-                        format!("{} · {}", a.name(), prof.label),
+                        prof_display_name.clone(),
                         SettingField::render(move |_, _, _| {
                             let pl = prof_login.clone();
                             let pid = prof_id.clone();
                             let pid2 = prof_id.clone();
                             let lbl = prof_label.clone();
+                            let dname = prof_display_name.clone();
                             let m_rm = moe_rm.clone();
                             let sw_e1 = sw_edit.clone();
                             let sw_e2 = sw_edit.clone();
+                            let login_row = login_t_row.clone();
+                            let i_rm_c = i_rm.clone();
+                            let new_t = new_t_c.clone();
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
+                                .when(is_new_prof, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(p.green.opacity(if p.dark { 0.22 } else { 0.14 }))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.green)
+                                            .child(new_t)
+                                            .with_animation(
+                                                SharedString::from(format!("acc-new-{pid}")),
+                                                Animation::new(Duration::from_millis(1200))
+                                                    .repeat()
+                                                    .with_easing(pulsating_between(0.45, 1.0)),
+                                                gpui::Styled::opacity,
+                                            ),
+                                    )
+                                })
                                 .child(
                                     Button::new(SharedString::from(format!("signin-{pid}")))
                                         .ghost()
@@ -682,8 +842,18 @@ impl Render for SettingsWindow {
                                         .on_click(move |_, window, cx| {
                                             if a == AgentKind::Agy {
                                                 sw_e1.update(cx, |w, cx| w.open_agy_editor(pid2.clone(), lbl.clone(), window, cx));
-                                            } else if let Err(e) = crate::accounts::launch_profile_login(&pl) {
-                                                tracing::warn!(profile = %pl.id, error = %e, "profile login failed");
+                                            } else {
+                                                match crate::accounts::launch_profile_login(&pl) {
+                                                    Ok(()) => sw_e1.update(cx, |w, cx| {
+                                                        w.show_toast(login_row.clone(), None, false, None, cx);
+                                                    }),
+                                                    Err(e) => {
+                                                        tracing::warn!(profile = %pl.id, error = %e, "profile login failed");
+                                                        sw_e1.update(cx, |w, cx| {
+                                                            w.show_toast(e.to_string(), None, true, None, cx);
+                                                        });
+                                                    }
+                                                }
                                             }
                                         }),
                                 )
@@ -694,13 +864,17 @@ impl Render for SettingsWindow {
                                         .label(rm_t.clone())
                                         .on_click(move |_, _, cx| {
                                             let id = pid.clone();
+                                            let rm_title = i_rm_c.ta("set-account-removed", &[("name", dname.clone().into())]);
                                             m_rm.update(cx, |m, cx| m.remove_agent_profile(&id, cx));
                                             sw_e2.update(cx, |w, cx| {
                                                 if w.agy_edit_id.as_deref() == Some(id.as_str()) {
                                                     w.agy_edit_id = None;
                                                     w.agy_edit_err = None;
-                                                    cx.notify();
                                                 }
+                                                if w.last_added_profile_id.as_deref() == Some(id.as_str()) {
+                                                    w.last_added_profile_id = None;
+                                                }
+                                                w.show_toast(rm_title, None, false, None, cx);
                                             });
                                         }),
                                 )
@@ -714,25 +888,103 @@ impl Render for SettingsWindow {
                     && let (Some(l_in), Some(k_in)) = (agy_label_in.clone(), agy_key_in.clone())
                 {
                     let pid_save = prof.id.clone();
+                    let prof_adc = prof.clone();
                     let moe_save = moe_for_profiles.clone();
                     let sw_save = sw_entity.clone();
                     let sw_cancel = sw_entity.clone();
+                    let sw_paste = sw_entity.clone();
+                    let sw_adc = sw_entity.clone();
                     let err_msg = agy_err.clone();
                     let save_l = save_agy_t.clone();
                     let cancel_l = cancel_agy_t.clone();
+                    let studio_l = open_studio_t.clone();
+                    let paste_l = paste_t.clone();
+                    let adc_l = adc_login_t.clone();
+                    let pasted_msg = pasted_t.clone();
+                    let clip_empty_msg = clipboard_empty_t.clone();
+                    let login_adc_msg = login_opened_t.clone();
+                    let i_save = i18n_for_agents.clone();
                     agents = agents.item(
                         SettingItem::new(
                             format!("{} · {}", prof.label, config_t),
                             SettingField::render(move |_, _, _| {
                                 let pid_s = pid_save.clone();
+                                let p_adc = prof_adc.clone();
+                                let adc_label = prof_adc.label.clone();
                                 let m_s = moe_save.clone();
                                 let sw_s = sw_save.clone();
                                 let sw_c = sw_cancel.clone();
+                                let sw_p = sw_paste.clone();
+                                let sw_a = sw_adc.clone();
                                 let l_read = l_in.clone();
                                 let k_read = k_in.clone();
+                                let k_paste = k_in.clone();
+                                let pasted_t_c = pasted_msg.clone();
+                                let clip_empty_c = clip_empty_msg.clone();
+                                let login_adc_c = login_adc_msg.clone();
+                                let i_sv = i_save.clone();
                                 v_flex()
                                     .gap(px(6.))
                                     .w(px(260.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .flex_wrap()
+                                            .child(
+                                                Button::new("agy-open-studio")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(studio_l.clone())
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url("https://aistudio.google.com/app/api-keys");
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("agy-paste-key")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(paste_l.clone())
+                                                    .on_click(move |_, window, cx| {
+                                                        let clip = cx
+                                                            .read_from_clipboard()
+                                                            .and_then(|c| c.text())
+                                                            .map(|s| s.trim().to_string())
+                                                            .filter(|s| !s.is_empty());
+                                                        if let Some(txt) = clip {
+                                                            k_paste.update(cx, |st, cx| st.set_value(txt, window, cx));
+                                                            sw_p.update(cx, |w, cx| {
+                                                                w.agy_edit_err = None;
+                                                                w.show_toast(pasted_t_c.clone(), None, false, None, cx);
+                                                            });
+                                                        } else {
+                                                            sw_p.update(cx, |w, cx| {
+                                                                w.show_toast(clip_empty_c.clone(), None, true, None, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .when(has_gcloud, |d| {
+                                        d.child(
+                                            Button::new("agy-adc-login")
+                                                .xsmall()
+                                                .outline()
+                                                .w_full()
+                                                .label(adc_l.clone())
+                                                .on_click(move |_, _, cx| {
+                                                    match crate::accounts::launch_agy_adc_login(&p_adc) {
+                                                        Ok(()) => sw_a.update(cx, |w, cx| {
+                                                            w.agy_edit_err = None;
+                                                            w.show_toast(login_adc_c.clone(), None, false, None, cx);
+                                                        }),
+                                                        Err(e) => sw_a.update(cx, |w, cx| {
+                                                            w.agy_edit_err = Some(e.to_string());
+                                                            cx.notify();
+                                                        }),
+                                                    }
+                                                }),
+                                        )
+                                    })
                                     .child(Input::new(&l_in).small())
                                     .child(Input::new(&k_in).small())
                                     .when_some(err_msg.clone(), |d, e| {
@@ -750,16 +1002,23 @@ impl Render for SettingsWindow {
                                                     .on_click(move |_, _, cx| {
                                                         let lbl = l_read.read(cx).value().to_string();
                                                         let key = k_read.read(cx).value().to_string();
+                                                        let disp_lbl = if lbl.trim().is_empty() { adc_label.clone() } else { lbl.trim().to_string() };
                                                         let res = m_s.update(cx, |m, cx| m.configure_agy_profile(&pid_s, lbl, key, cx));
+                                                        let saved_name = format!("{} · {disp_lbl}", AgentKind::Agy.name());
+                                                        let saved_title = i_sv.ta("set-account-saved", &[("name", saved_name.into())]);
                                                         sw_s.update(cx, |w, cx| {
                                                             match res {
                                                                 Ok(()) => {
                                                                     w.agy_edit_id = None;
                                                                     w.agy_edit_err = None;
+                                                                    w.last_added_profile_id = None;
+                                                                    w.show_toast(saved_title, None, false, None, cx);
                                                                 }
-                                                                Err(e) => w.agy_edit_err = Some(e),
+                                                                Err(e) => {
+                                                                    w.agy_edit_err = Some(e);
+                                                                    cx.notify();
+                                                                }
                                                             }
-                                                            cx.notify();
                                                         });
                                                     }),
                                             )
@@ -793,14 +1052,104 @@ impl Render for SettingsWindow {
             .pt(px(14.))
             .pb(px(12.));
         let header_style = gpui::StyleRefinement::default().pt(px(14.)).pr(px(36.));
-        div().size_full().bg(p.content).text_color(p.text).child(
-            Settings::new("settings")
-                .sidebar_width(px(210.))
-                .sidebar_style(&sidebar_style)
-                .header_style(&header_style)
-                .default_selected_index(SelectIndex { page_ix: 0, group_ix: None })
-                .pages([general, plugins_page, agents_page, rules_page, perms_page]),
-        )
+        let sw_toast_undo = sw_entity.clone();
+        let sw_toast_close = sw_entity.clone();
+        let moe_toast_undo = moe_for_profiles.clone();
+        div()
+            .relative()
+            .size_full()
+            .bg(p.content)
+            .text_color(p.text)
+            .child(
+                Settings::new("settings")
+                    .sidebar_width(px(210.))
+                    .sidebar_style(&sidebar_style)
+                    .header_style(&header_style)
+                    .default_selected_index(SelectIndex { page_ix: 0, group_ix: None })
+                    .pages([general, plugins_page, agents_page, rules_page, perms_page]),
+            )
+            .when_some(self.toast.clone(), |d, t| {
+                let sw_u = sw_toast_undo.clone();
+                let sw_x = sw_toast_close.clone();
+                let m_u = moe_toast_undo.clone();
+                let accent = if t.is_warn { p.amber } else { p.green };
+                let icon_path = if t.is_warn { ph!("warning-circle") } else { ph!("check-circle") };
+                let undo_label = undo_t.clone();
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(16.))
+                        .right(px(20.))
+                        .max_w(px(360.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(accent.opacity(0.45))
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(svg().path(icon_path).size(px(15.)).text_color(accent).flex_shrink_0())
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child(t.title),
+                                        )
+                                        .when_some(t.detail, |col, det| {
+                                            col.child(div().text_size(px(11.5)).text_color(p.subtle).child(det))
+                                        }),
+                                )
+                                .when_some(t.undo_profile_id, |row, pid| {
+                                    row.child(
+                                        Button::new("settings-toast-undo")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(undo_label.clone())
+                                            .on_click(move |_, _, cx| {
+                                                let id = pid.clone();
+                                                m_u.update(cx, |m, cx| m.remove_agent_profile(&id, cx));
+                                                sw_u.update(cx, |w, cx| {
+                                                    if w.agy_edit_id.as_deref() == Some(id.as_str()) {
+                                                        w.agy_edit_id = None;
+                                                        w.agy_edit_err = None;
+                                                    }
+                                                    w.last_added_profile_id = None;
+                                                    w.toast = None;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("settings-toast-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::empty().path(ph!("x")))
+                                        .on_click(move |_, _, cx| {
+                                            sw_x.update(cx, |w, cx| {
+                                                w.toast = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .with_animation(
+                            SharedString::from(format!("settings-toast-{}", t.seq)),
+                            Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+                            |el, v| el.opacity(v).mb(px(-12. * (1. - v))),
+                        ),
+                )
+            })
     }
 }
 

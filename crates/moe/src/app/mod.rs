@@ -549,7 +549,9 @@ impl Moe {
         };
         if !api_key.trim().is_empty() {
             crate::accounts::save_agy_profile_api_key(&prof.config_dir, &api_key).map_err(|e| e.to_string())?;
-        } else if crate::accounts::load_agy_profile_api_key(&prof.config_dir).is_none() {
+        } else if crate::accounts::load_agy_profile_api_key(&prof.config_dir).is_none()
+            && !crate::accounts::has_agy_profile_adc(&prof.config_dir)
+        {
             return Err(self.i18n.t("set-agy-key-empty"));
         }
         let trimmed = label.trim();

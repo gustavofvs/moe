@@ -51,9 +51,18 @@ impl AgentProfile {
     pub fn extra_env(&self) -> Vec<(String, String)> {
         match self.agent_kind() {
             Some(AgentKind::Claude | AgentKind::Codex) => self.env_pair().into_iter().collect(),
-            Some(AgentKind::Agy) => load_agy_profile_api_key(&self.config_dir)
-                .map(|k| vec![("GEMINI_API_KEY".into(), k)])
-                .unwrap_or_default(),
+            Some(AgentKind::Agy) => {
+                if let Some(k) = load_agy_profile_api_key(&self.config_dir) {
+                    vec![("GEMINI_API_KEY".into(), k)]
+                } else if has_agy_profile_adc(&self.config_dir) {
+                    vec![
+                        ("AGY_ADC_AUTH".into(), "true".into()),
+                        ("GOOGLE_APPLICATION_CREDENTIALS".into(), agy_adc_credentials_path(&self.config_dir).display().to_string()),
+                    ]
+                } else {
+                    vec![]
+                }
+            }
             None => vec![],
         }
     }
@@ -112,7 +121,44 @@ pub fn save_agy_profile_api_key(config_dir: &Path, api_key: &str) -> std::io::Re
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     }
+    let _ = std::fs::remove_file(agy_adc_credentials_path(config_dir));
     Ok(())
+}
+
+/// Path to isolated Google Cloud Application Default Credentials for an Antigravity profile.
+pub fn agy_adc_credentials_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("application_default_credentials.json")
+}
+
+/// Whether this Antigravity `--gemini-dir` profile has an isolated ADC browser login saved.
+pub fn has_agy_profile_adc(config_dir: &Path) -> bool {
+    agy_adc_credentials_path(config_dir).is_file()
+}
+
+/// Opens a browser-based Google Cloud ADC sign-in (`gcloud auth application-default login`)
+/// scoped to `CLOUDSDK_CONFIG=<profile.config_dir>` so extra Antigravity accounts can sign in
+/// via browser without an API key and without disturbing the main Google OAuth session.
+pub fn launch_agy_adc_login(profile: &AgentProfile) -> std::io::Result<()> {
+    if profile.agent_kind() != Some(AgentKind::Agy) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an Antigravity profile"));
+    }
+    std::fs::create_dir_all(&profile.config_dir)?;
+    let _ = std::fs::remove_file(profile.config_dir.join("gemini_key.json"));
+    let settings_path = profile.config_dir.join("antigravity-cli/settings.json");
+    if let Ok(bytes) = std::fs::read(&settings_path)
+        && let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(obj) = v.as_object_mut()
+        && obj.remove("modelProvider").is_some()
+        && let Ok(json) = serde_json::to_string_pretty(&v)
+    {
+        let _ = std::fs::write(&settings_path, json);
+    }
+    let Some(gcloud_bin) = moe_acp::which("gcloud") else {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gcloud CLI not found in PATH"));
+    };
+    let dir = profile.config_dir.display().to_string();
+    let exe = gcloud_bin.display().to_string();
+    spawn_terminal_command(Some(("CLOUDSDK_CONFIG", &dir)), &exe, &["auth", "application-default", "login"])
 }
 
 /// Reads the saved Gemini API key from an isolated Antigravity profile directory.
@@ -387,6 +433,13 @@ pub fn agent_account_in(agent: AgentKind, config_dir: Option<&Path>) -> Option<A
                         detail: Some(mask_api_key(&key)),
                     });
                 }
+                if has_agy_profile_adc(dir) {
+                    let project = std::fs::read(agy_adc_credentials_path(dir))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| v["quota_project_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+                    return Some(AgentAccount { label: "Google ADC".into(), detail: project });
+                }
                 if let Ok(log) = std::fs::read_to_string(dir.join("antigravity-cli/cli.log"))
                     && let Some(acc) = parse_agy_log_account(&log)
                 {
@@ -503,6 +556,33 @@ mod tests {
         assert_eq!(mask_api_key("AIzaSyTestKey123456789"), "AIzaSy…6789");
         let acc = agent_account_in(AgentKind::Agy, Some(&prof.config_dir)).unwrap();
         assert_eq!(acc.display(), "Gemini API key · AIzaSy…6789");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agy_profiles_support_adc_browser_login_isolation() {
+        let base = std::env::temp_dir().join(format!("moe-agy-adc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prof = next_profile_in(&base, AgentKind::Agy, &[], Some("Cloud Browser".into())).unwrap();
+        std::fs::create_dir_all(&prof.config_dir).unwrap();
+        let adc_path = agy_adc_credentials_path(&prof.config_dir);
+        std::fs::write(&adc_path, r#"{"type":"authorized_user","quota_project_id":"my-gcp-proj"}"#).unwrap();
+
+        assert!(has_agy_profile_adc(&prof.config_dir));
+        assert_eq!(
+            prof.extra_env(),
+            vec![
+                ("AGY_ADC_AUTH".into(), "true".into()),
+                ("GOOGLE_APPLICATION_CREDENTIALS".into(), adc_path.display().to_string()),
+            ]
+        );
+        let acc = agent_account_in(AgentKind::Agy, Some(&prof.config_dir)).unwrap();
+        assert_eq!(acc.display(), "Google ADC · my-gcp-proj");
+
+        // Switching the same profile to API key cleans up the ADC credentials file.
+        save_agy_profile_api_key(&prof.config_dir, "AIzaSySwitchKey987654321").unwrap();
+        assert!(!has_agy_profile_adc(&prof.config_dir));
+        assert_eq!(prof.extra_env(), vec![("GEMINI_API_KEY".into(), "AIzaSySwitchKey987654321".into())]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
