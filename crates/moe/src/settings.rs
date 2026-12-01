@@ -29,6 +29,7 @@ pub struct Settings {
     /// Display names and icons the user gave projects, by folder.
     pub names: BTreeMap<String, String>,
     pub icons: BTreeMap<String, String>,
+    pub feat_vibe_drift: Option<bool>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -76,6 +77,7 @@ impl Settings {
             notifications: v["notifications"].as_bool(),
             names: map("names"),
             icons: map("icons"),
+            feat_vibe_drift: v["feat_vibe_drift"].as_bool(),
         }
     }
 
@@ -83,6 +85,7 @@ impl Settings {
         let v = json!({
             "lang": self.lang, "agent": self.agent, "cwd": self.cwd, "level": self.level, "projects": self.projects, "plugins": self.plugins, "plugin_approved": self.plugin_approved,
             "thinking": self.thinking, "thinking_display": self.thinking_display, "perm_mode": self.perm_mode, "inspector": self.inspector, "sidebar": self.sidebar, "notifications": self.notifications, "names": self.names, "icons": self.icons,
+            "feat_vibe_drift": self.feat_vibe_drift,
         });
         crate::store::with("save settings", |db| db.set_setting("app", &v.to_string()));
     }

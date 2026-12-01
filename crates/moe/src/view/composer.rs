@@ -138,6 +138,69 @@ impl Moe {
             .text_size(z(13.)).child(header).when(!s.queue_collapsed, |d| d.child(rows)).into_any_element())
     }
 
+    fn drift_band(&self, p: &Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.feat_vibe_drift {
+            return None;
+        }
+        let sid = self.current?;
+        let rep = self.drift_reports.get(&sid)?;
+        if rep.is_empty() {
+            return None;
+        }
+        let i = &self.i18n;
+        let accent = if rep.has_critical { p.red } else { p.amber };
+        let summary = rep
+            .findings
+            .iter()
+            .take(3)
+            .map(|f| format!("{}: {}", f.file, f.detail))
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let fix_prompt = rep.format_fix_prompt();
+        Some(
+            h_flex()
+                .mb(z(7.))
+                .px(z(10.))
+                .py(z(6.))
+                .gap(z(8.))
+                .items_center()
+                .rounded(z(10.))
+                .border_1()
+                .border_color(accent.opacity(0.45))
+                .bg(accent.opacity(if p.dark { 0.12 } else { 0.08 }))
+                .child(icon(ph!("shield"), 14., accent))
+                .child(div().flex_none().text_size(z(12.)).font_weight(FontWeight::SEMIBOLD).text_color(accent).child(i.t("drift-title")))
+                .child(div().flex_1().min_w_0().truncate().text_size(z(12.)).text_color(p.text).child(summary))
+                .child(
+                    Button::new("drift-fix")
+                        .xsmall()
+                        .outline()
+                        .label(i.t("drift-fix"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.drift_reports.remove(&sid);
+                            let fp = fix_prompt.clone();
+                            this.composer.update(cx, |st, cx| {
+                                st.set_value(fp, window, cx);
+                                st.focus(window, cx);
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("drift-dismiss")
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::empty().path(ph!("x")))
+                        .tooltip(i.t("drift-dismiss"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.drift_reports.remove(&sid);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn composer(&self, p: &Pal, gutter: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let i = &self.i18n;
         let p = *p;
@@ -264,6 +327,7 @@ impl Moe {
             .pt(z(6.))
             .pb(z(10.))
             .when_some(slash_list, gpui::ParentElement::child)
+            .children(self.drift_band(&p, cx))
             .children(self.queue_band(&p, cx))
             .child(
                 v_flex()

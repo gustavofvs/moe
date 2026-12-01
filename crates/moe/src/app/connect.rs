@@ -379,8 +379,12 @@ impl Moe {
         };
         let stop = s.t.end_turn(&resp, secs);
         let cwd = s.cwd.clone();
+        let drift_cwd = cwd.clone();
         self.save(sid);
         self.refresh_git(cwd, cx);
+        if self.feat_vibe_drift {
+            self.run_drift_audit(sid, drift_cwd, cx);
+        }
         let Some(s) = self.session_mut(sid) else { return };
         if s.level == Level::Off {
             let ev = wit::Event::TurnEnd(wit::TurnEnd { session: wit_session(s), decision: wit::Decision::Off, detail: None });
@@ -408,5 +412,68 @@ impl Moe {
             self.send_blocks(sid, vec![json!({"type": "text", "text": p})], cx);
         }
         cx.notify();
+    }
+
+    fn run_drift_audit(&self, sid: u64, cwd: std::path::PathBuf, cx: &mut Context<Self>) {
+        let toast_title = self.i18n.t("drift-toast");
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    let diff_out = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&cwd)
+                        .args(["diff", "HEAD"])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let status_out = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&cwd)
+                        .args(["status", "--porcelain"])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let changed: Vec<String> = status_out
+                        .lines()
+                        .filter(|l| l.len() > 3)
+                        .map(|l| l[3..].trim().trim_matches('"').to_string())
+                        .collect();
+                    if diff_out.trim().is_empty() && changed.len() <= 15 {
+                        return moe_core::drift::DriftReport::default();
+                    }
+                    moe_core::drift::audit_turn_diff(&cwd, &diff_out, &changed, 15)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.feat_vibe_drift {
+                    return;
+                }
+                if report.is_empty() {
+                    if this.drift_reports.remove(&sid).is_some() {
+                        cx.notify();
+                    }
+                } else {
+                    if report.has_critical {
+                        this.notify(
+                            "vibe-drift",
+                            moe_plugins::wit_ui::Notification {
+                                title: toast_title,
+                                body: report.findings.first().map(|f| format!("{}: {}", f.file, f.detail)),
+                                color: moe_plugins::wit_ui::Color::Amber,
+                                progress: moe_plugins::wit_ui::Progress::None,
+                                sticky: false,
+                                buttons: vec![],
+                            },
+                        );
+                    }
+                    this.drift_reports.insert(sid, report);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }

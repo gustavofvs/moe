@@ -617,3 +617,10 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+set-vibe-drift = Guardião Anti-"Vibe Drift" em Tempo Real
+set-vibe-drift-hint = Audita o diff de cada turno concluído buscando testes ignorados/removidos, novas dependências não pedidas, helpers duplicados e excesso de arquivos alterados.
+drift-title = Guardião Vibe Drift
+drift-fix = Corrigir Drift
+drift-dismiss = Dispensar aviso
+drift-toast = Guardião Vibe Drift detectou um alerta crítico no diff
