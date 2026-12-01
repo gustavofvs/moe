@@ -63,7 +63,7 @@ impl Moe {
         self.layouts.get_mut(&sid).expect("inserted above")
     }
 
-    pub(super) fn save_layout(&mut self, sid: u64, force: bool) {
+    pub(crate) fn save_layout(&mut self, sid: u64, force: bool) {
         if !force && self.panels.last_save.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
             return;
         }

@@ -787,6 +787,51 @@ impl Moe {
                 .child(crate::view::icon(ph!("git-branch"), 11., p.subtle))
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(z(11.)).text_color(p.muted).child(branch.to_string()))
         });
+        let preview_key = format!("card-{id}");
+        let active_preview = self.shadow_previews.get(&preview_key).map(|e| (e.port, e.url.clone()));
+        let wt_path = c.worktree.as_deref().filter(|w| !w.is_empty()).map(PathBuf::from);
+        let preview_pill = (self.feat_shadow_previews && wt_path.is_some()).then(|| {
+            let wt = wt_path.clone().unwrap_or_default();
+            let pk = preview_key.clone();
+            let card_lbl = format!("#{id}");
+            let is_live = active_preview.is_some();
+            let pill_text = active_preview
+                .as_ref()
+                .map_or_else(|| i.t("preview-start"), |(port, _)| format!(":{port}"));
+            let fail_title = i.t("preview-failed");
+            h_flex()
+                .id(eid("card-prev", id))
+                .px(z(6.))
+                .py(z(1.5))
+                .gap(z(4.))
+                .items_center()
+                .rounded_full()
+                .bg(if is_live { p.green.opacity(if p.dark { 0.16 } else { 0.12 }) } else { p.fill })
+                .text_size(z(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_live { p.green } else { p.muted })
+                .cursor_pointer()
+                .hover(move |st| st.bg(p.hover).text_color(p.text))
+                .child(crate::view::icon(ph!("globe-simple"), 11., if is_live { p.green } else { p.muted }))
+                .child(pill_text)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Err(err) = this.start_shadow_preview(pk.clone(), card_lbl.clone(), wt.clone(), wid, window, cx) {
+                        this.notify(
+                            "preview-err",
+                            moe_plugins::wit_ui::Notification {
+                                title: fail_title.clone(),
+                                body: Some(err),
+                                color: moe_plugins::wit_ui::Color::Amber,
+                                progress: moe_plugins::wit_ui::Progress::None,
+                                sticky: false,
+                                buttons: vec![],
+                            },
+                        );
+                        cx.notify();
+                    }
+                }))
+        });
 
         // Live worker footer: agent icon, state, plan progress bar, and sanitized last line.
         let worker_footer = worker.map(|w| {
@@ -892,6 +937,7 @@ impl Moe {
                 )
             })
             .when_some(branch_pill, gpui::ParentElement::child)
+            .when_some(preview_pill, gpui::ParentElement::child)
             .when_some(worker_footer, gpui::ParentElement::child)
             .on_drag(DragCard { id, title }, |d, _, _, cx| cx.new(|_| d.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {

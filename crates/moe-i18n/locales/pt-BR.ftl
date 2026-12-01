@@ -617,3 +617,10 @@ changes-comment-mode = Modo comentário
 changes-committed = Commit feito.
 changes-pushed = Push enviado.
 changes-pr-opened = PR/MR aberto no navegador.
+
+set-shadow-previews = Shadow Previews Paralelos
+set-shadow-previews-hint = Sobe servidores dev isolados por worktree em portas livres para testar vários cards no navegador sem conflito de porta.
+preview-start = Preview
+preview-stop = Parar preview
+preview-no-cmd = Nenhum comando encontrado em .moe/worktree.toml ou package.json (dev/start)
+preview-failed = Não foi possível iniciar o shadow preview

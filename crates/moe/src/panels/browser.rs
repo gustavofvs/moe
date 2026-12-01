@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
-use gpui::{AnyElement, Bounds, Context, IntoElement, Window, div, px};
+use gpui::{AnyElement, Bounds, Context, FontWeight, IntoElement, SharedString, Window, div, px};
+use gpui_component::button::Button;
 use gpui_component::input::Input;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Icon, h_flex, v_flex};
 
 use crate::app::Moe;
 use crate::ph;
@@ -56,6 +57,62 @@ impl Moe {
                     }
                 }))
         };
+        let current_url = self.panels.web_url.read(cx).value().to_string();
+        let preview_tabs: Vec<(String, String, u16, String)> = if self.feat_shadow_previews {
+            let mut list: Vec<_> = self
+                .shadow_previews
+                .values()
+                .map(|e| (e.key.clone(), e.label.clone(), e.port, e.url.clone()))
+                .collect();
+            list.sort_by_key(|x| x.2);
+            list
+        } else {
+            vec![]
+        };
+        let preview_strip = (!preview_tabs.is_empty()).then(|| {
+            h_flex()
+                .flex_none()
+                .w_full()
+                .px(z(8.))
+                .py(z(4.))
+                .gap(z(6.))
+                .items_center()
+                .bg(p.chrome)
+                .border_b_1()
+                .border_color(p.line)
+                .children(preview_tabs.into_iter().map(|(k, lbl, port, url)| {
+                    let active = current_url == url;
+                    let url_click = url.clone();
+                    let k_stop = k.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("sp-tab-{k}")))
+                        .px(z(7.))
+                        .py(z(2.))
+                        .gap(z(4.))
+                        .items_center()
+                        .rounded(z(6.))
+                        .border_1()
+                        .border_color(if active { p.acc.opacity(0.6) } else { p.line })
+                        .bg(if active { p.sel } else { p.card })
+                        .text_size(z(11.5))
+                        .text_color(if active { p.text } else { p.muted })
+                        .cursor_pointer()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(format!("{lbl} :{port}")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_preview_url(&url_click, None, window, cx);
+                        }))
+                        .child(
+                            Button::new(SharedString::from(format!("sp-stop-{k}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::empty().path(ph!("x")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.stop_shadow_preview(&k_stop, cx);
+                                })),
+                        )
+                }))
+        });
         let web = self.panels.web.clone();
         let last = self.panels.web_bounds.clone();
         v_flex()
@@ -73,6 +130,7 @@ impl Moe {
                     .child(nav("web-reload", ph!("arrow-clockwise"), cx, moe_web::Web::reload))
                     .child(div().flex_1().child(Input::new(&self.panels.web_url).small())),
             )
+            .children(preview_strip)
             // The native WKWebView sits over this area. Its frame is set after the frame is
             // painted (cx.defer): moving a native view mid-paint re-enters GPUI.
             // shortcut: the native WKWebView ignores GPUI clipping, so it sits 4px inside the card
