@@ -74,7 +74,11 @@ impl Moe {
         let sugs = ["orch-sug-state", "orch-sug-fix", "orch-sug-plan", "orch-sug-review"];
         let pb = project.clone();
         v_flex()
+            .w_full()
             .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .items_center()
             .justify_center()
             .gap(z(16.))
@@ -101,7 +105,7 @@ impl Moe {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_board(pb.clone(), cx))),
                 eid("orch-e-b", 0),
             ))
-            .child(h_flex().gap(z(8.)).flex_wrap().justify_center().max_w(z(640.)).children(sugs.iter().enumerate().map(|(n, k)| {
+            .child(h_flex().w_full().gap(z(8.)).flex_wrap().justify_center().max_w(z(640.)).children(sugs.iter().enumerate().map(|(n, k)| {
                 let text = i.t(k);
                 let fill = text.clone();
                 div()
@@ -132,7 +136,11 @@ impl Moe {
         let sugs = ["sug-build", "sug-review", "sug-audit", "sug-feature"];
         let p = *p;
         v_flex()
+            .w_full()
             .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .items_center()
             .justify_center()
             .gap(z(14.))
@@ -140,7 +148,7 @@ impl Moe {
             .child(enter(div().flex().justify_center().child(img("moe/mark.png").size(z(56.))), eid("hero-i", 0)))
             .child(enter(div().text_center().text_size(z(26.25)).font_weight(FontWeight::SEMIBOLD).child(i.t("hero-title")), eid("hero-t", 0)))
             .child(enter(div().text_center().text_color(p.muted).child(i.ta("hero-sub-in", &[("name", self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into())])), eid("hero-s", 0)))
-            .child(h_flex().gap(z(8.)).flex_wrap().justify_center().children(sugs.iter().enumerate().map(|(n, k)| {
+            .child(h_flex().w_full().max_w(z(COLUMN)).gap(z(8.)).flex_wrap().justify_center().children(sugs.iter().enumerate().map(|(n, k)| {
                 let text = i.t(k);
                 let fill = text.clone();
                 div()

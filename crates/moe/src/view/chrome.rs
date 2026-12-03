@@ -209,7 +209,7 @@ impl Moe {
         #[cfg(not(target_os = "macos"))]
         let left_pad = 12.;
         TitleBar::new().h(z(BAR_H)).pl(z(left_pad)).bg(gpui::transparent_black()).border_b_1().border_color(p.line).child(
-            h_flex().size_full()
+            h_flex().flex_1().min_w_0().h_full()
                 .child(
                     h_flex().flex_none().h_full().gap(z(2.)).pr(z(8.))
                         .when(open, |d| d.w(z(SIDEBAR_W - left_pad)).border_r_1().border_color(p.line))

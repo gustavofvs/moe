@@ -5,6 +5,8 @@
 //! - `moe mcp`: the sessions MCP server agents get (forwards to the running app).
 //! - `moe acp claude|codex`: Moe's own ACP adapters for those CLIs.
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod accounts;
 mod app;
 mod assets;
@@ -146,7 +148,17 @@ fn load_fonts(cx: &mut App) {
 /// Opens Moe's window, or brings the open one forward (also from the menu bar item).
 fn open_main_window(cx: &mut App) {
     if cx.windows().is_empty() {
-        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let win_size = cx
+            .primary_display()
+            .map(|d| {
+                let avail = d.visible_bounds().size;
+                size(
+                    px(1280.).min((avail.width - px(40.)).max(px(860.))),
+                    px(840.).min((avail.height - px(40.)).max(px(560.))),
+                )
+            })
+            .unwrap_or_else(|| size(px(1280.), px(840.)));
+        let bounds = Bounds::centered(None, win_size, cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

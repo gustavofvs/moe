@@ -216,6 +216,7 @@ impl Render for Moe {
         v_flex()
             .relative()
             .size_full()
+            .overflow_hidden()
             // One material behind the rail and title bar avoids stacking translucent fills.
             .bg(if self.sidebar_open { p.rail() } else { p.chrome })
             .key_context("Moe")
@@ -252,8 +253,11 @@ impl Render for Moe {
             // The workspace bar stays above the scrollable columns.
             .child(
                 h_flex()
+                    .w_full()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
                     .child(self.sidebar(&p, cx))
                     .child(main_area)
                     .when(self.current.is_some() && board.is_none(), |d| {
